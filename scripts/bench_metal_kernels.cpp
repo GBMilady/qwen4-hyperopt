@@ -488,7 +488,11 @@ int main() {
     bench_mul_mat(metal, cpu, "Q8_0 attn_qkv_gate [2048,12288] N=1", GGML_TYPE_Q8_0, 2048, 12288, 1);
     bench_mul_mat(metal, cpu, "Q8_0 attn_qkv_gate [2048,12288] N=8", GGML_TYPE_Q8_0, 2048, 12288, 8);
     bench_mul_mat(metal, cpu, "Q8_0 hc_attn_up    [256,8192]   N=1", GGML_TYPE_Q8_0, 256,  8192,  1);
+    bench_mul_mat(metal, cpu, "Q8_0 hc_down_inj   [8192,260]   N=1", GGML_TYPE_Q8_0, 8192, 260,   1);
+    bench_mul_mat(metal, cpu, "Q8_0 hc_down_inj   [8192,260]   N=8", GGML_TYPE_Q8_0, 8192, 260,   8);
     bench_mul_mat(metal, cpu, "Q8_0 ssm_out       [4096,2048]  N=1", GGML_TYPE_Q8_0, 4096, 2048,  1);
+    bench_mul_mat(metal, cpu, "BF16 dense_proj    [2048,4096]  N=1", GGML_TYPE_BF16, 2048, 4096,  1);
+    bench_mul_mat(metal, cpu, "BF16 dense_proj    [2048,4096]  N=8", GGML_TYPE_BF16, 2048, 4096,  8);
     bench_lm_head_peaked(metal, cpu, "Q8_0 LM Head       [2048,248320] N=1", 2048, 248320, 1, 15, 2);
     bench_lm_head_peaked(metal, cpu, "Q8_0 LM Head       [2048,248320] N=8", 2048, 248320, 8, 15, 2);
 

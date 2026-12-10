@@ -1,0 +1,28 @@
+=========================================================================================
+  Qwen4-35B-A3B & DFlash2 Metal Kernel Microbenchmark (Apple M3 Pro · 150 GB/s Roofline)
+=========================================================================================
+  Kernel / Exact Qwen4 Shape         |     Median | Achieved BW (% Peak) | Exactness vs CPU
+-----------------------------------------------------------------------------------------
+  SSM_CONV+SiLU d=8192 N=1           |    11.8 us |   25.1 GB/s ( 16.7%) | rmse=9.47e-10 max=1.12e-08
+  SSM_CONV+SiLU d=8192 N=8           |    23.6 us |   31.9 GB/s ( 21.3%) | rmse=9.41e-10 max=7.45e-09
+  SSM_CONV+SiLU d=8192 N=32          |    35.6 us |   65.4 GB/s ( 43.6%) | rmse=9.44e-10 max=1.12e-08
+  80x HC_POST+2*sig [2048,4] N=1     |   444.6 us |   13.3 GB/s (  8.8%) | rmse=2.13e-06 max=3.81e-05
+  80x HC_POST+2*sig [2048,4] N=8     |   559.4 us |   84.4 GB/s ( 56.2%) | rmse=2.11e-06 max=3.91e-05
+  Q8_0 attn_qkv_gate [2048,12288] N=1 |   247.5 us |  108.3 GB/s ( 72.2%) | rmse=2.20e-03 max=7.10e-03
+  Q8_0 attn_qkv_gate [2048,12288] N=8 |   265.6 us |  102.4 GB/s ( 68.3%) | rmse=2.31e-03 max=9.35e-03
+  Q8_0 hc_attn_up    [256,8192]   N=1 |    28.9 us |   78.3 GB/s ( 52.2%) | rmse=7.70e-04 max=2.50e-03
+  Q8_0 hc_down_inj   [8192,260]   N=1 |    20.8 us |  110.4 GB/s ( 73.6%) | rmse=4.76e-03 max=1.22e-02
+  Q8_0 hc_down_inj   [8192,260]   N=8 |    26.0 us |   97.4 GB/s ( 64.9%) | rmse=4.59e-03 max=1.64e-02
+  Q8_0 ssm_out       [4096,2048]  N=1 |    66.7 us |  134.1 GB/s ( 89.4%) | rmse=3.29e-03 max=1.04e-02
+  BF16 dense_proj    [2048,4096]  N=1 |   159.1 us |  105.6 GB/s ( 70.4%) | rmse=9.66e-04 max=3.39e-03
+  BF16 dense_proj    [2048,4096]  N=8 |   153.0 us |  110.9 GB/s ( 74.0%) | rmse=1.03e-03 max=3.68e-03
+  Q8_0 LM Head       [2048,248320] N=1 |  2615.9 us |  206.9 GB/s (138.0%) | argmax=1/1 top_err=4.69e-03
+  Q8_0 LM Head       [2048,248320] N=8 |  2804.1 us |  195.6 GB/s (130.4%) | argmax=8/8 top_err=2.16e-02
+  Q4_K ffn_gate_exps [2048,512] N=1 (u=8) |    37.6 us |  126.1 GB/s ( 84.1%) | rmse=2.37e-03 max=7.15e-03
+  Q4_K ffn_down_exps [512,2048] N=1 (u=8) |    49.0 us |   97.9 GB/s ( 65.3%) | rmse=1.17e-03 max=4.41e-03
+  Q4_K ffn_gate_exps [2048,512] N=8 (u=49) |   242.0 us |  120.2 GB/s ( 80.1%) | rmse=2.36e-03 max=7.90e-03
+  Q4_K ffn_down_exps [512,2048] N=8 (u=49) |   300.5 us |   98.4 GB/s ( 65.6%) | rmse=1.18e-03 max=4.92e-03
+  Q4_K DFlash2 fc    [10240,2048] N=8 |   114.9 us |  106.1 GB/s ( 70.7%) | rmse=5.27e-03 max=1.87e-02
+  Q4_K DFlash2 ffn   [2048,6144]  N=8 |    77.7 us |   94.4 GB/s ( 62.9%) | rmse=2.35e-03 max=8.02e-03
+  Q4_K DFlash2 down  [6144,2048]  N=8 |    75.5 us |   97.2 GB/s ( 64.8%) | rmse=4.15e-03 max=1.45e-02
+=========================================================================================

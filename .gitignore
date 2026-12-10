@@ -1,6 +1,7 @@
 # Model weights & huge binary blobs
 *.gguf
 *.gguf.*
+*.part
 *.bin
 *.safetensors
 *.pt
