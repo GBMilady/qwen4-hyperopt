@@ -59,3 +59,18 @@ Reusable engineering reference distilled from empirical profiling, `test-backend
 - **`--draft-max 7`:** Mandatory for `DFlash2` (`block_size = 8`; default `3` throws away half the block!).
 - **Lazy PLE:** Leave `per_layer_token_embd.weight` (`10.73 GiB IQ4_NL`) on lazy CPU mmap (`LLAMA_LAZY_MODE_AUTO`, only `1,152 B/tok` touched) so GPU working set stays at **19.9 GiB** (cleanly under macOS's `28.3 GiB` `recommendedMaxWorkingSetSize`).
 - **Bit-Plane Margin:** Use `GGML_METAL_BITPLANE_MARGIN=0.0` for provably 100% exact greedy decoding, and `6.0`–`8.0` for stochastic sampling / server workloads (exact logits for every token down to $e^{-6} = 0.25\%$ relative probability, still 1.7× faster!).
+
+---
+
+## 5. Load-Time Lossless SoA Repacker Tradeoffs (`Q8_0` & `Q4_K`)
+
+A load-time GPU repacker transforms GGUF's interleaved AoS blocks (`block_q8_0` = 34 B unaligned; `block_q4_K` = 144 B with 12-byte packed 6-bit scales/mins) into 16-byte-aligned SoA / MMA-swizzled planes with **0-bit weight loss**. Whether it is net-positive depends strictly on **tensor size**, **byte expansion**, and **bandwidth vs. ALU regime**:
+
+| Variant | What It Does | Byte Overhead | Memory Model | M3 Pro (150 GB/s) Impact | Verdict for `Qwen4-35B-A3B` |
+|---|---|---|---|---|---|
+| **Bit-Plane SoA `Q8_0` LM Head** *(Patch `0009`)* | `block_q8_0` (540 MB) → SoA `hi4` + `d` + rounded-up `rho` (290 MB sidecar) | +290 MB VRAM sidecar, **-46% DRAM read/tok** | Sidecar alongside `mmap` | **+78% `N=1` (`212 GB/s` eff), +71% `N=8` (`196 GB/s` eff)** | **MASSIVE WIN (Already Landed)** |
+| **Plain SoA `Q8_0` Dense** | Split `qs` (`int8`) + `d` (`fp16`) into 16B-aligned planes | `0%` (same `34 B / 32 w`) | Replaces `mmap` (anonymous RAM) | ~+3–6% `N=1` (`ssm_out` already 134–145 GB/s), cleaner `N≥8` MMA | **Low ROI on M3 Pro** (loses zero-copy `mmap`) |
+| **Expanded SoA `Q4_K` (`fp16` scales)** | Unpack 12B 6-bit scales/mins → 32B `fp16` + lane-swizzled `qs` (Strata `q4m` style) | **+11.1% bytes** (`+1.73 GiB` on 15.6 GiB MoE!) | Must replace `mmap` (sidecar OOMs 36 GB!) | **Hurts `N=1` decode** (more DRAM bytes on 150 GB/s!), **+20–40% prefill (`pp`)** | **Skip for `tg`-first M3 Pro**; high ROI on `pp`-heavy or >=400 GB/s GPUs (M3/M4 Max, CUDA) |
+| **Zero-Expansion SoA `Q4_K`** | Split `qs` (128B aligned/swizzled) + `[d,dmin,scales]` (16B) with 0 byte growth | `0%` (`144 B / 256 w`) | Replaces `mmap` (~2–4 s load repack) | ~+5–10% on `Q4_K` (`17.3%` of active traffic → **~+1–2% e2e `tg`**), **+15–25% `pp`** | **Optional Tier-3b** once `E001–E005` exposes exact `pp` vs `tg` split |
+
+**Key Engineering Rule:** On a 150 GB/s unified-memory laptop, **never expand weight bytes** for ALU convenience during decode—only repack when it either **(a) slashes DRAM bytes via algorithmic pruning** (Patch `0009`), or **(b) targets compute-bound prefill (`pp`) / high-BW GPUs (≥400 GB/s)** without busting the wired RAM budget.
