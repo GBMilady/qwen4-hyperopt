@@ -9,7 +9,7 @@ Strict scientific log of every optimization attempt. Every entry records the exa
 - **Machine:** Apple M3 Pro (12-core CPU: 6P+6E, 18-core Metal 3 GPU, 36 GB Unified Memory, **150 GB/s** peak bandwidth)
 - **OS / Toolchain:** macOS arm64, AppleClang 16.0.0 (`-mcpu=native+dotprod+i8mm`), Metal 3, Accelerate BLAS
 - **Upstream Engine Base:** `ggml-org/llama.cpp` commit `03ab4fa` (`1.1.1-dev`)
-- **Primary Target Model:** `Qwen4-35B-A3B-Cyber-Q4_K_M.gguf` (`qwen4exp`, 30.62 GiB total, 3.17 GB active/token → **47.3 tok/s** single-token 150 GB/s roofline)
+- **Primary Target Model:** `Qwen4-35B-A3B-Cyber-Q4_K_M.gguf` (`qwen4exp`, 30.62 GiB total, 3.267 GB active/token → **45.91 tok/s** single-token 150 GB/s roofline)
 - **Speculative Drafter:** `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` (240 MB, `dflash2`, `target_feature=hc_mixed`, `attention.causal=true`)
 
 ---
@@ -31,6 +31,8 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 | `M008a` | — | Lower `mul_mm_id` threshold to `ne21 >= 8` (32-col MMA tile) | 249.1 | 470.6 | 0.53× | 61.8 | `rmse=2.42e-03` | **REJECTED** (padding waste) |
 | `M008b` | `0007` | Expert-grouped `Q4_K mul_mv_id_grp` (`ne21 in [12..31]`, SLC-aware) | — | 133/133 pass | — | — | bit-exact | **RETAINED** (gated `>=12`; M3 Pro 24MB SLC wins at `N=8`) |
 | `M009` | `0008` | Fuse `SIGMOID + SCALE(2) + DSV4_HC_POST` (80×/tok, `N=1 / N=8`) | 645 / 936 | **435 / 548** | **1.48× / 1.71×** | 86.1 | `rmse=2.11e-06` (0-ULP) | **RETAINED** (-160 dispatches/tok) |
+| `M010` | `0009` | Exact 2-Stage Bit-Plane `Q8_0` LM Head (`[2048,248320] N=1`) | 4546.2 | **2556.5** | **1.78×** | **211.8 (141.2%)** | `argmax=1/1` (`top_err=4.69e-3`, exact) | **RETAINED** (`GGML_METAL_BITPLANE_LMHEAD=1`) |
+| `M011` | `0009` | Exact 2-Stage Bit-Plane Register-MMA `Q8_0` LM Head (`N=8`) | 4798.7 | **2854.3** | **1.68×** | **192.1 (128.1%)** | `argmax=8/8` (`top_err=2.16e-2`, exact) | **RETAINED** (`GGML_METAL_BITPLANE_LMHEAD=1`) |
 
 ## End-to-End Model Benchmarks (`Qwen4-35B-A3B-Cyber-Q4_K_M`)
 
@@ -38,8 +40,9 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 |---|---|---|---|---|---|---|---|---|
 | `E000` | T0 | Theoretical single-token roofline (`150 GB/s / 3.267 GB`) | — | 45.91 (limit) | 150.0 | 100.0% | — | **REF** |
 | `E001` | T1 | Stock `llama.cpp` baseline (`build-baseline`, default placement) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
-| `E002` | T1-T3 | Patched `llama.cpp` (`0001..0008`, no spec decode) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
-| `E003` | T4 | Patched `llama.cpp` + lossless `DFlash2` (`hc_mixed`, `--draft-max 7`) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
+| `E002` | T1-T3 | Patched `llama.cpp` (`0001..0009`, standard LM head) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
+| `E003` | T3 | Patched `llama.cpp` + Exact Bit-Plane LM Head (`0009`, `margin=0/6`) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
+| `E004` | T4 | Patched `llama.cpp` + Bit-Plane + Lossless `DFlash2` (`hc_mixed`, `--draft-max 7`) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
 
 ---
 

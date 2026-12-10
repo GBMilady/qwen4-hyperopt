@@ -360,6 +360,111 @@ static void bench_hc_post(ggml_backend_t metal, ggml_backend_t cpu, const char *
     fflush(stdout);
 }
 
+static void bench_lm_head_peaked(ggml_backend_t metal, ggml_backend_t cpu, const char * label, int64_t k, int64_t m, int64_t n, int iters = 15, int ops_per_cb = 2) {
+    ggml_init_params p = { 16 * 1024 * 1024, nullptr, true };
+    ggml_context * ctx = ggml_init(p);
+
+    ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, k, m);
+    ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_tensor * c = nullptr;
+    for (int r = 0; r < ops_per_cb; ++r) {
+        c = ggml_mul_mat(ctx, a, b);
+        ggml_build_forward_expand(gf, c);
+    }
+
+    ggml_backend_buffer_t buf_m = ggml_backend_alloc_ctx_tensors(ctx, metal);
+
+    // Build realistic non-duplicate Q8_0 LM head (sigma=0.05) + peaked hidden states aligned with distinct winning tokens
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, k);
+    const int64_t tile_rows = 2048;
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    std::vector<float> tile_f32(tile_rows * k);
+    for (auto & v : tile_f32) v = nd(rng);
+    std::vector<uint8_t> tile_q(tile_rows * row_bytes);
+    ggml_quantize_chunk(GGML_TYPE_Q8_0, tile_f32.data(), tile_q.data(), 0, tile_rows, k, nullptr);
+
+    std::vector<uint8_t> a_raw(m * row_bytes);
+    for (int64_t r = 0; r < m; ++r) {
+        const int64_t src_r = r % tile_rows;
+        std::memcpy(a_raw.data() + r * row_bytes, tile_q.data() + src_r * row_bytes, row_bytes);
+        // Flip signs of alternating qs bytes for rows >= tile_rows so rows are distinct
+        if (r >= tile_rows) {
+            uint8_t * dst_r = a_raw.data() + r * row_bytes;
+            const int64_t nblk = k / 32;
+            const uint32_t mask = (uint32_t) (r / tile_rows);
+            for (int64_t ib = 0; ib < nblk; ++ib) {
+                if (((mask >> (ib & 7)) ^ (uint32_t) ib) & 1u) {
+                    int8_t * qs = (int8_t *) (dst_r + ib * 34 + 2);
+                    for (int i = 0; i < 32; ++i) qs[i] = (int8_t) -qs[i];
+                }
+            }
+        }
+    }
+
+    // Plant n distinct winning rows & construct realistic hidden states x[t] (RMS=1.0, aligned with win_row[t])
+    std::vector<float> b_raw(n * k);
+    std::vector<float> win_w(k);
+    for (int64_t t = 0; t < n; ++t) {
+        const int64_t win_row = (t * 31337 + 12345) % m;
+        for (int64_t i = 0; i < k; ++i) win_w[i] = nd(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, win_w.data(), a_raw.data() + win_row * row_bytes, 0, 1, k, nullptr);
+
+        // x[t] = 0.7 * normalized(win_w) + 0.7 * random_unit -> realistic top logit ~+14 vs bg std ~2.2
+        double ss = 0.0;
+        for (int64_t i = 0; i < k; ++i) ss += (double) win_w[i] * win_w[i];
+        const float inv_n = (float) (std::sqrt((double) k) / std::sqrt(ss + 1e-12));
+        for (int64_t i = 0; i < k; ++i) {
+            b_raw[t * k + i] = 0.65f * win_w[i] * inv_n + 0.75f * (nd(rng) / 0.05f);
+        }
+    }
+
+    ggml_backend_tensor_set(a, a_raw.data(), 0, a_raw.size());
+    ggml_backend_tensor_set(b, b_raw.data(), 0, b_raw.size() * sizeof(float));
+
+    const double bytes = ((double) ggml_nbytes(a) + (double) ggml_nbytes(b) + (double) ggml_nbytes(c)) * ops_per_cb;
+    auto res = run_and_verify(metal, cpu, gf, c, bytes, 6, iters, false);
+    res.us /= ops_per_cb;
+
+    std::vector<float> c_metal(ggml_nelements(c)), c_cpu(ggml_nelements(c));
+    ggml_backend_tensor_get(c, c_metal.data(), 0, ggml_nbytes(c));
+    ggml_backend_buffer_free(buf_m);
+    ggml_free(ctx);
+
+    ggml_context * cctx = ggml_init(p);
+    ggml_tensor * ca = ggml_new_tensor_2d(cctx, GGML_TYPE_Q8_0, k, m);
+    ggml_tensor * cb = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, k, n);
+    ggml_tensor * cc = ggml_mul_mat(cctx, ca, cb);
+    ggml_cgraph * cgf = ggml_new_graph(cctx);
+    ggml_build_forward_expand(cgf, cc);
+    ggml_backend_buffer_t buf_c = ggml_backend_alloc_ctx_tensors(cctx, cpu);
+    ggml_backend_tensor_set(ca, a_raw.data(), 0, a_raw.size());
+    ggml_backend_tensor_set(cb, b_raw.data(), 0, b_raw.size() * sizeof(float));
+    ggml_backend_graph_compute(cpu, cgf);
+    ggml_backend_tensor_get(cc, c_cpu.data(), 0, ggml_nbytes(cc));
+    ggml_backend_buffer_free(buf_c);
+    ggml_free(cctx);
+
+    int argmax_ok = 0;
+    double top_err = 0.0;
+    for (int64_t t = 0; t < n; ++t) {
+        const float * ym = c_metal.data() + t * m;
+        const float * yc = c_cpu.data()   + t * m;
+        int64_t im = 0, ic = 0;
+        for (int64_t r = 1; r < m; ++r) {
+            if (ym[r] > ym[im]) im = r;
+            if (yc[r] > yc[ic]) ic = r;
+        }
+        if (im == ic) ++argmax_ok;
+        top_err = std::max(top_err, std::fabs((double) ym[ic] - (double) yc[ic]));
+    }
+
+    printf("  %-34s | %7.1f us | %6.1f GB/s (%5.1f%%) | argmax=%d/%lld top_err=%.2e\n",
+           label, res.us, res.gbps, res.gbps / 150.0 * 100.0, argmax_ok, (long long) n, top_err);
+    fflush(stdout);
+}
+
 int main() {
     ggml_backend_t metal = ggml_backend_metal_init();
     ggml_backend_t cpu   = ggml_backend_cpu_init();
@@ -384,8 +489,8 @@ int main() {
     bench_mul_mat(metal, cpu, "Q8_0 attn_qkv_gate [2048,12288] N=8", GGML_TYPE_Q8_0, 2048, 12288, 8);
     bench_mul_mat(metal, cpu, "Q8_0 hc_attn_up    [256,8192]   N=1", GGML_TYPE_Q8_0, 256,  8192,  1);
     bench_mul_mat(metal, cpu, "Q8_0 ssm_out       [4096,2048]  N=1", GGML_TYPE_Q8_0, 4096, 2048,  1);
-    bench_mul_mat(metal, cpu, "Q8_0 LM Head       [2048,248320] N=1", GGML_TYPE_Q8_0, 2048, 248320, 1, 15, 2);
-    bench_mul_mat(metal, cpu, "Q8_0 LM Head       [2048,248320] N=8", GGML_TYPE_Q8_0, 2048, 248320, 8, 15, 2);
+    bench_lm_head_peaked(metal, cpu, "Q8_0 LM Head       [2048,248320] N=1", 2048, 248320, 1, 15, 2);
+    bench_lm_head_peaked(metal, cpu, "Q8_0 LM Head       [2048,248320] N=8", 2048, 248320, 8, 15, 2);
 
     // 3. Q4_K MoE Routed Experts (40 layers, 256E top-8)
     bench_mul_mat_id(metal, cpu, "Q4_K ffn_gate_exps [2048,512] N=1", GGML_TYPE_Q4_K, 2048, 512,  256, 8, 1, true);

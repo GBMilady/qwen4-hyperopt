@@ -12,6 +12,8 @@
 /llama.cpp/
 /references/
 /build/
+/build-baseline/
+/benchmarks/bench_*
 *.o
 *.a
 *.dylib

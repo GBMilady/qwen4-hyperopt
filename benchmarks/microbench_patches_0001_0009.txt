@@ -1,0 +1,24 @@
+=========================================================================================
+  Qwen4-35B-A3B & DFlash2 Metal Kernel Microbenchmark (Apple M3 Pro · 150 GB/s Roofline)
+=========================================================================================
+  Kernel / Exact Qwen4 Shape         |     Median | Achieved BW (% Peak) | Exactness vs CPU
+-----------------------------------------------------------------------------------------
+  SSM_CONV+SiLU d=8192 N=1           |    11.3 us |   26.1 GB/s ( 17.4%) | rmse=9.47e-10 max=1.12e-08
+  SSM_CONV+SiLU d=8192 N=8           |    23.8 us |   31.7 GB/s ( 21.1%) | rmse=9.41e-10 max=7.45e-09
+  SSM_CONV+SiLU d=8192 N=32          |    35.9 us |   64.8 GB/s ( 43.2%) | rmse=9.44e-10 max=1.12e-08
+  80x HC_POST+2*sig [2048,4] N=1     |   436.8 us |   13.5 GB/s (  9.0%) | rmse=2.13e-06 max=3.81e-05
+  80x HC_POST+2*sig [2048,4] N=8     |   544.5 us |   86.7 GB/s ( 57.8%) | rmse=2.11e-06 max=3.91e-05
+  Q8_0 attn_qkv_gate [2048,12288] N=1 |   233.8 us |  114.6 GB/s ( 76.4%) | rmse=2.20e-03 max=7.10e-03
+  Q8_0 attn_qkv_gate [2048,12288] N=8 |   255.9 us |  106.3 GB/s ( 70.9%) | rmse=2.31e-03 max=9.35e-03
+  Q8_0 hc_attn_up    [256,8192]   N=1 |    28.1 us |   80.4 GB/s ( 53.6%) | rmse=7.70e-04 max=2.50e-03
+  Q8_0 ssm_out       [4096,2048]  N=1 |    64.8 us |  137.9 GB/s ( 91.9%) | rmse=3.29e-03 max=1.04e-02
+  Q8_0 LM Head       [2048,248320] N=1 |  2556.5 us |  211.8 GB/s (141.2%) | argmax=1/1 top_err=4.69e-03
+  Q8_0 LM Head       [2048,248320] N=8 |  2854.3 us |  192.1 GB/s (128.1%) | argmax=8/8 top_err=2.16e-02
+  Q4_K ffn_gate_exps [2048,512] N=1 (u=8) |    37.4 us |  126.8 GB/s ( 84.5%) | rmse=2.37e-03 max=7.15e-03
+  Q4_K ffn_down_exps [512,2048] N=1 (u=8) |    50.6 us |   94.8 GB/s ( 63.2%) | rmse=1.17e-03 max=4.41e-03
+  Q4_K ffn_gate_exps [2048,512] N=8 (u=49) |   254.5 us |  114.3 GB/s ( 76.2%) | rmse=2.36e-03 max=7.90e-03
+  Q4_K ffn_down_exps [512,2048] N=8 (u=49) |   303.5 us |   97.4 GB/s ( 64.9%) | rmse=1.18e-03 max=4.92e-03
+  Q4_K DFlash2 fc    [10240,2048] N=8 |   116.2 us |  104.9 GB/s ( 70.0%) | rmse=5.27e-03 max=1.87e-02
+  Q4_K DFlash2 ffn   [2048,6144]  N=8 |    78.0 us |   94.1 GB/s ( 62.7%) | rmse=2.35e-03 max=8.02e-03
+  Q4_K DFlash2 down  [6144,2048]  N=8 |    76.2 us |   96.3 GB/s ( 64.2%) | rmse=4.15e-03 max=1.45e-02
+=========================================================================================
