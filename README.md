@@ -16,11 +16,24 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 
 ---
 
+## Measured End-to-End Results (`Qwen4-35B-A3B-Cyber-Q4_K_M`, M3 Pro · 36 GB · 150 GB/s)
+
+| Profile | Decode Speed | Speedup vs Stock | % of 1-Tok 150 GB/s Roofline (`45.91 t/s`) | Lossless Verification |
+|---|---|---|---|---|
+| **Stock `llama.cpp` (`03ab4fa`)** | `25.71` (`bench`) / `26.30` (`cli` avg) | `1.00×` | `56.0–57.3%` | Canonical baseline |
+| **Patched Metal AR (`0001..0010`)** | `27.47 t/s` (`cli` avg) | `1.05×` | `59.8%` | Exact AR kernels |
+| **+ Exact Bit-Plane LM Head (`0009`)** | `28.97 t/s` (`cli` avg) | `1.10×` | `63.1%` | **3/3 greedy SHA-256 100% identical** |
+| **Full Stack Chat (`DFlash2 n=5 + BP + N_CB=2`)** | **`47.80 t/s`** avg (peak **`52.3 t/s`** math) | **`1.82×`** (`1.96×` math) | **`104.1%`** (`113.9%` math) | **3/3 greedy SHA-256 100% identical** |
+| **Full Stack Code (`DFlash2 n=5 + BP + N_CB=2`)** | **`66.61 t/s`** (`64.94%` accept) | **`2.59×`** | **`145.1%`** | **0/949 draft diffs (`308/200 == 308/200`)** |
+| **Multimodal Vision (`mmproj-BF16` + Bit-Plane AR)** | **`28.2 t/s`** gen (`229.5 t/s` img) | `1.10×` | `61.4%` | Accurately read benchmark chart PNG |
+
+---
+
 ## Verified Patch Overlay (`patches/0001..0010`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
-| `0001` | `DFlash2` `dflash.target_feature=hc_mixed` + all-SWA drafter `is_swa_bounded` fix | Unlocks lossless block-8 speculative decoding (`--draft-max 7`) for `qwen4exp` |
+| `0001` | `DFlash2` `dflash.target_feature=hc_mixed` + all-SWA drafter `is_swa_bounded` fix | Unlocks lossless `DFlash2` speculative decoding (`--spec-draft-n-max 5` optimal on M3 Pro MoE) |
 | `0002` | `SSM_CONV` 128-channel threadgroup tiling (`ne1 < 128`) | **45.7 → 11.8 µs (3.87×)** `N=1`; **39.6 → 15.1 µs (2.62×)** `N=8` |
 | `0003` | `Q4_K` compile-time `FC_mul_mv_split` half-warp dual-row (`ne00 == 512`) | `ffn_down_exps` **58.7 → 49.0 µs (+20%)** `N=1`; **372.2 → 300.5 µs (+24%)** `N=8` |
 | `0004` | `Q8_0 mul_mv` `nsg = min(4, max(1, ne00/256))` + barrier-free `NSG==1` | `hc_attn_up` **40.6 → 28.9 µs (+40%)**; `ssm_out` up to **145 GB/s (96.6% peak)** |

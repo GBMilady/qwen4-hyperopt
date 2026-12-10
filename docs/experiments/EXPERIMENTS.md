@@ -37,15 +37,30 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 | `M013` | — | Audit: `Q8_0 hc_down_inj [8192,260]` (`N=1 / N=8`) | 20.8 / 26.0 | — | baseline already optimal | 110.4 / 97.4 | `rmse=4.76e-03` | **BASELINE OK** |
 | `M014` | — | Audit: `BF16 dense_proj [2048,4096]` (`N=1 / N=8`) | 159.1 / 153.0 | — | baseline already optimal | 105.6 / 110.9 | `rmse=9.66e-04` | **BASELINE OK** |
 
-## End-to-End Model Benchmarks (`Qwen4-35B-A3B-Cyber-Q4_K_M`)
+## End-to-End Model Benchmarks (`Qwen4-35B-A3B-Cyber-Q4_K_M`, M3 Pro · 36 GB · 150 GB/s)
 
-| ID | Tier | Change Description | `pp512` (t/s) | `tg128` (t/s) | Eff. BW (GB/s) | % Roofline | Greedy Hash / Lossless | Status |
+| ID | Tier | Configuration | `pp512` / `pp2048` (t/s) | Decode `tg` (t/s) | Eff. BW (GB/s) | % 1-Tok Roofline | Greedy Lossless Check | Status |
 |---|---|---|---|---|---|---|---|---|
-| `E000` | T0 | Theoretical single-token roofline (`150 GB/s / 3.267 GB`) | — | 45.91 (limit) | 150.0 | 100.0% | — | **REF** |
-| `E001` | T1 | Stock `llama.cpp` baseline (`build-baseline`, default placement) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
-| `E002` | T1-T3 | Patched `llama.cpp` (`0001..0009`, standard LM head) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
-| `E003` | T3 | Patched `llama.cpp` + Exact Bit-Plane LM Head (`0009`, `margin=0/6`) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
-| `E004` | T4 | Patched `llama.cpp` + Bit-Plane + Lossless `DFlash2` (`hc_mixed`, `--draft-max 7`) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
+| `E000` | T0 | Physical single-token roofline (`150 GB/s / 3.267 GB`) | — | 45.91 (limit) | 150.0 | 100.0% | — | **REF** |
+| `E001` | T1 | Stock `llama.cpp` (`03ab4fa`, `DYLD_LIBRARY_PATH` isolated, `-fa on -t 6`) | 379.8 / 462.9 | **25.71** (`bench`) / **26.30** (`cli` avg) | 84.0–85.9 | 56.0–57.3% | Canonical baseline (`9c550073`, `9e7067db`, `b2ffae73`) | **BASELINE** |
+| `E002` | T1-T3 | Patched Metal (`0001..0010`, standard `Q8_0` LM head) | 369.7 / 466.2 | **25.95** (`bench`) / **27.47** (`cli` avg, **+4.4%**) | 89.7 | 59.8% | `code_c` & `math` bit-exact vs `E001`; `json` 1-ULP late tie | **RETAINED** |
+| `E003` | T3 | Patched Metal + Exact Bit-Plane LM Head (`0009`, `margin=0.0`) | 390.4 / 455.4 | **27.48** (`bench`) / **28.97** (`cli` avg, **+10.2%**) | 94.6 | 63.1% | **3/3 SHA-256 100% bit-identical** to `E002` | **RETAINED** |
+| `E004` | T4 | Patched Metal + Lossless `DFlash2` (`hc_mixed`, `n_max=7`, `BP=0`) | — | **40.80** (`cli` avg: `36.8 / 45.8 / 39.8`) | 133.3 | 88.9% | **3/3 SHA-256 100% bit-identical** to `E002`/`E003` | **RETAINED** |
+| `E005a` | T4 | Patched + `DFlash2` (`n_max=7`) + Bit-Plane (`margin=0.0`) | — | **44.50** (`cli` avg: `40.7 / 50.5 / 42.3`, **1.69×**) | 145.4 | 96.9% (`110%` math!) | **3/3 SHA-256 100% bit-identical** to `E002`–`E004` | **RETAINED** |
+| `E005b` | T4 | Patched + `DFlash2` (`n_max=7`) + Bit-Plane (`margin=6.0`) | — | 38.77 (`cli` avg: `36.2 / 42.6 / 37.5`) | 126.7 | 84.4% | 3/3 exact, but softer draft logits inflate Stage-2 survival | **REJECTED** |
+| `E005c` | T4 | **Champion Chat:** Patched + `DFlash2` (`n_max=5`) + Bit-Plane (`margin=0.0`, `N_CB=2`) | — | **47.80** (`cli` avg: `43.4 / 52.3 / 47.7`, **1.82×**) | **156.2** | **104.1%** (`114%` math!) | **3/3 SHA-256 100% bit-identical** to `E002`–`E005a` | **CHAMPION (CHAT)** |
+| `E005d` | T4 | **Champion Code:** `llama-speculative-simple` (`n_max=5`, `BP=1`, `N_CB=2`, `n=256`) | — | **66.61** (**2.59×** stock `bench`, `64.94%` accept) | **217.6** | **145.1%** | **0/949 draft-token divergence** (`308/200 == 308/200`) | **CHAMPION (PEAK)** |
+| `E006` | VLM | Multimodal Vision (`mmproj-Qwen4-35B-A3B-BF16.gguf` + Bit-Plane AR) | 229.5 (img) | **28.2** (accurately read chart KPIs `1.78×, 1.71×, 3.87×/1.72×`) | 92.1 | 61.4% | Note: `mtmd` image batches conflict with `-md DFlash2` | **VERIFIED** |
+
+### DFlash2 `--spec-draft-n-max` & `GGML_METAL_N_CB` Empirical Sweep (Apple M3 Pro · 256E-top8 MoE)
+
+| `n_max` | `BP=0` (`tok/s`) | `BP=1` (`tok/s`) | Bit-Plane Gain | Drafted / Accepted (Identical `BP=0/1`) | Accept % | `GGML_METAL_N_CB` (`n_max=5, BP=1`) |
+|---|---|---|---|---|---|---|
+| `3` | 51.74 | **58.67** | **+13.4%** | `236 / 181` (0 diff) | 76.70% | `N_CB=1`: `65.39 t/s` |
+| `4` | — | **59.24** | — | `269 / 193` | 71.75% | **`N_CB=2`: `66.61 t/s` (+1.9%, OPTIMAL)** |
+| **`5` ★** | 61.07 | **66.20–66.61** | **+8.4%** | `308 / 200` (0 diff) | 64.94% | `N_CB=4`: `63.30 t/s` (-5.0% CB split overhead) |
+| `6` | — | **63.31** | — | `349 / 204` | 58.45% | — |
+| `7` | 56.10 | **59.87** | **+6.7%** | `405 / 206` (0 diff) | 50.86% | — |
 
 ---
 
@@ -67,4 +82,11 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 - **`M012` (Patch `0010`, RETAINED):** Audited `ggml-metal-device.m` and discovered `MTLResidencySet` is a complete no-op on macOS 14.6.1 Sonoma (`@available(macOS 15.0, *)` is false), and per Strata `#6078` even `requestResidency` alone fails to prevent 400–1000 ms GPU page eviction after ~1 s idle. Implemented `useResource:` 250 ms heartbeat (`GGML_METAL_KEEPALIVE_MS=250`) with `kern.memorystatus_vm_pressure_level` pressure backoff; verified clean startup/shutdown and `75/75` tests passing.
 - **`M013`–`M014` (Audit):** Verified remaining dense weights (`Q8_0 hc_down_inj [8192,260]` at `110.4 GB/s` and `BF16 [2048,4096]` at `105.6–110.9 GB/s`) already saturate M3 Pro sustained DRAM bandwidth.
 
-*(End-to-end model entries `E001`–`E006` will be appended as soon as `Qwen4-35B-A3B-Cyber-Q4_K_M.gguf` finishes downloading.)*
+### End-to-End Series (`E001`–`E006` — Critical Real-Model Discoveries)
+
+- **macOS `LC_RPATH` A/B Isolation Trap:** Copied `build-baseline/bin/llama-bench` retained an embedded `LC_RPATH` pointing at `llama.cpp/build/bin`, silently loading patched dylibs until `DYLD_LIBRARY_PATH` was pinned per run in `scripts/bench_suite.py` (verified via `build_commit`: `03ab4fa` vs `ca1b1f7`). Always verify `build_commit` in JSON artifacts when running side-by-side macOS A/B benchmarks!
+- **`-c 0` 262K-Context Page-Cache Blowout Trap:** `llama-cli` defaults to `-c 0` (`n_ctx_train = 262,144`), allocating multi-GB KV/indexer buffers that evict the 19.4 GiB GGUF page cache on 36 GB Macs. Explicitly sizing `-c 4096`..`16384` eliminates multi-second reload stalls.
+- **Exact Bit-Plane LM Head (`margin=0.0` vs `margin=6.0`) on Real `DFlash2` Logits:** On real `Qwen4-35B-A3B` + `DFlash2`, `margin=0.0` produced **0/949 drafted-token divergences** (`236/181`, `308/200`, `405/206` identical to `BP=0`) AND **3/3 identical canonical greedy SHA-256 hashes**, while delivering **+8.4% to +13.4%** net end-to-end speedup ON TOP of `DFlash2` (and **+10.2%** over stock in AR mode!). By contrast, `margin=6.0` regressed (`E005b`: `44.5 → 38.8 t/s`) because softer draft-model logits expand Stage-2 survivors.
+- **MoE Birthday-Problem `n_max` Bell Curve (`n_max=5` Beats `n_max=7`!):** Counter-intuitively, setting `--spec-draft-n-max 5` (`N=6` verify) **beat** the full block size `n_max=7` (`N=8` verify) on **every workload** (`66.61` vs `59.87 t/s` on C11 code; `47.80` vs `44.50 t/s` on thinking chat; `36.5` vs `30.5 t/s` on 512-tok hard thinking!). Reason: on 256E-top8 MoE at 150 GB/s, `N=6` activates ~43 unique experts vs ~57.5 at `N=8`—avoiding ~1.4 GB/step of low-yield tail MoE reads where acceptance drops from `64.9% → 50.9%`.
+- **Command-Buffer Overlap (`GGML_METAL_N_CB=2`):** Sweeping `{1, 2, 4}` showed `N_CB=2` wins (`66.61 t/s` vs `65.39` at `1` and `63.30` at `4`).
+- **Multimodal Vision (`E006`):** `mmproj-Qwen4-35B-A3B-BF16.gguf` accurately OCR'd and reasoned over our Metal benchmark PNG (`229.5 t/s` prompt / `28.2 t/s` gen with Exact Bit-Plane AR). Discovered `llama.cpp`'s `mtmd` image-embedding batches fail if combined with `-md DFlash2` (`failed to process speculative batch`); `scripts/run_qwen4_m3pro.sh --vision` now auto-disables `-md` cleanly.

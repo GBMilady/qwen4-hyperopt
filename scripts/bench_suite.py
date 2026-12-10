@@ -43,6 +43,7 @@ def run_cmd(cmd, env=None, timeout=600):
     t0 = time.perf_counter()
     proc = subprocess.run(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -80,26 +81,42 @@ def run_greedy_verify(bin_dir: Path, model: Path, extra_args: list[str], env: di
             "-m", str(model),
             "-p", prompt,
             "-n", str(n_predict),
+            "-c", "4096",
             "--temp", "0",
             "--seed", "42",
             "--no-display-prompt",
             "--simple-io",
-            "-no-cnv",
+            "-st",
+            "--no-warmup",
         ] + extra_args + (draft_args or [])
         rc, out, err, dt = run_cmd(cmd, env=env)
-        # Extract llama timing stats from stderr
-        eval_m = re.search(r"eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*runs.*?\(\s*([\d.]+)\s*ms per token,\s*([\d.]+)\s*tokens per second\)", err)
-        pp_m = re.search(r"prompt eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*tokens.*?\(\s*([\d.]+)\s*ms per token,\s*([\d.]+)\s*tokens per second\)", err)
-        accept_m = re.search(r"draft acceptance rate\s*=\s*([\d.]+)", err, re.IGNORECASE)
-        norm_out = out.strip()
+        combined = out + "\n" + err
+        # Parse both classic eval-time and modern Prompt/Generation summary lines
+        eval_m = re.search(r"eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*runs.*?\(\s*([\d.]+)\s*ms per token,\s*([\d.]+)\s*tokens per second\)", combined)
+        pp_m = re.search(r"prompt eval time\s*=\s*[\d.]+\s*ms\s*/\s*(\d+)\s*tokens.*?\(\s*([\d.]+)\s*ms per token,\s*([\d.]+)\s*tokens per second\)", combined)
+        gen_m = re.search(r"Generation:\s*([\d.]+)\s*t/s", combined)
+        pr_m = re.search(r"Prompt:\s*([\d.]+)\s*t/s", combined)
+        accept_m = re.search(r"accept(?:ance|ed).*?([\d.]+)\s*%", combined, re.IGNORECASE)
+        draft_m = re.search(r"drafted\s*=\s*(\d+).*?accepted\s*=\s*(\d+)", combined, re.IGNORECASE)
+        # Extract ONLY generated tokens (strip CLI banner before "> <prompt>" and timing footer)
+        clean_out = out
+        marker = f"> {prompt}"
+        if marker in clean_out:
+            clean_out = clean_out.split(marker, 1)[1]
+        clean_out = re.sub(r"\[\s*Prompt:.*?\]\s*(?:Exiting\.\.\.\s*)?$", "", clean_out, flags=re.DOTALL).strip()
+        tg_tps = float(gen_m.group(1)) if gen_m else (float(eval_m.group(3)) if eval_m else None)
+        pp_tps = float(pr_m.group(1)) if pr_m else (float(pp_m.group(3)) if pp_m else None)
+        accept_rate = float(accept_m.group(1)) if accept_m else None
+        if accept_rate is None and draft_m and int(draft_m.group(1)) > 0:
+            accept_rate = round(100.0 * int(draft_m.group(2)) / int(draft_m.group(1)), 2)
         results[name] = {
             "rc": rc,
-            "sha256": hashlib.sha256(norm_out.encode("utf-8")).hexdigest(),
-            "output_preview": norm_out[:240],
-            "output_len_chars": len(norm_out),
-            "tg_tps": float(eval_m.group(3)) if eval_m else None,
-            "pp_tps": float(pp_m.group(3)) if pp_m else None,
-            "draft_accept_rate": float(accept_m.group(1)) if accept_m else None,
+            "sha256": hashlib.sha256(clean_out.encode("utf-8")).hexdigest(),
+            "output_preview": clean_out[:240],
+            "output_len_chars": len(clean_out),
+            "tg_tps": tg_tps,
+            "pp_tps": pp_tps,
+            "draft_accept_pct": accept_rate,
             "wall_s": round(dt, 2),
         }
         if rc != 0:
@@ -125,6 +142,7 @@ def main():
     args = ap.parse_args()
 
     env = os.environ.copy()
+    env["DYLD_LIBRARY_PATH"] = str(args.bin_dir.resolve())
     for kv in args.env:
         k, v = kv.split("=", 1)
         env[k] = v

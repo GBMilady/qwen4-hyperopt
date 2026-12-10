@@ -16,6 +16,7 @@ VISION=0
 PORT=8080
 CTX=16384
 THREADS=6      # M3 Pro has exactly 6 P-cores; pinning to 6 avoids E-core stragglers
+DRAFT_MAX=5    # Empirical M3 Pro optimum (MoE 256E-top8 union vs acceptance curve)
 MARGIN=""
 EXTRA_ARGS=()
 
@@ -24,18 +25,19 @@ usage() {
 Usage: $(basename "$0") [options] [-- extra llama.cpp args]
 
 Modes (--mode):
-  dflash2-max   (default) Patched Metal + Exact Bit-Plane LM Head + Lossless DFlash2 (--draft-max 7)
+  dflash2-max   (default) Patched Metal + Exact Bit-Plane LM Head + Lossless DFlash2 (--spec-draft-n-max 5)
   ar-bitplane   Patched Metal + Exact Bit-Plane LM Head (no speculative decoding)
   ar-exact      Patched Metal with standard full Q8_0 LM Head
-  server        Launch llama-server with DFlash2 + Bit-Plane + macOS 14+ residency keep-alive
+  server        Launch llama-server with DFlash2 (--spec-draft-n-max 5) + Bit-Plane + macOS 14+ residency keep-alive
 
 Options:
   --mode <mode>       Execution profile (default: dflash2-max)
   --vision            Attach mmproj-Qwen4-35B-A3B-BF16.gguf multimodal projector
   --ctx <n>           Context size (default: 16384)
   --port <p>          Server port for --mode server (default: 8080)
-  --margin <f>        Bit-plane exactness margin in logits (default: 0.0 for greedy, 6.0 for server/sampling)
+  --margin <f>        Bit-plane exactness margin in logits (default: 0.0; empirical M3 Pro optimum)
   --threads <n>       CPU threads for lazy PLE / sampling (default: 6 P-cores)
+  --draft-max <n>     DFlash2 draft tokens per step (default: 5; empirical M3 Pro MoE-union optimum)
   -h, --help          Show this help
 EOF
 }
@@ -46,8 +48,9 @@ while [[ $# -gt 0 ]]; do
         --vision)  VISION=1; shift ;;
         --ctx)     CTX="$2"; shift 2 ;;
         --port)    PORT="$2"; shift 2 ;;
-        --margin)  MARGIN="$2"; shift 2 ;;
-        --threads) THREADS="$2"; shift 2 ;;
+        --margin)    MARGIN="$2"; shift 2 ;;
+        --threads)   THREADS="$2"; shift 2 ;;
+        --draft-max) DRAFT_MAX="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         --)        shift; EXTRA_ARGS+=("$@"); break ;;
         *)         EXTRA_ARGS+=("$1"); shift ;;
@@ -59,9 +62,10 @@ if [ ! -f "$MODEL" ]; then
     exit 1
 fi
 
-# Always enable low-latency spin-wait and macOS 14+ useResource GPU residency keep-alive
+# Always enable low-latency spin-wait, N_CB=2 overlap, and macOS 14+ useResource GPU residency keep-alive
 export GGML_METAL_SPIN_MS="${GGML_METAL_SPIN_MS:-20}"
 export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-250}"
+export GGML_METAL_N_CB="${GGML_METAL_N_CB:-2}"
 
 COMMON_FLAGS=(
     -m "$MODEL"
@@ -71,16 +75,20 @@ COMMON_FLAGS=(
     -c "$CTX"
 )
 
+DRAFT_FLAGS=()
 if [ "$VISION" = "1" ]; then
     COMMON_FLAGS+=(--mmproj "$MMPROJ")
+    echo "[run_qwen4_m3pro] Note: --vision uses mtmd image embeddings (incompatible with DFlash2); using Exact Bit-Plane AR." >&2
+else
+    DRAFT_FLAGS=(-md "$DRAFTER" --spec-draft-n-max "$DRAFT_MAX")
 fi
 
 case "$MODE" in
     dflash2-max)
         export GGML_METAL_BITPLANE_LMHEAD="${GGML_METAL_BITPLANE_LMHEAD:-1}"
-        export GGML_METAL_BITPLANE_MARGIN="${MARGIN:-6.0}"
+        export GGML_METAL_BITPLANE_MARGIN="${MARGIN:-0.0}"
         exec "$BIN_DIR/llama-cli" "${COMMON_FLAGS[@]}" \
-            -md "$DRAFTER" --draft-max 7 \
+            "${DRAFT_FLAGS[@]}" \
             "${EXTRA_ARGS[@]}"
         ;;
     ar-bitplane)
@@ -96,9 +104,9 @@ case "$MODE" in
         ;;
     server)
         export GGML_METAL_BITPLANE_LMHEAD="${GGML_METAL_BITPLANE_LMHEAD:-1}"
-        export GGML_METAL_BITPLANE_MARGIN="${MARGIN:-6.0}"
+        export GGML_METAL_BITPLANE_MARGIN="${MARGIN:-0.0}"
         exec "$BIN_DIR/llama-server" "${COMMON_FLAGS[@]}" \
-            -md "$DRAFTER" --draft-max 7 \
+            "${DRAFT_FLAGS[@]}" \
             --port "$PORT" \
             "${EXTRA_ARGS[@]}"
         ;;
