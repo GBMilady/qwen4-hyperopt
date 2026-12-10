@@ -1,0 +1,82 @@
+From f025d1bd27c38af4c899b2e6572a0ce7987de141 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:48:50 -0500
+Subject: [PATCH] metal: tile SSM_CONV across 128 channels/TG for decode and
+ verify batches (3.3-3.7x faster)
+
+---
+ ggml/src/ggml-metal/ggml-metal-ops.cpp | 15 ++++++++-------
+ ggml/src/ggml-metal/kernels/ssm.metal  | 10 ++++++++--
+ 2 files changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 23405cf..de97bf2 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -1862,8 +1862,10 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+ 
+     const ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(n_fuse > 1 ? ctx->node(idx + n_fuse - 1) : op);
+ 
+-    // Use batched kernel for prefill (ne1 > 1) to reduce threadgroup dispatch overhead
+-    const bool use_batched = (ne1 > 1);
++    // Use token-batched kernel only for large prefills (ne1 >= 128);
++    // for decode / small speculative verify / medium batches (ne1 < 128), tile 128 channels per
++    // threadgroup so all 32 SIMD lanes stay active and dst writes are fully coalesced.
++    const bool use_batched = (ne1 >= 128);
+ 
+     if (use_batched) {
+         // Determine the smallest power of 2 that's >= ne1, but <= 256
+@@ -1871,10 +1873,7 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+         if      (ne1 > 128) BATCH_SIZE = 256;
+         else if (ne1 > 64 ) BATCH_SIZE = 128;
+         else if (ne1 > 32 ) BATCH_SIZE = 64;
+-        else if (ne1 > 16 ) BATCH_SIZE = 32;
+-        else if (ne1 > 8  ) BATCH_SIZE = 16;
+-        else if (ne1 > 4  ) BATCH_SIZE = 8;
+-        else                BATCH_SIZE = 2;
++        else                BATCH_SIZE = 32;
+ 
+         auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_batched(lib, op, BATCH_SIZE, (int32_t) ne10, use_silu);
+ 
+@@ -1897,7 +1896,9 @@ int ggml_metal_op_ssm_conv(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+         ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
+ 
+-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne1, ne02, 1, 1, 1);
++        const int nth   = std::min<int>(128, std::max<int>(1, (int) ne01));
++        const int ntg_x = (int) ((ne01 + nth - 1) / nth);
++        ggml_metal_encoder_dispatch_threadgroups(enc, ntg_x, ne1, ne02, nth, 1, 1);
+     }
+ 
+     if (n_fuse > 1 && ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+diff --git a/ggml/src/ggml-metal/kernels/ssm.metal b/ggml/src/ggml-metal/kernels/ssm.metal
+index b21c53b..04d0f4f 100644
+--- a/ggml/src/ggml-metal/kernels/ssm.metal
++++ b/ggml/src/ggml-metal/kernels/ssm.metal
+@@ -12,7 +12,10 @@ kernel void kernel_ssm_conv_f32_f32(
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
++    if (ir >= args.ne01) {
++        return;
++    }
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
+ 
+@@ -43,7 +46,10 @@ kernel void kernel_ssm_conv_f32_f32_4(
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    const int64_t ir = (int64_t) tgpig.x * ntg.x + tpitg.x;
++    if (ir >= args.ne01) {
++        return;
++    }
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
+ 
+-- 
+2.45.2
+

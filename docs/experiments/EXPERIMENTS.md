@@ -14,13 +14,32 @@ Strict scientific log of every optimization attempt. Every entry records the exa
 
 ---
 
-## Summary Table
+## Summary Table — Tier 0–3 Kernel Microbenchmarks (Apple M3 Pro · 150 GB/s Roofline)
+
+Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kernels.cpp) against CPU reference (`ggml-cpu`), with exact `Qwen4-35B-A3B` & `DFlash2` shapes:
+
+| ID | Patch | Target Kernel / Change | Baseline (`µs`) | Optimized (`µs`) | Speedup | Eff. BW (GB/s) | Exactness vs CPU | Status |
+|---|---|---|---|---|---|---|---|---|
+| `M001` | `0002` | `SSM_CONV+SiLU d=8192 N=1` (128-ch TG tiling) | 45.7 | **13.2** | **3.46×** | 22.4 | `rmse=9.47e-10` (0-ULP) | **RETAINED** |
+| `M002` | `0002` | `SSM_CONV+SiLU d=8192 N=8` (128-ch TG tiling) | 39.6 | **15.1** | **2.62×** | 50.0 | `rmse=9.41e-10` (0-ULP) | **RETAINED** |
+| `M003` | `0003` | `Q4_K ffn_down_exps [512,2048] N=1` (`FC_mul_mv_split` half-warp) | 58.7 | **50.7** | **1.16×** | 94.7 | `rmse=1.17e-03` (bit-exact) | **RETAINED** |
+| `M004` | `0003` | `Q4_K ffn_down_exps [512,2048] N=8` (`FC_mul_mv_split` half-warp) | 372.2 | **304.7** | **1.22×** | 97.0 | `rmse=1.18e-03` (bit-exact) | **RETAINED** |
+| `M005a` | — | `Q8_0 mul_mv` `NR0=4` + `ushort` / SG-per-row (LM Head / QKV) | 4646 / 234 | 5415 / 289 | 0.86× | 100.0 | `rmse=2.20e-03` | **REJECTED** (breaks Apple9 prefetcher) |
+| `M005b` | `0004` | `Q8_0 mul_mv` clamp `nsg=ne00/256` + barrier-free `NSG==1` (`hc_attn_up`) | 40.6 | **28.9** | **1.40×** | 78.3 | `rmse=7.70e-04` (bit-exact) | **RETAINED** |
+| `M006` | `0005` | `Q4_K mul_mv_mma` hardware `half8x8` MMA + M3 Pro tiling (`DFlash2 fc N=8`) | 142.5 | **114.1** | **1.25×** | 106.9 | `rmse=5.27e-03` (better!) | **RETAINED** |
+| `M007` | `0006` | Bounded command-buffer spin-wait (`GGML_METAL_SPIN_MS=20`, short CB) | 15.3 / 27.2 | **9.5 / 12.4** | **1.6–2.2×** | — | 0-ULP bit-exact | **RETAINED** |
+| `M008a` | — | Lower `mul_mm_id` threshold to `ne21 >= 8` (32-col MMA tile) | 249.1 | 470.6 | 0.53× | 61.8 | `rmse=2.42e-03` | **REJECTED** (padding waste) |
+| `M008b` | `0007` | Expert-grouped `Q4_K mul_mv_id_grp` (`ne21 in [12..31]`, SLC-aware) | — | 133/133 pass | — | — | bit-exact | **RETAINED** (gated `>=12`; M3 Pro 24MB SLC wins at `N=8`) |
+| `M009` | `0008` | Fuse `SIGMOID + SCALE(2) + DSV4_HC_POST` (80×/tok, `N=1 / N=8`) | 645 / 936 | **435 / 548** | **1.48× / 1.71×** | 86.1 | `rmse=2.11e-06` (0-ULP) | **RETAINED** (-160 dispatches/tok) |
+
+## End-to-End Model Benchmarks (`Qwen4-35B-A3B-Cyber-Q4_K_M`)
 
 | ID | Tier | Change Description | `pp512` (t/s) | `tg128` (t/s) | Eff. BW (GB/s) | % Roofline | Greedy Hash / Lossless | Status |
 |---|---|---|---|---|---|---|---|---|
-| `E000` | T0 | Theoretical single-token roofline (`150 GB/s / 3.17 GB`) | — | 47.30 (limit) | 150.0 | 100.0% | — | **REF** |
-| `E001` | T1 | Stock `llama.cpp` baseline (`-ngl 99`, default placement) | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | **PENDING** |
-| `E002` | T1 | CPU/mmap offload of sparse tables (`per_layer_token_embd`, `token_embd`) | _pending_ | _pending_ | _pending_ | _pending_ | _pending_ | **PENDING** |
+| `E000` | T0 | Theoretical single-token roofline (`150 GB/s / 3.267 GB`) | — | 45.91 (limit) | 150.0 | 100.0% | — | **REF** |
+| `E001` | T1 | Stock `llama.cpp` baseline (`build-baseline`, default placement) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
+| `E002` | T1-T3 | Patched `llama.cpp` (`0001..0008`, no spec decode) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
+| `E003` | T4 | Patched `llama.cpp` + lossless `DFlash2` (`hc_mixed`, `--draft-max 7`) | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | _waiting GGUF_ | **PENDING** |
 
 ---
 

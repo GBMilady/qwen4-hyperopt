@@ -1,0 +1,228 @@
+From 299e6a1370217430752db7fc880da839b96cfb67 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:44:11 -0500
+Subject: [PATCH] dflash2: support dflash.target_feature=hc_mixed for qwen4exp
+ and all-SWA bounded replay
+
+---
+ common/speculative.cpp  | 22 +++++++++++++++++-----
+ include/llama.h         |  9 +++++++++
+ src/llama-arch.cpp      |  1 +
+ src/llama-arch.h        |  1 +
+ src/llama-context.cpp   | 19 +++++++++++++++++--
+ src/llama-context.h     |  1 +
+ src/llama-cparams.h     |  1 +
+ src/models/qwen4exp.cpp | 11 ++++++++++-
+ 8 files changed, 57 insertions(+), 8 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 93513c9..d5516f9 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1003,6 +1003,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
+ 
+     // block-internal attention
+     bool causal_attn = false;
++    enum llama_layer_inp_feature target_feature = LLAMA_LAYER_INP_FEATURE_DEFAULT;
+ 
+     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
+     uint32_t        target_layer_ids_n = 0;
+@@ -1058,21 +1059,32 @@ protected:
+         // read the trained block size from the dflash.block_size metadata key
+         block_size = 16;
+         {
+-            char buf[32] = {};
++            char buf[64] = {};
+             if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
+                 block_size = std::atoi(buf);
+             }
+             if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0) {
+                 causal_attn = std::strcmp(buf, "true") == 0;
+             }
++            if (llama_model_meta_val_str(model_dft, "dflash.target_feature", buf, sizeof(buf)) >= 0 && buf[0] != '\0') {
++                if (std::strcmp(buf, "hc_mixed") == 0) {
++                    target_feature = LLAMA_LAYER_INP_FEATURE_HC_MIXED;
++                } else if (std::strcmp(buf, "hc_mean") == 0 || std::strcmp(buf, "default") == 0) {
++                    target_feature = LLAMA_LAYER_INP_FEATURE_DEFAULT;
++                } else {
++                    LOG_ERR("%s: unsupported dflash.target_feature='%s'\n", __func__, buf);
++                    GGML_ABORT("unsupported dflash.target_feature");
++                }
++            }
+         }
+ 
+         mask_token_id = llama_vocab_mask(llama_model_get_vocab(model_dft));
+ 
+         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
+         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
+-        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
+-                block_size, mask_token_id, target_layer_ids_n);
++        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, causal=%s, target_feature=%s\n", __func__,
++                block_size, mask_token_id, target_layer_ids_n, causal_attn ? "true" : "false",
++                target_feature == LLAMA_LAYER_INP_FEATURE_HC_MIXED ? "hc_mixed" : "default");
+     }
+ 
+     void init(const dflash_options & opt) {
+@@ -1084,9 +1096,8 @@ protected:
+         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
+ 
+         {
+-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
++            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
+             if (is_swa_bounded) {
+-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
+                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
+             }
+         }
+@@ -1129,6 +1140,7 @@ protected:
+         }
+ 
+         // turn on extraction of the target layers' input embeddings
++        llama_set_embeddings_layer_inp_feature(ctx_tgt, target_feature);
+         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
+             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
+         }
+diff --git a/include/llama.h b/include/llama.h
+index b4a6ee6..c0bc362 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1209,6 +1209,15 @@ extern "C" {
+     // Row r holds the token at batch index r, layers in ascending layer id order.
+     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
+ 
++    // Feature source exported by llama_set_embeddings_layer_inp() for hyper-connection models (e.g. qwen4exp)
++    enum llama_layer_inp_feature {
++        LLAMA_LAYER_INP_FEATURE_DEFAULT  = 0,
++        LLAMA_LAYER_INP_FEATURE_HC_MIXED = 1,
++    };
++
++    // Select which per-layer feature is exported for llama_set_embeddings_layer_inp()
++    LLAMA_API void llama_set_embeddings_layer_inp_feature(struct llama_context * ctx, enum llama_layer_inp_feature feature);
++
+     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
+     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
+     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index ddfdc43..c60c8af 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -462,6 +462,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
+     { LLM_KV_DFLASH_SELECTOR_TOP_K,                    "%s.selector_top_k"                    },
+     { LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION, "%s.selector_softcap_after_correction" },
+     { LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,                "%s.has_markov_context"                },
++    { LLM_KV_DFLASH_TARGET_FEATURE,                    "%s.target_feature"                    },
+ 
+     { LLM_KV_LILICORR_HIDDEN_SIZE,       "lilicorr.hidden_size"      },
+     { LLM_KV_LILICORR_CANDIDATE_TOPK,    "lilicorr.candidate_topk"   },
+diff --git a/src/llama-arch.h b/src/llama-arch.h
+index b908f7e..e75f286 100644
+--- a/src/llama-arch.h
++++ b/src/llama-arch.h
+@@ -508,6 +508,7 @@ enum llm_kv {
+     LLM_KV_DFLASH_SELECTOR_TOP_K,
+     LLM_KV_DFLASH_SELECTOR_SOFTCAP_AFTER_CORRECTION,
+     LLM_KV_DFLASH_HAS_MARKOV_CONTEXT,
++    LLM_KV_DFLASH_TARGET_FEATURE,
+     LLM_KV_LILICORR_HIDDEN_SIZE,
+     LLM_KV_LILICORR_CANDIDATE_TOPK,
+     LLM_KV_LILICORR_NUM_HEADS,
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index c4032da..534f6cf 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -218,8 +218,9 @@ llama_context::llama_context(
+ 
+     // +1: id n_layer() taps the output of the last layer ("input" of the head)
+     cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+-    cparams.embeddings_layer_inp_dev = false;
+-    cparams.embeddings_nextn_dev     = false;
++    cparams.embeddings_layer_inp_dev     = false;
++    cparams.embeddings_layer_inp_feature = LLAMA_LAYER_INP_FEATURE_DEFAULT;
++    cparams.embeddings_nextn_dev         = false;
+     cparams.ctx_state_src            = nullptr;
+     embd_layer_inp.resize(hparams.n_layer() + 1);
+ 
+@@ -1484,6 +1485,16 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
+     layer_inp_dev_alloc();
+ }
+ 
++void llama_context::set_embeddings_layer_inp_feature(enum llama_layer_inp_feature feature) {
++    LLAMA_LOG_DEBUG("%s: feature = %d\n", __func__, (int) feature);
++
++    if (cparams.embeddings_layer_inp_feature != feature) {
++        sched_need_reserve = true;
++    }
++
++    cparams.embeddings_layer_inp_feature = feature;
++}
++
+ bool llama_context::supports_embd_row() const {
+     // the DFlash/DSpark decoder graphs read the device buffer
+     if (model.arch != LLM_ARCH_DFLASH) {
+@@ -4814,6 +4825,10 @@ void llama_set_embeddings_layer_inp_dev(llama_context * ctx, bool value) {
+     ctx->set_embeddings_layer_inp_dev(value);
+ }
+ 
++void llama_set_embeddings_layer_inp_feature(llama_context * ctx, enum llama_layer_inp_feature feature) {
++    ctx->set_embeddings_layer_inp_feature(feature);
++}
++
+ bool llama_supports_embd_row(const llama_context * ctx) {
+     return ctx->supports_embd_row();
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index e7ababe..42be6c6 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -125,6 +125,7 @@ struct llama_context {
+     void set_embeddings_nextn(bool value, bool masked);
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
++    void set_embeddings_layer_inp_feature(enum llama_layer_inp_feature feature);
+ 
+     // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+     bool supports_embd_row() const;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 096c3d8..6e6b76d 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -63,6 +63,7 @@ struct llama_cparams {
+ 
+     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
+     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host
++    enum llama_layer_inp_feature embeddings_layer_inp_feature; // source feature for layer input extraction
+     bool embeddings_nextn_dev;     // write the unmasked h_nextn rows to a device buffer instead of host, see llama_set_embeddings_nextn_dev()
+ 
+     enum llama_context_type ctx_type;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 29950e3..ae364d4 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -506,7 +506,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     ggml_build_forward_expand(gf, res_hc);
+ 
+     for (int il = 0; il < n_layer; ++il) {
+-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
++        const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
++        const bool want_hc_mixed  = cparams.embeddings_layer_inp_feature == LLAMA_LAYER_INP_FEATURE_HC_MIXED;
++
++        if (want_layer_inp && !want_hc_mixed) {
+             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
+             cb(res->t_layer_inp[il], "layer_inp", il);
+             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
+@@ -525,6 +528,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 il);
+         ggml_tensor * cur = attn_mix.cur;
+ 
++        if (want_layer_inp && want_hc_mixed) {
++            res->t_layer_inp[il] = cur;
++            cb(res->t_layer_inp[il], "layer_inp", il);
++            ggml_build_forward_expand(gf, res->t_layer_inp[il]);
++        }
++
+         ggml_build_forward_expand(gf, cur);
+ 
+         if (hparams.is_recr(il)) {
+-- 
+2.45.2
+

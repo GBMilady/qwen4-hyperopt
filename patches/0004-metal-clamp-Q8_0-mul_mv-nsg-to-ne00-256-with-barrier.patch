@@ -1,0 +1,79 @@
+From dbd7f68e0bfd41c093b488c63733379ab435f90c Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 14:56:08 -0500
+Subject: [PATCH] metal: clamp Q8_0 mul_mv nsg to ne00/256 with barrier-free
+ NSG==1 fast path (+45% on hc_attn_up)
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp | 14 ++++++++------
+ ggml/src/ggml-metal/kernels/mul_mv.metal  | 13 ++++++++++---
+ 2 files changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 55c9cf6..fce32ee 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1138,9 +1138,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+             } break;
+         case GGML_TYPE_Q8_0:
+             {
+-                nsg = N_SG_Q8_0;
+-                nr0 = N_R0_Q8_0;
+-                smem = 32*sizeof(float)*N_R0_Q8_0;
++                const int nb_sg = std::max(1, (int) (ne00 / 256));
++                nsg  = std::min(N_SG_Q8_0, nb_sg);
++                nr0  = N_R0_Q8_0;
++                smem = nsg > 1 ? 32*sizeof(float)*N_R0_Q8_0 : 0;
+             } break;
+         case GGML_TYPE_MXFP4:
+             {
+@@ -1459,9 +1460,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+             } break;
+         case GGML_TYPE_Q8_0:
+             {
+-                nsg = N_SG_Q8_0;
+-                nr0 = N_R0_Q8_0;
+-                smem = 32*sizeof(float)*N_R0_Q8_0;
++                const int nb_sg = std::max(1, (int) (ne00 / 256));
++                nsg  = std::min(N_SG_Q8_0, nb_sg);
++                nr0  = N_R0_Q8_0;
++                smem = nsg > 1 ? 32*sizeof(float)*N_R0_Q8_0 : 0;
+             } break;
+         case GGML_TYPE_MXFP4:
+             {
+diff --git a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
+index 2bc3a07..927c96c 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -534,10 +534,8 @@ void kernel_mul_mv_q8_0_f32_impl(
+     const uint i12 = im%FC_mul_mv_ne12;
+     const uint i13 = im/FC_mul_mv_ne12;
+ 
+-  //const uint64_t offset0 = r0*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+     const uint64_t offset1 = r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+ 
+-  //device const block_q8_0 * x = (device const block_q8_0 *) (src0 + offset0);
+     device const float      * y = (device const float      *) (src1 + offset1);
+ 
+     // pointers to src0 rows
+@@ -581,7 +579,16 @@ void kernel_mul_mv_q8_0_f32_impl(
+ 
+     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+ 
+-    helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
++    if (NSG == 1) {
++        FOR_UNROLL (short row = 0; row < NR0; ++row) {
++            const float tot = simd_sum(sumf[row]);
++            if (tiisg == 0 && r0 + row < args.ne01) {
++                dst_f32[r0 + row] = tot;
++            }
++        }
++    } else {
++        helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
++    }
+ }
+ 
+ [[host_name("kernel_mul_mv_q8_0_f32")]]
+-- 
+2.45.2
+
