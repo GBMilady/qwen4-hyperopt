@@ -52,3 +52,22 @@ Every optimization commit MUST pass:
 1. **Exact Greedy Equivalence (or Quantified Floating-Point Tolerance):** On the canonical prompt suite at `--temp 0 --seed 42`, record exact token IDs and text SHA-256. Any speculative decoding optimization MUST produce **100% byte-identical greedy output** to non-speculative target inference!
 2. **Numerical Sanity:** For Metal kernel rewrites (e.g., SoA repack / fused shaders), verify logit RMSE $< 10^{-3}$ and top-1 agreement $> 99.5\%$ against reference `ggml-metal` / CPU F32.
 3. **Sustained Stability:** Benchmark across warmup + multiple repetitions (`-r 5`) to expose thermal throttling, wired-memory pressure, or allocator fragmentation.
+
+---
+
+## 3. Storage Format vs. In-Memory Execution Layout (GGUF vs. MLX)
+
+A recurring design question on Apple Silicon is whether the **MLX model format** (`safetensors` + `config.json` with separate 32-bit aligned `weight` / `scales` / `biases` tensors) is superfluous given GGUF. **It is not superfluous—GGUF and MLX optimize two orthogonal layers of the stack:**
+
+| Dimension | GGUF (Storage & Distribution Winner) | MLX `safetensors` (In-Memory GPU Layout Winner) |
+|---|---|---|
+| **Memory Layout** | **AoS interleaved blocks** (`block_q8_0` = 34 B unaligned; `block_q4_K` = 144 B with 6-bit packed sub-scales) | **SoA aligned arrays** (`uint32` packed weights + separate `fp16`/`bf16` `scales` & `biases`) |
+| **GPU Coalescing & MMA** | Requires bit-twiddling & careful lane-mapping; AoS prevents reading only high bits or scales | Native 128-bit `uint4` coalescing, trivial `simdgroup_matrix` / `Steel` / Metal 4 `NAX` tiling, ~2-op `fma(q, s, b)` dequant |
+| **Quality per Bit (~4.5 bpw)** | **Superior**: non-uniform codebooks (`IQ4_NL`, `IQ4_XS`), double-quantized k-quants (`Q4_K_M`), imatrix, and **heterogeneous per-tensor precision** (`Q8_0` dense + `Q4_K` MoE + `IQ4_NL` PLE + `BF16` in one file) | Uniform affine integer grids (`bits ∈ {2,3,4,6,8}`, `group_size ∈ {32,64,128}`); lower quality-per-bit than `Q4_K_M`/`IQ4_NL` at matched size |
+| **Memory / Lazy Streaming** | Single-file zero-copy `mmap` + native lazy CPU row-gather for multi-GB tables (e.g., 10.73 GiB PLE touching `1,152 B/tok`) | Multi-shard `safetensors` generally materialize eagerly unless custom lazy sharding is added |
+| **Ecosystem & Portability** | Cross-platform (Metal, CUDA, ROCm/HIP, Vulkan, SYCL, CPU) from one immutable artifact | First-class Apple Silicon Python/C++ graph prototyping & LoRA/QLoRA fine-tuning |
+
+**Framework Design Rule (Decouple Storage from Execution):**
+- **Keep GGUF as the single canonical on-disk artifact** (maximum quality-per-byte, zero duplicate storage, cross-platform).
+- **Apply lossless load-time GPU SoA repacking** (e.g., Patch `0009` repacking `Q8_0` `output.weight` into coalesced SoA `hi4 + d + rho` for **1.78×** `N=1` / **1.71×** `N=8` speedup without altering a single weight value, or Strata's `q4m` / `llama.cpp` CPU `Q4_0_4_8` repackers) for hot tensors where AoS GGUF blocks impede coalescing or bit-plane pruning.
+- **When MLX format itself IS worth storing:** Active Apple Silicon LoRA/QLoRA fine-tuning, rapid custom-architecture prototyping in Python, or `pp`-heavy compute-bound workloads on uniform 4-bit/8-bit models where `mlx-lm`'s `gather_qmm` / Metal 4 `NAX` kernels outpace GGUF k-quant dequant ALU.
