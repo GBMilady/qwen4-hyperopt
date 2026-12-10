@@ -53,9 +53,9 @@ def run_cmd(cmd, env=None, timeout=600):
     return proc.returncode, proc.stdout, proc.stderr, dt
 
 
-def run_llama_bench(model: Path, extra_args: list[str], env: dict, reps: int = 3, pp: str = "512,2048", tg: str = "128"):
+def run_llama_bench(bin_dir: Path, model: Path, extra_args: list[str], env: dict, reps: int = 3, pp: str = "512,2048", tg: str = "128"):
     cmd = [
-        str(LLAMA_BIN / "llama-bench"),
+        str(bin_dir / "llama-bench"),
         "-m", str(model),
         "-p", pp,
         "-n", tg,
@@ -72,11 +72,11 @@ def run_llama_bench(model: Path, extra_args: list[str], env: dict, reps: int = 3
     return {"rows": rows, "elapsed_s": round(dt, 2), "cmd": cmd}
 
 
-def run_greedy_verify(model: Path, extra_args: list[str], env: dict, n_predict: int = 128, draft_args: list[str] | None = None):
+def run_greedy_verify(bin_dir: Path, model: Path, extra_args: list[str], env: dict, n_predict: int = 128, draft_args: list[str] | None = None):
     results = {}
     for name, prompt in CANONICAL_PROMPTS.items():
         cmd = [
-            str(LLAMA_BIN / "llama-cli"),
+            str(bin_dir / "llama-cli"),
             "-m", str(model),
             "-p", prompt,
             "-n", str(n_predict),
@@ -111,7 +111,8 @@ def main():
     ap = argparse.ArgumentParser(description="Benchmark & lossless verification runner.")
     ap.add_argument("--tag", required=True, help="Experiment tag (e.g. E001_baseline)")
     ap.add_argument("--model", type=Path, required=True, help="Path to target GGUF")
-    ap.add_argument("--active-gb", type=float, default=3.17, help="Active GB/token for bandwidth utilization calc")
+    ap.add_argument("--bin-dir", type=Path, default=LLAMA_BIN, help="Directory containing llama-bench / llama-cli")
+    ap.add_argument("--active-gb", type=float, default=3.267, help="Active GB/token for bandwidth utilization calc")
     ap.add_argument("--bw-gbps", type=float, default=150.0, help="Hardware peak DRAM bandwidth (GB/s)")
     ap.add_argument("--reps", type=int, default=3)
     ap.add_argument("--pp", default="512")
@@ -139,8 +140,8 @@ def main():
     }
 
     if not args.skip_bench:
-        print(f"[{args.tag}] Running llama-bench...")
-        artifact["llama_bench"] = run_llama_bench(args.model, args.bench_arg, env, reps=args.reps, pp=args.pp, tg=args.tg)
+        print(f"[{args.tag}] Running llama-bench ({args.bin_dir})...")
+        artifact["llama_bench"] = run_llama_bench(args.bin_dir, args.model, args.bench_arg, env, reps=args.reps, pp=args.pp, tg=args.tg)
         if "rows" in artifact["llama_bench"]:
             for r in artifact["llama_bench"]["rows"]:
                 n_p, n_g, avg_ts = r.get("n_prompt", 0), r.get("n_gen", 0), r.get("avg_ts", 0.0)
@@ -153,8 +154,8 @@ def main():
             print("  llama-bench error:", artifact["llama_bench"].get("error", ""))
 
     if not args.skip_verify:
-        print(f"[{args.tag}] Running greedy lossless verification...")
-        artifact["greedy_verify"] = run_greedy_verify(args.model, args.cli_arg, env)
+        print(f"[{args.tag}] Running greedy lossless verification ({args.bin_dir})...")
+        artifact["greedy_verify"] = run_greedy_verify(args.bin_dir, args.model, args.cli_arg, env)
         for k, v in artifact["greedy_verify"].items():
             print(f"  [{k}] sha256={v['sha256'][:16]}  tg={v['tg_tps']} t/s  pp={v['pp_tps']} t/s  rc={v['rc']}")
 
