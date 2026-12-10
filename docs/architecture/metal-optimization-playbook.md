@@ -74,3 +74,16 @@ A load-time GPU repacker transforms GGUF's interleaved AoS blocks (`block_q8_0` 
 | **Zero-Expansion SoA `Q4_K`** | Split `qs` (128B aligned/swizzled) + `[d,dmin,scales]` (16B) with 0 byte growth | `0%` (`144 B / 256 w`) | Replaces `mmap` (~2–4 s load repack) | ~+5–10% on `Q4_K` (`17.3%` of active traffic → **~+1–2% e2e `tg`**), **+15–25% `pp`** | **Optional Tier-3b** once `E001–E005` exposes exact `pp` vs `tg` split |
 
 **Key Engineering Rule:** On a 150 GB/s unified-memory laptop, **never expand weight bytes** for ALU convenience during decode—only repack when it either **(a) slashes DRAM bytes via algorithmic pruning** (Patch `0009`), or **(b) targets compute-bound prefill (`pp`) / high-BW GPUs (≥400 GB/s)** without busting the wired RAM budget.
+
+---
+
+## 6. Quantization Fit Envelope on 36 GB M3 Pro (`Qwen4-35B-A3B`)
+
+Because `Qwen4-35B-A3B-Cyber-Q4_K_M` keeps all quality-critical dense weights (GDN SSM, QSA Attention, Hyper-Connections, 248K LM Head) at **`Q8_0` / `BF16`** and quantizes only the 256 routed MoE experts (`Q4_K`) and lazy CPU PLE (`IQ4_NL`), **`Q4_K_M` is Pareto-optimal for 36 GB Unified Memory (`28.3 GiB` Metal working-set cap):**
+
+| Quant | GPU Working Set (w/ Lazy PLE) | Fits 36 GB Safely? | `N=1` Active | `N=8` MoE Union (49E) | Verdict on 36 GB M3 Pro |
+|---|---|---|---|---|---|
+| **`Q4_K_M`** | **~19.9 GiB** (+8.4 GiB headroom) | **Yes** (room for KV + DFlash2 + Bit-Plane + `mmproj`) | **3.27 GB/tok** | **~3.4 GB MoE** | **Optimal** (already `Q8_0`/`BF16` on all dense/LM head; max DFlash2 speed) |
+| **`Q5_K_M`** | ~22.8 GiB (+5.5 GiB headroom) | Tight (less long-ctx KV room) | ~3.39 GB/tok | ~4.2 GB MoE | Optional fidelity bump (-10–15% DFlash2 verify speed) |
+| **`Q6_K`** | ~25.8 GiB (+2.5 GiB headroom) | Marginal (risks paging w/ KV + `mmproj`) | ~3.52 GB/tok | ~5.0 GB MoE | Too tight for full stack (DFlash2 + Bit-Plane + vision) |
+| **`Q8_0`** | **~32.8 GiB** (>28.3 GiB cap!) | **No** (exceeds Metal cap → swap/Jetsam cliff) | ~3.80 GB/tok | ~6.4 GB MoE | Requires **48 GB+ Mac** (M3/M4 Max) |
