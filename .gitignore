@@ -9,9 +9,9 @@
 .cache/
 
 # Upstream/reference clones & build outputs
-llama.cpp/
-references/
-build/
+/llama.cpp/
+/references/
+/build/
 *.o
 *.a
 *.dylib
