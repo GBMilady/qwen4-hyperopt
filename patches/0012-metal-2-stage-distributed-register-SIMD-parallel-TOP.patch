@@ -1,0 +1,336 @@
+From 47899391c126f7a83e29265af6ff8a4a2a924a5d Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 19:17:23 -0500
+Subject: [PATCH] metal: 2-stage distributed-register SIMD parallel TOP_K
+ (11.9x faster on large vocab)
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp |  22 ++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   2 +
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  12 ++
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  77 +++++++++++-
+ ggml/src/ggml-metal/kernels/argsort.metal | 140 ++++++++++++++++++++++
+ 5 files changed, 251 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index e05b3ab..ecd123f 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1913,6 +1913,28 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_part1(ggml_metal_library_t lib, const ggml_tensor * op) {
++    assert(op->op == GGML_OP_TOP_K);
++    GGML_UNUSED(op);
++    const char * name = "kernel_top_k_part1_f32_i32";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++    return res;
++}
++
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_part2(ggml_metal_library_t lib, const ggml_tensor * op) {
++    assert(op->op == GGML_OP_TOP_K);
++    GGML_UNUSED(op);
++    const char * name = "kernel_top_k_part2_f32_i32";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge(ggml_metal_library_t lib, const ggml_tensor * op) {
+     assert(op->op == GGML_OP_TOP_K);
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 9ab9072..08b595a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -164,6 +164,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fwht
+ 
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k             (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix       (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_part1       (ggml_metal_library_t lib, const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_part2       (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 920fa3b..fe56132 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1306,6 +1306,18 @@ typedef struct {
+     int32_t  top_k;  // k
+ } ggml_metal_kargs_top_k;
+ 
++typedef struct {
++    int32_t  ne00;
++    int32_t  ne01;
++    int32_t  ne02;
++    int32_t  ne03;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    int32_t  top_k;
++    int32_t  n_tiles;
++} ggml_metal_kargs_top_k_part;
++
+ // widths at or above this use the threadgroup FWHT kernel, one row per threadgroup
+ // with GGML_METAL_FWHT_TG_NT threads, instead of one row per simdgroup
+ #define GGML_METAL_FWHT_TG_MIN_N 512
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 51b7f1d..a75afe8 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -6699,6 +6699,73 @@ static int ggml_metal_op_top_k_bitonic_ncols_thold(void) {
+     return 128;
+ }
+ 
++static constexpr int GGML_METAL_TOP_K_PART_TILES = 32;
++
++static bool ggml_metal_op_top_k_use_part(const ggml_tensor * op) {
++    GGML_ASSERT(op->op == GGML_OP_TOP_K);
++    const int64_t ncols = op->src[0]->ne[0];
++    const int64_t nrows = ggml_nrows(op->src[0]);
++    const int64_t top_k = op->ne[0];
++    return op->src[0]->type == GGML_TYPE_F32 &&
++           op->type == GGML_TYPE_I32 &&
++           ggml_is_contiguous_rows(op->src[0]) &&
++           top_k >= 1 && top_k <= 32 &&
++           ncols >= 8192 &&
++           nrows <= 64;
++}
++
++static void ggml_metal_op_top_k_part(ggml_metal_op_t ctx, int idx) {
++    ggml_tensor * op = ctx->node(idx);
++
++    ggml_metal_library_t lib = ctx->lib;
++    ggml_metal_encoder_t enc = ctx->enc;
++
++    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
++    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
++
++    const int n_tiles = GGML_METAL_TOP_K_PART_TILES;
++
++    ggml_metal_kargs_top_k_part args = {
++        /*.ne00    =*/ ne00,
++        /*.ne01    =*/ ne01,
++        /*.ne02    =*/ ne02,
++        /*.ne03    =*/ ne03,
++        /*.nb01    =*/ nb01,
++        /*.nb02    =*/ nb02,
++        /*.nb03    =*/ nb03,
++        /*.top_k   =*/ (int32_t) op->ne[0],
++        /*.n_tiles =*/ n_tiles,
++    };
++
++    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
++    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
++    ggml_metal_buffer_id bid_tmp  = bid_dst;
++    bid_tmp.offs += ggml_nbytes(op);
++
++    // Stage 1: n_tiles threadgroups per row, 1 single DRAM pass
++    {
++        auto p1 = ggml_metal_library_get_pipeline_top_k_part1(lib, op);
++        ggml_metal_encoder_set_pipeline(enc, p1);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++        ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
++        ggml_metal_encoder_dispatch_threadgroups(enc, n_tiles * ne01, ne02, ne03, 256, 1, 1);
++    }
++
++    ggml_metal_op_concurrency_reset(ctx);
++
++    // Stage 2: 1 simdgroup per row merges n_tiles * top_k candidates
++    {
++        auto p2 = ggml_metal_library_get_pipeline_top_k_part2(lib, op);
++        ggml_metal_encoder_set_pipeline(enc, p2);
++        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++        ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
++        ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
++        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 32, 1, 1);
++    }
++}
++
+ bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op) {
+     GGML_ASSERT(op->op == GGML_OP_TOP_K);
+ 
+@@ -6714,7 +6781,11 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
+     const size_t tensor_bytes = ggml_nbytes(op);
+ 
+     size_t total;
+-    if (ggml_metal_op_top_k_use_radix(op)) {
++    if (ggml_metal_op_top_k_use_part(op)) {
++        const size_t part_total = tensor_bytes + (size_t) GGML_METAL_TOP_K_PART_TILES * tensor_bytes;
++        const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
++        total = part_total > bitonic ? part_total : bitonic;
++    } else if (ggml_metal_op_top_k_use_radix(op)) {
+         const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
+         total = tensor_bytes > bitonic ? tensor_bytes : bitonic;
+     } else {
+@@ -6727,7 +6798,9 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
+ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+-    if (ggml_metal_op_top_k_use_radix(op)) {
++    if (ggml_metal_op_top_k_use_part(op)) {
++        ggml_metal_op_top_k_part(ctx, idx);
++    } else if (ggml_metal_op_top_k_use_radix(op)) {
+         ggml_metal_op_top_k_radix(ctx, idx);
+     } else {
+         ggml_metal_op_top_k_bitonic(ctx, idx);
+diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
+index 6c6fcb5..d0868fa 100644
+--- a/ggml/src/ggml-metal/kernels/argsort.metal
++++ b/ggml/src/ggml-metal/kernels/argsort.metal
+@@ -592,3 +592,143 @@ kernel void kernel_moe_reduce_f32(
+     }
+     dst[token * args.ne00 + col] = sum;
+ }
++
++// Helper: insert candidate (ck, ci) across 32 lanes into distributed-register sorted top-K (K <= 32).
++// Lanes 0..K-1 hold descending (kv, -ki); lanes K..31 hold (0u, 0x7FFFFFFF).
++static inline void ggml_top_k_simd_batch_insert(
++        const uint  K,
++        const uint  lane,
++        const uint  ck,
++        const int   ci,
++        const bool  inb,
++        thread uint & kv,
++        thread int  & ki,
++        thread uint & thresh_k,
++        thread int  & thresh_i) {
++    const bool hit = inb && ((ck > thresh_k) || (ck == thresh_k && ci < thresh_i));
++    uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
++    while (mask != 0u) {
++        const uint src_lane = (uint) ctz(mask);
++        mask &= mask - 1u;
++        const uint ins_k = simd_broadcast(ck, src_lane);
++        const int  ins_i = simd_broadcast(ci, src_lane);
++        if ((ins_k > thresh_k) || (ins_k == thresh_k && ins_i < thresh_i)) {
++            const bool beat = (lane < K) && ((ins_k > kv) || (ins_k == kv && ins_i < ki));
++            const uint beat_mask = uint(simd_vote::vote_t(simd_ballot(beat)));
++            const uint pos = (uint) ctz(beat_mask);
++            const uint prev_k = simd_shuffle_up(kv, 1);
++            const int  prev_i = simd_shuffle_up(ki, 1);
++            if (lane == pos) {
++                kv = ins_k;
++                ki = ins_i;
++            } else if (lane > pos && lane < K) {
++                kv = prev_k;
++                ki = prev_i;
++            }
++            thresh_k = simd_broadcast(kv, K - 1);
++            thresh_i = simd_broadcast(ki, K - 1);
++        }
++    }
++}
++
++// 2-stage parallel partial top-K (Stage 1): n_tiles threadgroups per row, 1 single DRAM pass!
++// Each simdgroup (8 per TG = 256 threads) maintains its local top-K in distributed registers,
++// then simdgroup 0 merges the 8 simdgroups and writes tile's top-K indices to tmp.
++kernel void kernel_top_k_part1_f32_i32(
++        constant ggml_metal_kargs_top_k_part & args,
++        device const char * src0,
++        device    int32_t * tmp,
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]],
++        ushort nsg   [[simdgroups_per_threadgroup]]) {
++    const uint ncols   = (uint) args.ne00;
++    const uint K       = (uint) args.top_k;
++    const uint n_tiles = (uint) args.n_tiles;
++    const uint tile_id = tgpig.x % n_tiles;
++    const uint i01     = tgpig.x / n_tiles;
++    const uint i02     = tgpig.y;
++    const uint i03     = tgpig.z;
++
++    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
++
++    const uint tile_len = (ncols + n_tiles - 1u) / n_tiles;
++    const uint t_lo     = tile_id * tile_len;
++    const uint t_hi     = min(t_lo + tile_len, ncols);
++
++    const uint sg_len   = ((t_hi > t_lo ? (t_hi - t_lo) : 0u) + nsg - 1u) / nsg;
++    const uint sg_lo    = min(t_lo + (uint) sgitg * sg_len, t_hi);
++    const uint sg_hi    = min(sg_lo + sg_len, t_hi);
++
++    uint kv = 0u;
++    int  ki = 0x7FFFFFFF;
++    uint thresh_k = 0u;
++    int  thresh_i = 0x7FFFFFFF;
++
++    for (uint base = sg_lo; base < sg_hi; base += 32u) {
++        const uint col = base + tiisg;
++        const bool inb = col < sg_hi;
++        const uint ck  = inb ? ggml_top_k_f2ui(src0_row[col]) : 0u;
++        const int  ci  = inb ? (int) col : 0x7FFFFFFF;
++        ggml_top_k_simd_batch_insert(K, tiisg, ck, ci, inb, kv, ki, thresh_k, thresh_i);
++    }
++
++    threadgroup uint sh_k[8 * 32];
++    threadgroup int  sh_i[8 * 32];
++
++    sh_k[sgitg * 32 + tiisg] = kv;
++    sh_i[sgitg * 32 + tiisg] = ki;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (sgitg == 0) {
++        for (ushort sg = 1; sg < nsg; ++sg) {
++            const uint ck  = sh_k[sg * 32 + tiisg];
++            const int  ci  = sh_i[sg * 32 + tiisg];
++            const bool inb = (tiisg < K) && (ci != 0x7FFFFFFF);
++            ggml_top_k_simd_batch_insert(K, tiisg, ck, ci, inb, kv, ki, thresh_k, thresh_i);
++        }
++        if (tiisg < K) {
++            const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
++            tmp[(row_idx * n_tiles + tile_id) * K + tiisg] = ki;
++        }
++    }
++}
++
++// 2-stage parallel partial top-K (Stage 2): 1 simdgroup per row merges n_tiles * K candidates.
++kernel void kernel_top_k_part2_f32_i32(
++        constant ggml_metal_kargs_top_k_part & args,
++        device const char    * src0,
++        device const int32_t * tmp,
++        device       int32_t * dst,
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiisg [[thread_index_in_simdgroup]]) {
++    const uint ncols   = (uint) args.ne00;
++    const uint K       = (uint) args.top_k;
++    const uint n_tiles = (uint) args.n_tiles;
++    const uint i01     = tgpig.x;
++    const uint i02     = tgpig.y;
++    const uint i03     = tgpig.z;
++
++    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
++    const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
++    device const int32_t * tmp_row = tmp + row_idx * n_tiles * K;
++    device       int32_t * dst_row = dst + row_idx * K;
++
++    const uint total = n_tiles * K;
++    uint kv = 0u;
++    int  ki = 0x7FFFFFFF;
++    uint thresh_k = 0u;
++    int  thresh_i = 0x7FFFFFFF;
++
++    for (uint base = 0; base < total; base += 32u) {
++        const uint p   = base + tiisg;
++        const int  ci  = (p < total) ? tmp_row[p] : 0x7FFFFFFF;
++        const bool inb = (ci >= 0 && (uint) ci < ncols);
++        const uint ck  = inb ? ggml_top_k_f2ui(src0_row[ci]) : 0u;
++        ggml_top_k_simd_batch_insert(K, tiisg, ck, ci, inb, kv, ki, thresh_k, thresh_i);
++    }
++
++    if (tiisg < K) {
++        dst_row[tiisg] = ki;
++    }
++}
+-- 
+2.45.2
+

@@ -56,9 +56,10 @@ Reusable engineering reference distilled from empirical profiling, `test-backend
 
 - **`-t 6`:** Match M3 Pro's exact 6 Performance cores for CPU PLE lookup + sampling + speculative walk (avoid E-core stragglers).
 - **`-fa on`:** Always enable Flash Attention (unlocks fused Metal QSA kernels and slashes KV scratch memory).
-- **`--draft-max 7`:** Mandatory for `DFlash2` (`block_size = 8`; default `3` throws away half the block!).
+- **`--spec-draft-n-max 5`:** Empirical optimum for `Qwen4-35B-A3B` (`256E-top8` MoE) + `DFlash2` on 150 GB/s M3 Pro (beats full `n_max=7` on both chat and code due to the MoE birthday-problem expert-union bandwidth cliff!).
 - **Lazy PLE:** Leave `per_layer_token_embd.weight` (`10.73 GiB IQ4_NL`) on lazy CPU mmap (`LLAMA_LAZY_MODE_AUTO`, only `1,152 B/tok` touched) so GPU working set stays at **19.9 GiB** (cleanly under macOS's `28.3 GiB` `recommendedMaxWorkingSetSize`).
-- **Bit-Plane Margin:** Use `GGML_METAL_BITPLANE_MARGIN=0.0` for provably 100% exact greedy decoding, and `6.0`–`8.0` for stochastic sampling / server workloads (exact logits for every token down to $e^{-6} = 0.25\%$ relative probability, still 1.7× faster!).
+- **Bit-Plane Margin:** Use `GGML_METAL_BITPLANE_MARGIN=0.0` for provably 100% exact greedy decoding AND `DFlash2` drafting (softer draft logits regress at `margin=6.0`; `margin=0.0` yields `0/949` draft-token divergence and `+8.4–13.4%` speedup!).
+- **Hardware Profiling:** Set `GGML_METAL_PROFILE=1` (Patch `0016`, zero overhead when unset) to dump `MTLCommandBuffer` hardware `GPUEndTime - GPUStartTime` per op group across both target and drafter graphs.
 
 ---
 
@@ -87,3 +88,30 @@ Because `Qwen4-35B-A3B-Cyber-Q4_K_M` keeps all quality-critical dense weights (G
 | **`Q5_K_M`** | ~22.8 GiB (+5.5 GiB headroom) | Tight (less long-ctx KV room) | ~3.39 GB/tok | ~4.2 GB MoE | Optional fidelity bump (-10–15% DFlash2 verify speed) |
 | **`Q6_K`** | ~25.8 GiB (+2.5 GiB headroom) | Marginal (risks paging w/ KV + `mmproj`) | ~3.52 GB/tok | ~5.0 GB MoE | Too tight for full stack (DFlash2 + Bit-Plane + vision) |
 | **`Q8_0`** | **~32.8 GiB** (>28.3 GiB cap!) | **No** (exceeds Metal cap → swap/Jetsam cliff) | ~3.80 GB/tok | ~6.4 GB MoE | Requires **48 GB+ Mac** (M3/M4 Max) |
+
+---
+
+## 7. Round-2 Profile-Driven Breakthroughs & Hardware Laws (`Patches 0011–0016`, `[VERIFIED-M3PRO]`)
+
+Using `GGML_METAL_PROFILE=1` (`Patch 0016`), we captured true hardware `GPUEndTime - GPUStartTime` for every kernel in one `DFlash2` (`N=6`) step (`62.18 ms` target + `6.04 ms` draft + `0.33 ms` inject) and systematically eliminated the top remaining bottlenecks:
+
+1. **Patch `0011` — Fused `DFlash2` Dynamic Depthwise Conv + Anchor Pos-0 Skip:**
+   - Collapsed `build_dflash2_conv` (18 ggml ops × 20 calls = **360 Metal dispatches → 20 dispatches**) into `kernel_dflash2_conv_f32` (`GGML_OP_CUSTOM` with CPU fallback).
+   - Sliced off discarded anchor pos 0 before `DFlash2` LM Head (`[248320, 6] → [248320, 5]`), `ggml_top_k`, and `selector_hidden` (`-16.7%` drafter head/top-k work, `0` draft divergence).
+2. **Patch `0012` — 2-Stage Distributed-Register SIMD Parallel `TOP_K` (`11.9×` faster!):**
+   - Upstream `kernel_top_k_f32_i32` launched only `ne01 = 5` threadgroups across 18 M3 Pro GPU cores (72% idle!) and scanned `248,320` floats **6 times** (`1103.7 µs` = `18.3%` of `DFlash2`!).
+   - Replaced for `top_k <= 32, ncols >= 8192, nrows <= 64` with 32 tiles/row (`160` TGs) where each simdgroup maintains its descending top-K distributed across 32 lane registers (`simd_ballot` + `simd_shuffle_up`) in **1 single DRAM pass**, followed by a 1-simdgroup merge.
+   - Measured: **`1103.7 µs → 92.7 µs` (`11.9×` speedup, `-1.01 ms/step`, `534/534` `test-backend-ops` pass)**.
+3. **Patch `0013` — `Q4_K` Split `N_R0=8` Register-Cached `y` Reuse (`ffn_down_exps` `1.51×` faster!):**
+   - `ffn_down_exps [512, 2048, 256]` (`N=6`) took `209.6 µs` (`8.38 ms`) vs `139.9 µs` (`5.60 ms`) for identical-byte `ffn_gate_exps` because `N_R0_Q4_K=2` launched `24,576` tiny 1 KB threadgroups/layer and reloaded the `2 KB` `y` vector `98,304` times (`196 MB` of `y` traffic!).
+   - Bumped `N_R0_Q4_K_SPLIT = 8` (4 rows per 16-lane half-warp reusing `yl/yh/sumy` already in registers, `4×` fewer TGs and `4×` fewer `y` loads).
+   - Measured: **`209.6 µs → 138.6 µs` (`8.38 ms → 5.54 ms`, `-2.84 ms/step`, `275/275` `MUL_MAT`/`MUL_MAT_ID` pass)** — now faster than `ffn_gate_exps`!
+4. **Patch `0014` — Apple9 `Q8_0` & `BF16` `mul_mv_mma` Register-Pressure & Occupancy Tiling:**
+   - A 17-variant standalone sweep (`scratch/bench_q8_n6.mm`) proved upstream M3-Ultra tiling (`nt=4, nsg=4` for `M>4096`; `nt=2, nsg=8` for `M<=4096`) spills registers (`102 GB/s`) and hits an occupancy cliff (`96 GB/s`) on 18-core M3 Pro.
+   - Setting `nt=1, nsg=8` for `Q8_0 (rt=1, K>=1024)` (`126–151 GB/s`), `nt=2, nsg=min(4, nb/2)` for `Q8_0 (K<1024)` (`175 GB/s`), and capping `BF16` `nt<=2` cut target GPU time by **`-3.94 ms/step`** (`60.65 → 56.71 ms`, `377/377` unit tests pass).
+5. **Patch `0015` — `32×16` Tiled Coalesced F32 2D Transpose Copy (`3.36×` faster!):**
+   - `CONT conv_input [9, 8192]` across 30 GDN layers spent `24.9 µs × 30 = 0.75 ms` doing 32-way uncoalesced `32 KB`-strided reads + 3× 64-bit integer divisions per element.
+   - Added bank-conflict-free `tile[16][33]` `kernel_cpy_f32_f32_2d_trans` for `nb01 == 4 && nb00 > 4`: **`24.9 µs → 7.4 µs` (`0.75 ms → 0.22 ms`, `-0.53 ms/step`, `91/91` `CPY/CONT` pass)**.
+6. **Hardware Law Discovered (2 Negative Results — DO NOT RE-TRY on `N=6` 24 MB SLC):**
+   - **The 24 MB SLC Working-Set Law for MoE Fusion:** At `N=6`, one MoE projection (`gate_exps` OR `up_exps`, `~43 × 576 KB = 24.8 MB`) fits right inside M3 Pro's 24 MB SLC, hitting **175–181 GB/s** on duplicate experts. Fusing `gate_exps + up_exps + SwiGLU` doubled the active working set to **`49.6 MB` (>2× SLC)**, thrashing SLC and regressing `11.24 ms → 16.06 ms` (**+43% slower** — REJECTED).
+   - **Grouped `mul_mv_id_grp` at `N=6` (`GRP_MIN_N=4`):** Regressed `ffn_gate/up_exps` from `5.65/5.59 ms → 11.31/11.22 ms` (**2× slower** — REJECTED), confirming Patch `0007`'s `ne21 >= 12` gate is optimal on M3 Pro because the 24 MB SLC already deduplicates `N=6` experts for free without `map0` + barrier overhead.

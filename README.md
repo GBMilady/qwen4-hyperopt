@@ -11,7 +11,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 1. **Roofline-First Engineering:** Every model begins with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) computing active bytes/token, sparse CPU-offloadable tables, GPU-wired working set, and physical memory-bandwidth ceiling.
 2. **Zero Further Quantization:** All optimizations preserve exact weight precision and target output distribution. Any change that alters greedy outputs or degrades KL/perplexity beyond floating-point accumulation noise is rejected and logged.
 3. **Hypothesis → Diff → Measure → Verify:** Every kernel tweak, runtime flag, memory-placement rule, and speculative drafter is recorded in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md) with reproducible commands, achieved GB/s (% of roofline), negative results, and lossless verification hashes.
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 10 verified Metal/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 16 verified Metal/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh).
 5. **Cross-Project & Cross-Platform Reuse:** Both Apple Silicon findings ([`docs/architecture/metal-optimization-playbook.md`](docs/architecture/metal-optimization-playbook.md)) and non-Mac / multi-GPU / distributed findings ([`docs/architecture/cross-platform-distributed-findings.md`](docs/architecture/cross-platform-distributed-findings.md)) are explicitly tagged by verification status (`[VERIFIED-M3PRO]`, `[OBSERVED-STRATA-SRC]`, `[UNVERIFIED-DESIGN]`) for direct reuse across parallel projects.
 
 ---
@@ -22,14 +22,14 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 |---|---|---|---|---|
 | **Stock `llama.cpp` (`03ab4fa`)** | `25.71` (`bench`) / `26.30` (`cli` avg) | `1.00×` | `56.0–57.3%` | Canonical baseline |
 | **Patched Metal AR (`0001..0010`)** | `27.47 t/s` (`cli` avg) | `1.05×` | `59.8%` | Exact AR kernels |
-| **+ Exact Bit-Plane LM Head (`0009`)** | `28.97 t/s` (`cli` avg) | `1.10×` | `63.1%` | **3/3 greedy SHA-256 100% identical** |
-| **Full Stack Chat (`DFlash2 n=5 + BP + N_CB=2`)** | **`47.80 t/s`** avg (peak **`52.3 t/s`** math) | **`1.82×`** (`1.96×` math) | **`104.1%`** (`113.9%` math) | **3/3 greedy SHA-256 100% identical** |
-| **Full Stack Code (`DFlash2 n=5 + BP + N_CB=2`)** | **`66.61 t/s`** (`64.94%` accept) | **`2.59×`** | **`145.1%`** | **0/949 draft diffs (`308/200 == 308/200`)** |
+| **+ Exact Bit-Plane AR (`0001..0016`)** | **`30.34 t/s`** (`bench tg128`; `pp2048: 491.8`) | **`1.18×`** | **`66.1%`** | **3/3 greedy SHA-256 100% identical** |
+| **Full Stack Chat (`0001..0016 + DFlash2 n=5 p=0.45`)** | **`50.10 t/s`** avg (peak **`53.4 t/s`** math) | **`1.90×`** (`2.03×` math) | **`109.1%`** (`116.3%` math) | **3/3 greedy SHA-256 100% identical** |
+| **Full Stack Code (`0001..0016 + DFlash2 n=5 N_CB=1`)** | **`67.02 t/s`** (`64.94%` accept) | **`2.61×`** | **`146.0%`** | **0/308 draft diffs (`308/200 == 308/200`)** |
 | **Multimodal Vision (`mmproj-BF16` + Bit-Plane AR)** | **`28.2 t/s`** gen (`229.5 t/s` img) | `1.10×` | `61.4%` | Accurately read benchmark chart PNG |
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0010`)
+## Verified Patch Overlay (`patches/0001..0016`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
@@ -43,6 +43,12 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0008` | Graph fusion `SIGMOID + SCALE(2.0) + DSV4_HC_POST` (`FC_dsv4_hc_post_sig2`) | **-160 Metal dispatches/tok**; **645 → 437 µs (1.48×)** `N=1`, **936 → 545 µs (1.72×)** `N=8` |
 | `0009` | Exact 2-Stage Bit-Plane `Q8_0` LM Head (`N=1` scalar + `N=2..8` direct-register MMA) | **4546 → 2557 µs (1.78×, 212 GB/s eff)** `N=1`; **4799 → 2804 µs (1.71×, 196 GB/s eff)** `N=8`; **100% exact argmax** |
 | `0010` | macOS 14+ `useResource:` GPU residency keep-alive (`250 ms`) with VM pressure backoff | Eliminates 400–1000 ms post-idle GPU page eviction stalls on Sonoma & Sequoia |
+| `0011` | Fused Metal `DFlash2` dynamic depthwise conv (`360→20` ops) + skip anchor pos-0 logits/top-k | **-340 dispatches/draft step**, `-16.7%` drafter LM head/top-k work, `0` draft divergence |
+| `0012` | 2-stage distributed-register SIMD parallel `TOP_K` (`160` TGs, 1 DRAM pass) | `DFlash2` `TOP_K [248320,5]` **1103.7 → 92.7 µs (11.91×, `-1.01 ms/step`)**, `534/534` pass |
+| `0013` | `Q4_K` split `N_R0=8` register-cached `y` reuse (`ne00 == 512`) | `ffn_down_exps` **209.6 → 138.6 µs (1.51×, `-2.84 ms/step`, `179+ GB/s` eff)**, `275/275` pass |
+| `0014` | Apple9 `Q8_0` (`nt=1,nsg=8` `K≥1024`; `nt=2,nsg=4` `K<1024`) + `BF16` `nt≤2` MMA tiling | Target GPU **60.65 → 56.71 ms (`-3.94 ms/step`)**, `ssm_out` `150.7 GB/s`, `377/377` pass |
+| `0015` | `32×16` bank-conflict-free tiled coalesced F32 2D transpose copy (`nb01 == 4`) | 30× GDN `CONT conv_input` **24.9 → 7.4 µs (3.36×, `-0.53 ms/step`)**, `91/91` pass |
+| `0016` | Opt-in `GGML_METAL_PROFILE=1` hardware `GPUStartTime/GPUEndTime` per-op profiler | Zero overhead when unset; exact microsecond GPU breakdown for any GGUF model |
 
 ---
 
