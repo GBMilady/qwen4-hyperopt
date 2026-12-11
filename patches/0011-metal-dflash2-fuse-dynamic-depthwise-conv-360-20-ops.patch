@@ -1,8 +1,8 @@
 From 93d5019deca4cd873a6fbdfe3c75cc190fb3884c Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 19:11:32 -0500
-Subject: [PATCH] metal/dflash2: fuse dynamic depthwise conv (360->20 ops) &
- skip anchor pos 0 logits/top-k
+Subject: [PATCH 11/18] metal/dflash2: fuse dynamic depthwise conv (360->20
+ ops) & skip anchor pos 0 logits/top-k
 
 ---
  ggml/src/ggml-cpu/ops.cpp                 | 46 ++++++++++++++++++++++-

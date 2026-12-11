@@ -1,8 +1,8 @@
 From 299e6a1370217430752db7fc880da839b96cfb67 Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:44:11 -0500
-Subject: [PATCH] dflash2: support dflash.target_feature=hc_mixed for qwen4exp
- and all-SWA bounded replay
+Subject: [PATCH 01/18] dflash2: support dflash.target_feature=hc_mixed for
+ qwen4exp and all-SWA bounded replay
 
 ---
  common/speculative.cpp  | 22 +++++++++++++++++-----

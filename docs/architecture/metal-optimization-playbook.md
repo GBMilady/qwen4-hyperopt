@@ -115,3 +115,31 @@ Using `GGML_METAL_PROFILE=1` (`Patch 0016`), we captured true hardware `GPUEndTi
 6. **Hardware Law Discovered (2 Negative Results — DO NOT RE-TRY on `N=6` 24 MB SLC):**
    - **The 24 MB SLC Working-Set Law for MoE Fusion:** At `N=6`, one MoE projection (`gate_exps` OR `up_exps`, `~43 × 576 KB = 24.8 MB`) fits right inside M3 Pro's 24 MB SLC, hitting **175–181 GB/s** on duplicate experts. Fusing `gate_exps + up_exps + SwiGLU` doubled the active working set to **`49.6 MB` (>2× SLC)**, thrashing SLC and regressing `11.24 ms → 16.06 ms` (**+43% slower** — REJECTED).
    - **Grouped `mul_mv_id_grp` at `N=6` (`GRP_MIN_N=4`):** Regressed `ffn_gate/up_exps` from `5.65/5.59 ms → 11.31/11.22 ms` (**2× slower** — REJECTED), confirming Patch `0007`'s `ne21 >= 12` gate is optimal on M3 Pro because the 24 MB SLC already deduplicates `N=6` experts for free without `map0` + barrier overhead.
+
+---
+
+## 8. Round-3 Cold-DRAM & Dispatch-Elimination Laws (`Patches 0017–0018`, `[VERIFIED-M3PRO]`)
+
+Benchmarking on **100% cold DRAM** (>72 MB ring buffers bypassing the 24 MB SLC, `scratch/bench_cold_dram_r3.mm` & `scratch/bench_q4k_t1_t6.mm`) exposed a second tier of Apple9 hardware laws invisible to SLC-warm microbenchmarks:
+
+1. **The `Q4_K` MoE `T=1` vs `T>=2` Phase Transition (`Patch 0017`):**
+   - Upstream `kernel_mul_mv_id_q4_K_f32` uses `nr0=2, nsg=2` for ALL batch sizes.
+   - **Cold-DRAM sweep on `ffn_gate/up_exps [2048, 512, 256] x 8`:**
+     - At `T=1` (AR decode, 8 active experts = `4.7 MB`): `nr0=2, nsg=2` wins (`73.5 µs` vs `114.0 µs` for `nr0=4, nsg=4`) because fewer active experts need finer row-parallelism.
+     - At `T=6` (DFlash2 verify, ~42 unique experts = `24.8 MB`, 48 pairs): `nr0=2, nsg=2` launches **6,144 TGs** and stalls at **`290.4 µs` (`85.3 GB/s`)**, whereas **`nr0=4, nsg=4` (`kernel_mul_mv_id_q4_K_f32_nr4`)** launches 4× fewer TGs, halves `y` reloads, and hits **`193.7 µs` (`127.9 GB/s` — `1.50×` faster!!)**.
+   - In-graph hardware profile (`GGML_METAL_PROFILE=1`): `ffn_gate_exps` **`191.7 → 148.8 µs`** (`-1.72 ms/step`), `ffn_up_exps` **`187.8 → 148.7 µs`** (`-1.56 ms/step`) = **`-3.28 ms/step`**, `133/133` `MUL_MAT_ID(q4_K)` tests pass.
+2. **Cold-DRAM Few-Row Wide-K Wave Quantization (`Patch 0017`):**
+   - For `ne01 <= 512 && ne00 >= 2048` (`hc_attn_down_inject [8192,260]`, `hc_ffn_down_inject [8192,260]`, `ffn_gate_inp [2048,256]`), `nt=1` launches only 32–33 TGs across 18 M3 Pro cores (`1.8` TGs/core). Doubling `nsg = 8 → 16` doubles per-core DRAM latency hiding: cold-DRAM `hc_attn_dn` jumped **`56.3 → 21.5 µs` (`2.62×` faster, `40.2 → 105.3 GB/s`)**!
+3. **Bit-Plane Stage 1 `NT=2, NSG=8` + Exact IEEE-754 Round-Up FP16 Bounds (`Patch 0017`):**
+   - Changing Stage 1 MMA from `NT=4, NSG=4` → **`NT=2, NSG=8`** (same 4 KB smem, 2× finer K-split across 15,520 TGs) AND storing `hi_bounds` as **IEEE-754 round-toward-+∞ FP16** (`bp_float_to_half_up`) halves `hi_bounds` DRAM traffic (`-12 MB/step` across target + drafter) with **100% mathematical exactness** (`output.weight` **`2.83 → 2.57 ms`**, `-0.52 ms/step`).
+4. **Zero-SLC-Risk Elementwise Chain Fusions (`Patch 0017`, `-220` dispatches/step, `-1.52 ms/step` GPU):**
+   - `GGML_METAL_FUSION_SHEXP_GATE_ADD` (`SIGMOID + MUL + ADD`, 40×): **`0.82 → 0.16 ms`** (`-0.66 ms/step`, `-80` dispatches).
+   - `GGML_METAL_FUSION_GDN_GATE` (`ADD + SOFTPLUS + MUL`, 30×): **`0.63 → 0.28 ms`** (`-0.35 ms/step`, `-60` dispatches; exact `unary.metal` `log1p` polynomial).
+   - `GGML_METAL_FUSION_HC_SCALE_SILU` (`SCALE [+ VIEW] + SILU`, 80×, dual-output `outs={0}`): **`0.81 → 0.30 ms`** (`-0.51 ms/step`, `-80` dispatches).
+5. **macOS `IOGPU` Command-Queue Isolation Law (`Patch 0017` Fix for `Patch 0010`):**
+   - Submitting background `useResource:` keep-alive CBs onto `dev->mtl_queue` while `N_CB=1` chunked `graph_compute` is mid-`enqueue`/`commit` during a `>250 ms` prefill (`pp512`) deadlocks macOS Sonoma's `IOGPUCommandQueueSubmitCommandBuffers`!
+   - **Rule:** Always isolate background keep-alive heartbeats onto their own dedicated `[dev->mtl_device newCommandQueue]` (`ka_queue`) with a `>= 1000 ms` idle floor.
+6. **CPU Greedy Argmax Overhead & Upstream `--backend-sampling` Deadlock (`Patch 0018` + Negative Finding):**
+   - Upstream `common_sampler_sample` at `--temp 0` allocates/fills `248,320 × 12 B = 2.98 MB` of `llama_token_data` structs per token (**18 MB writes/step**) and partial-sorts all 248K entries via `top_k(40)` before taking index 0!
+   - A 2-level ARM64 NEON block-max argmax fast-path (4-way `vmaxq_f32` over 256-float blocks, skipping 99% of blocks with exact first-index tie-break) cuts `sampling time` **`61.9 → 30.3 ms` (`2.04×` faster)**. (Note: a naive scalar `if (v > best_val)` loop regressed to `115 ms` due to serial `fcmp+fcsel` dependency chains — always vectorize 248K scans!)
+   - **Negative Finding (DO NOT ENABLE WITH `DFlash2`):** Enabling `--backend-sampling` (`llama_set_sampler` on `ctx_tgt`) deadlocks/stalls on `qwen4exp` + `DFlash2` in both `llama-cli` and `llama-speculative-simple`. Keep CPU NEON fast-path until upstream resolves backend-sampler synchronization with DFlash2 device-feature extraction.

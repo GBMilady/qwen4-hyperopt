@@ -1,8 +1,8 @@
 From dbd7f68e0bfd41c093b488c63733379ab435f90c Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:56:08 -0500
-Subject: [PATCH] metal: clamp Q8_0 mul_mv nsg to ne00/256 with barrier-free
- NSG==1 fast path (+45% on hc_attn_up)
+Subject: [PATCH 04/18] metal: clamp Q8_0 mul_mv nsg to ne00/256 with
+ barrier-free NSG==1 fast path (+45% on hc_attn_up)
 
 ---
  ggml/src/ggml-metal/ggml-metal-device.cpp | 14 ++++++++------

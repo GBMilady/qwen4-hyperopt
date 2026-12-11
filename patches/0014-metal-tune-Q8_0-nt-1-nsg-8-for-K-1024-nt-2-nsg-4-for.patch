@@ -1,8 +1,8 @@
 From d98abc3627c0f2e8e3c7230d0317b4814d31b398 Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 19:23:46 -0500
-Subject: [PATCH] metal: tune Q8_0 (nt=1,nsg=8 for K>=1024; nt=2,nsg=4 for
- K<1024) & BF16 MMA tiling for M3 Pro (-3.9ms/step)
+Subject: [PATCH 14/18] metal: tune Q8_0 (nt=1,nsg=8 for K>=1024; nt=2,nsg=4
+ for K<1024) & BF16 MMA tiling for M3 Pro (-3.9ms/step)
 
 ---
  ggml/src/ggml-metal/ggml-metal-device.cpp | 17 +++++++++++++++++

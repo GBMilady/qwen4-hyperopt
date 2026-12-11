@@ -1,8 +1,8 @@
 From 69fdc7642965d78b90626080a4cd1c279a768c2b Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:57:51 -0500
-Subject: [PATCH] metal: add hardware simdgroup MMA Q4_K mul_mv_mma kernel and
- M3 Pro (18-core) tiling (+17% DFlash2 fc)
+Subject: [PATCH 05/18] metal: add hardware simdgroup MMA Q4_K mul_mv_mma
+ kernel and M3 Pro (18-core) tiling (+17% DFlash2 fc)
 
 ---
  ggml/src/ggml-metal/ggml-metal-common.cpp    |   2 +-

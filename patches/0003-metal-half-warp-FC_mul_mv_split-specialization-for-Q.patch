@@ -1,8 +1,8 @@
 From 740bd7bcbbc7b553ba78cb6f471c1aafe72eafca Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:51:07 -0500
-Subject: [PATCH] metal: half-warp FC_mul_mv_split specialization for Q4_K
- ne00==512 (+21% on ffn_down_exps)
+Subject: [PATCH 03/18] metal: half-warp FC_mul_mv_split specialization for
+ Q4_K ne00==512 (+21% on ffn_down_exps)
 
 ---
  ggml/src/ggml-metal/ggml-metal-device.cpp |  6 ++

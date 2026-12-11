@@ -1,8 +1,8 @@
 From f025d1bd27c38af4c899b2e6572a0ce7987de141 Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:48:50 -0500
-Subject: [PATCH] metal: tile SSM_CONV across 128 channels/TG for decode and
- verify batches (3.3-3.7x faster)
+Subject: [PATCH 02/18] metal: tile SSM_CONV across 128 channels/TG for decode
+ and verify batches (3.3-3.7x faster)
 
 ---
  ggml/src/ggml-metal/ggml-metal-ops.cpp | 15 ++++++++-------

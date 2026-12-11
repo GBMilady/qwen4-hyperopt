@@ -68,7 +68,7 @@ fi
 # Always enable low-latency spin-wait, N_CB=1 256-node chunked streaming, and macOS 14+ useResource GPU residency keep-alive
 export DYLD_LIBRARY_PATH="$BIN_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 export GGML_METAL_SPIN_MS="${GGML_METAL_SPIN_MS:-20}"
-export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-250}"
+export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-500}"
 export GGML_METAL_N_CB="${GGML_METAL_N_CB:-1}"
 if [ "$PROFILE" = "1" ]; then
     export GGML_METAL_PROFILE=1

@@ -1,7 +1,7 @@
 From 47899391c126f7a83e29265af6ff8a4a2a924a5d Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 19:17:23 -0500
-Subject: [PATCH] metal: 2-stage distributed-register SIMD parallel TOP_K
+Subject: [PATCH 12/18] metal: 2-stage distributed-register SIMD parallel TOP_K
  (11.9x faster on large vocab)
 
 ---

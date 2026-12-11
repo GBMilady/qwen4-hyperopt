@@ -1,7 +1,7 @@
 From c6749fea74caae5ce4dd9a12c4bd01d9b02adb20 Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 19:19:59 -0500
-Subject: [PATCH] metal: Q4_K split N_R0=8 register-cached y reuse
+Subject: [PATCH 13/18] metal: Q4_K split N_R0=8 register-cached y reuse
  (ffn_down_exps 209.6->138.6us, -2.84ms/step)
 
 ---

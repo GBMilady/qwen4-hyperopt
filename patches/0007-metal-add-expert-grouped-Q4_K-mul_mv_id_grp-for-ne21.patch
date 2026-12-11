@@ -1,8 +1,8 @@
 From f1d34ed4090026c2af64bdbefb91a86ce4eb531d Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:02:35 -0500
-Subject: [PATCH] metal: add expert-grouped Q4_K mul_mv_id_grp for ne21 in
- [12..31] (M3 Pro SLC-aware threshold)
+Subject: [PATCH 07/18] metal: add expert-grouped Q4_K mul_mv_id_grp for ne21
+ in [12..31] (M3 Pro SLC-aware threshold)
 
 ---
  ggml/src/ggml-metal/ggml-metal-device.cpp |  38 +++

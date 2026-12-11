@@ -1,8 +1,8 @@
 From d90798e9971163f23dd89d1b89cab0d7e66b6cf5 Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:21:09 -0500
-Subject: [PATCH] metal: add macOS 14+ useResource GPU residency keep-alive
- with VM pressure backoff
+Subject: [PATCH 10/18] metal: add macOS 14+ useResource GPU residency
+ keep-alive with VM pressure backoff
 
 ---
  ggml/src/ggml-metal/ggml-metal-device.m | 152 +++++++++++++++++++++---

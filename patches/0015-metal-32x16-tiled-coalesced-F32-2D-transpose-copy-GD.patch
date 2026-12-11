@@ -1,7 +1,7 @@
 From e98c195c67b3bfdeb2a477a2835dccbb2d9b31a3 Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 19:30:07 -0500
-Subject: [PATCH] metal: 32x16 tiled coalesced F32 2D transpose copy (GDN
+Subject: [PATCH 15/18] metal: 32x16 tiled coalesced F32 2D transpose copy (GDN
  conv_input 24.9->7.4us, 3.36x faster)
 
 ---

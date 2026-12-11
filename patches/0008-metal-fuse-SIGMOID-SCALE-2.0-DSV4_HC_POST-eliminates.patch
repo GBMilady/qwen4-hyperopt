@@ -1,8 +1,8 @@
 From 524ca72928e755c9f89b3f12f65c0bbe3291376e Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:04:08 -0500
-Subject: [PATCH] metal: fuse SIGMOID + SCALE(2.0) + DSV4_HC_POST (eliminates
- 160 dispatches/token on qwen4exp)
+Subject: [PATCH 08/18] metal: fuse SIGMOID + SCALE(2.0) + DSV4_HC_POST
+ (eliminates 160 dispatches/token on qwen4exp)
 
 ---
  ggml/src/ggml-metal/ggml-metal-device.cpp | 24 ++++++++++-

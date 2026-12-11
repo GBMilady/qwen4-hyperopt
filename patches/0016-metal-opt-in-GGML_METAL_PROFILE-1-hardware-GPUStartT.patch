@@ -1,7 +1,7 @@
 From 02f508d2e6224e9f7fc050ab1eff83c9b0b7598d Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 19:30:07 -0500
-Subject: [PATCH] metal: opt-in GGML_METAL_PROFILE=1 hardware
+Subject: [PATCH 16/18] metal: opt-in GGML_METAL_PROFILE=1 hardware
  GPUStartTime/GPUEndTime per-op profiler (zero overhead when unset)
 
 ---
