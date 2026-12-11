@@ -1,0 +1,46 @@
+{
+  "tag": "E009c_r4_chat_n5_p45_ncb1",
+  "timestamp": "20261210_225626",
+  "model": "Qwen4-35B-A3B-Cyber-Q4_K_M.gguf",
+  "active_gb_per_tok": 3.267,
+  "hw_bw_gbps": 150.0,
+  "env_overrides": [
+    "GGML_METAL_BITPLANE_LMHEAD=1",
+    "GGML_METAL_BITPLANE_MARGIN=0.0",
+    "GGML_METAL_SPIN_MS=20",
+    "GGML_METAL_N_CB=1",
+    "GGML_METAL_KEEPALIVE_MS=500"
+  ],
+  "greedy_verify": {
+    "code_c": {
+      "rc": 0,
+      "sha256": "2c004dc1cb3ab803ffa04c930cc088efac2d2f0e70d8548b38d8307bf35e24c9",
+      "output_preview": "[Start thinking]\n\nWe need a lock-free SPSC ring buffer in C11 using stdatomic.h with acquire-release ordering. Output code only.\n\nLet me write a clean implementation.\n\nKey points:\n- Power-of-two capacity, mask indexing.\n- Separate cache lin",
+      "output_len_chars": 545,
+      "tg_tps": 44.3,
+      "pp_tps": 3.6,
+      "draft_accept_pct": null,
+      "wall_s": 21.09
+    },
+    "reasoning_math": {
+      "rc": 0,
+      "sha256": "9e7067dbf83c54836d68c36feae7ea2d5a68c37c91ddb6d308e28aaf24cb75a4",
+      "output_preview": "[Start thinking]\n\nWe have 256 experts, each token independently activates 8 experts chosen uniformly at random (presumably 8 distinct experts per token, uniformly random subset of size 8). We want expected number of distinct experts activat",
+      "output_len_chars": 462,
+      "tg_tps": 51.7,
+      "pp_tps": 23.9,
+      "draft_accept_pct": null,
+      "wall_s": 8.11
+    },
+    "structured_json": {
+      "rc": 0,
+      "sha256": "ad9ee57f747f7b11d75d14e113e50258f1929ced725e2aaf1f8a8f981d3cbfd7",
+      "output_preview": "[Start thinking]\n\nThe user wants a JSON object summarizing Apple M3 Pro specs. Let me recall the M3 Pro specs.\n\nApple M3 Pro (announced October 2023):\n- CPU: 12 cores (up to 6 performance + 6 efficiency) or 11 cores (5 performance + 6 effic",
+      "output_len_chars": 410,
+      "tg_tps": 49.0,
+      "pp_tps": 105.7,
+      "draft_accept_pct": null,
+      "wall_s": 5.26
+    }
+  }
+}

@@ -11,7 +11,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 1. **Roofline-First Engineering:** Every model begins with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) computing active bytes/token, sparse CPU-offloadable tables, GPU-wired working set, and physical memory-bandwidth ceiling.
 2. **Zero Further Quantization:** All optimizations preserve exact weight precision and target output distribution. Any change that alters greedy outputs or degrades KL/perplexity beyond floating-point accumulation noise is rejected and logged.
 3. **Hypothesis → Diff → Measure → Verify:** Every kernel tweak, runtime flag, memory-placement rule, and speculative drafter is recorded in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md) with reproducible commands, achieved GB/s (% of roofline), negative results, and lossless verification hashes.
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 18 verified Metal/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 19 verified Metal/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh).
 5. **Cross-Project & Cross-Platform Reuse:** Both Apple Silicon findings ([`docs/architecture/metal-optimization-playbook.md`](docs/architecture/metal-optimization-playbook.md)) and non-Mac / multi-GPU / distributed findings ([`docs/architecture/cross-platform-distributed-findings.md`](docs/architecture/cross-platform-distributed-findings.md)) are explicitly tagged by verification status (`[VERIFIED-M3PRO]`, `[OBSERVED-STRATA-SRC]`, `[UNVERIFIED-DESIGN]`) for direct reuse across parallel projects.
 
 ---
@@ -29,7 +29,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0018`)
+## Verified Patch Overlay (`patches/0001..0019`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
@@ -51,6 +51,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0016` | Opt-in `GGML_METAL_PROFILE=1` hardware `GPUStartTime/GPUEndTime` per-op profiler | Zero overhead when unset; exact microsecond GPU breakdown for any GGUF model |
 | `0017` | Cold-DRAM `Q4_K` MoE `nr4_nsg4` (`T≥2`), `nsg=16` MMA tiling, Bit-Plane FP16 round-up bounds, 3 fusions (`-220` ops), dedicated `ka_queue` | `ffn_gate/up` **`1.50×`** (`-3.28 ms`), `hc_attn_dn` **`2.62×`**, 3 fusions **`-1.52 ms`**, target GPU **`54.61 ms`** (`-7.57 ms` vs R1), **`58.04 ms/step`** |
 | `0018` | 2-level ARM64 NEON block-max pure-greedy argmax + profiler non-empty node advance fix | CPU greedy sampling **`61.9 → 30.3 ms` (`2.04×`)**, exact first-index tie-break, profiler parity fixed |
+| `0019` | Barrier-free `NSG==1` `RMS_NORM`, `norm_gated` & `sigmoid_mul` fusions, Bit-Plane `simd_ballot`/coalesced `float4` Stage 2, `ka_queue` `in_flight` `IOGPU` guard, macOS `F_NOCACHE` MoE cache unlock | Target `N=6` median **`59.59 → 58.52 ms` (`-1.07 ms`)**, `RMS_NORM [128,16]` **`-13%`**, zero concurrent `IOGPU` keep-alive contention, `125/125` `Q8_0` + `61/61` `RMS_NORM` pass |
 
 ---
 
