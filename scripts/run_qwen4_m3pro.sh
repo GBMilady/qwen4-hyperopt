@@ -84,6 +84,7 @@ if [ "$PROFILE" = "1" ]; then
 fi
 if [ -n "$COLD_KV" ]; then
     export LLAMA_QSA_COLD_KV="$COLD_KV"
+    EXTRA_ARGS=(-fit off "${EXTRA_ARGS[@]}")
 fi
 if [ -n "$COLD_DIR" ]; then
     mkdir -p "$COLD_DIR"
