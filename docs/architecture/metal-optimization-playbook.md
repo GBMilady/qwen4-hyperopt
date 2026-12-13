@@ -161,3 +161,40 @@ Benchmarking on **100% cold DRAM** (>72 MB ring buffers bypassing the 24 MB SLC,
 5. **macOS `F_NOCACHE` MoE Expert Cache Unlock & USB NVMe Roofline (`Patch 0019`):**
    - Upstream `src/llama-moe-cache.cpp` gated Apple `F_NOCACHE` direct-I/O expert streaming to `TARGET_OS_IOS`; unlocking `defined(__APPLE__)` enables zero-page-cache-pollution `--n-cpu-moe N --moe-cache-mib M` low-RAM mode on macOS.
    - **Bandwidth Reality on External USB 3.2 Gen 2 NVMe (`752 MB/s` seq, `694 MB/s` rand 1.69 MiB expert, `4,946 IOPS` 4 KiB):** Keep `10.73 GiB` PLE lazy on External NVMe (`1.1 KB/tok` = negligible), but keep all `16.88 GiB` routed MoE experts resident in `150 GB/s` unified memory for peak speed (even a 20% expert miss rate over `694 MB/s` USB adds `+163 ms/tok` AR / `+856 ms/step` DFlash2!).
+
+---
+
+## 10. Long-Context Sparse Attention (`QSA`) Metal Laws (`Patch 0020`, `[VERIFIED-M3PRO]`)
+
+1. **Native Metal `ggml_internal_top_k_rows` Unlocks `O(2048)` Attention (`+81.0%` at `64K`!):**
+   - Upstream `llama.cpp` lacked `ggml_internal_top_k_rows` on Metal, silently disabling `LLM_FUSED_OP_FLASH_ATTN_KV_ROWS` and forcing `qwen4exp` onto a dense `[n_kv, n_tokens]` F16 `TOP_K_MASK` that collapsed `F16` decode from `26 t/s` down to **`12.25 t/s` (`81.6 ms/tok`) at `64K`**.
+   - Implementing native Metal `kernel_top_k_rows_{i32,f16,f32}` (`n_group==1` threadgroup rank-sort) + `kernel_top_k_rows_grouped_{i32,f16,f32}` (`n_group=2..32` `device atomic_uint` + `simd_ballot` + `mem_device` barrier + `case GGML_OP_CUSTOM: return true;` in `ggml_op_alloc_size_may_expand`) achieves **`10/10` bit-exact parity** vs CPU and flips `64K` decode from `12.25 → 22.17 t/s` (**`+81.0%`**, `32K` flat at **`26.12 t/s`**!).
+   - **Metal Hazard:** Never write `is_list ? (T)(-INFINITY) : val` inside a Metal template instantiated with `T = int32_t` — specialize `top_k_rows_val<T>` explicitly for `int32_t`, `half`, `float`, and use `threadgroup_barrier(mem_flags::mem_device)` around device-memory atomics!
+2. **`n_group=1` + `fa_vec` `nwg=1` Prefill Law on Metal (`5×` Prefill Recovery + `-270 MiB` Scratch):**
+   - `ggml_metal_op_flash_attn_ext_use_vec` checks `ne01 < 20`. Passing `n_group=8` (`ne01=8, ne03=64` for `ubatch=512`) routed Metal to `fa_vec` (which does **not** share K/V across 8 queries like CUDA MMA) with `nwg=32`, spawning `262,144` TGs, reserving `270 MiB` `extra_tmp`, and scanning `18,432` union rows per query (`8×` redundant work → `5×` prefill regression!).
+   - **Rule:** On Metal, set `sel_group()` to `n_group=1` (2,304 rows/query), force `nwg=1` in `fa_vec` when `has_rows && ne01*ne02*ne03 >= 256`, and skip `extra_pad` whenever `kv_rows->ne[0] % NCPSG == 0` — restoring `pp512 @ d8192 = 333.55 t/s` (parity with `338.66 t/s` baseline).
+3. **Once `FLASH_ATTN_KV_ROWS` Is Active, Lossless `F16` Beats `Q8_0` KV (`26.12` vs `21.63 t/s` at `32K`):**
+   - When FlashAttention reads only `2,051` sparse rows (`~4 MB/layer` F16), KV DRAM bandwidth is tiny; `Q8_0`'s 30 Hadamard `FWHT` rotations + inline dequantization become net compute overhead! Keep `F16` whenever KV fits (or combine `F16` with `Patch 0021` Tiered Cold KV!).
+4. **Zero-Copy Strided `kpool` View + Vectorized `kernel_lightning_indexer_vec`:**
+   - Detecting arithmetic-progression `pool_cells` (`c0 + i*step`) lets `qwen4exp` hand a zero-copy `ggml_view_3d` directly to `LIGHTNING_INDEXER`, eliminating `GGML_OP_GET_ROWS` `F16→F32` copies (`-120 MB/tok` at `64K`, **`-2.01 GB/tok` at `1M`**!).
+   - `kernel_lightning_indexer_vec` keeps Q in registers (`NB==1, NH<=8`, zero shmem) or stages `Q` in `<=8 KB` shmem (`NB=2..8` for `DFlash2`) and reuses every K load across all `NB` tokens with 64-bit `nbk2` offsets, cutting 10-layer `LIGHTNING_INDEXER` at `1M` to `~4.5 ms` (`19.51 ms` total with upstream `TOP_K(512)`).
+5. **Multi-Depth `llama-bench` UMA Swap Trap:**
+   - Passing `-d 8192,32768,65536` in a single `llama-bench` invocation pre-allocates `n_ctx = 65,536` for the entire run, distorting `d=8192` (`12.74 t/s` swapped vs `25.28 t/s` true). Always benchmark long-context depths in isolated single-`-d` invocations on UMA systems!
+
+---
+
+## 11. 100% Lossless Tiered Neural-Index QSA Cold-KV Laws (`Patch 0021`, `[VERIFIED-M3PRO]`)
+
+1. **Fixed GPU Slab Architecture (`128×` GPU KV RAM Cut at 1M):**
+   - `LLAMA_QSA_COLD_KV=<slab_cells>` allocates only `slab_size` (`8,192` = `160 MiB` F16 / `85 MiB` Q8_0; `16,384` = `320 MiB` F16) on Metal GPU while keeping lightweight 10-layer `mem_idx` (`1.25 GiB` @ 256K, `2.50 GiB` @ 512K, `2.66 GiB` Q8_0 / `5.00 GiB` F16 @ 1M) GPU-resident and spilling full 4-token `[K|V]` blocks (`8 KiB` 4K-aligned) to pageable Host RAM (**Tier B**, default) or macOS `F_NOCACHE` direct-I/O NVMe (**Tier C**, `LLAMA_QSA_COLD_DIR=<dir>`, immediately `unlink()`ed on open for zero-leak crash safety).
+   - Respects `no_alloc` during sizing so `common_fit_params` sees the true reduced GPU footprint.
+   - Single fused CPU custom op (`qsa_cold_step`) per QSA layer pins `k_idxs ∪ sel_rows`, evicts unpinned O(1) LRU victims with **write-back `slab_dirty` flushing** (zero read-modify-write on partial 4-tok decode blocks!), executes parallel 6 P-core batch flushes/fetches directly into shared `MTLBuffer` host pointers (inline if `<16` misses), writes new `(k_cur, v_cur)`, and emits remapped `slab_sel_rows` `[0..slab_size-1]` for unmodified Metal `FLASH_ATTN_KV_ROWS`.
+2. **Airtight Prefill Ubatch Invariant (`(n_slab_blocks - 64) / 513`):**
+   - Because `FLASH_ATTN_EXT` executes an entire ubatch in one graph pass, the slab must hold the union of unique 4-token blocks across `ubatch.n_tokens` (worst-case `512` top-k + `1` write block per token + `<= 64` shared local window blocks). Auto-capping `n_ubatch <= max(1, (n_slab_blocks - 64) / 513)` (`max_ub=3` at `8K` slab, `max_ub=7` at `16K` slab for `DFlash2` `n_max=5`) guarantees zero slab overflow even at `0%` cross-token overlap at `1M` tokens!
+3. **1,024× Checkpoint I/O Syscall Law (Bulk `8 MiB` vs Sparse `8 KiB`):**
+   - Keep `8 KiB` granularity for online decode misses, but coalesce sequential `state_read_data` / `state_write_data` into single contiguous 4K-aligned `8 MiB` `pread_all`/`pwrite_all` chunks (`~13×` faster `256K` state load on USB NVMe: `~400 s → 29.5 s`!).
+4. **Storage Tier Selection Law & macOS APFS Single-Vnode `F_NOCACHE` Discovery (`[VERIFIED-M3PRO]`):**
+   - **Never copy the `30.62 GiB` GGUF onto a tight internal SSD** — active trunk weights live 100% in Unified Memory (`0` USB I/O during decode) and lazy `PLE` reads only `1.1 KB/tok`.
+   - **Empirical Tier A/B/C Winner at `256K` Full `F16`:** **Tier B Host RAM (omit `--cold-dir`)** wins decisively (**`14.79 t/s`**, `+60%` over SSD!) vs Internal Apple SSD (`9.82 t/s`) vs External USB NVMe (`9.24 t/s`).
+   - **Empirical Surprise at `1M` (`Q8_0`):** External USB NVMe (**`7.11 t/s`**, `586 GiB` free) actually **beat** Internal Apple SSD (`5.76 t/s`, `58 GiB` free)! Root cause: (1) on macOS APFS, 6 worker threads issuing `pread()` on a **single shared `F_NOCACHE` vnode (`fd`)** serialize inside XNU's per-vnode `apfs_vnop_read` lock (`~47–50 µs/read` regardless of PCIe vs USB!); (2) a `20 GiB` cold file on a nearly-full internal APFS volume contends with macOS swap & TLC direct-write slowdown. *(Future `Patch 0022` unlock: per-layer/sharded `fd`s or larger `16K–32K` slab for `95%+` hit rate!)*
+   - Also keep `External NVMe` plugged directly into a dedicated MacBook Pro USB-C/TB4 port instead of behind a shared USB 3.2 hub to eliminate contention with backup drives.

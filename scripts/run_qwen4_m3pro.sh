@@ -19,6 +19,9 @@ THREADS=6      # M3 Pro has exactly 6 P-cores; pinning to 6 avoids E-core stragg
 DRAFT_MAX=5    # Empirical M3 Pro optimum (MoE 256E-top8 union vs acceptance curve)
 MARGIN=""
 PROFILE=0
+COLD_KV=""
+COLD_DIR=""
+COLD_STATS=0
 EXTRA_ARGS=()
 
 usage() {
@@ -39,6 +42,9 @@ Options:
   --margin <f>        Bit-plane exactness margin in logits (default: 0.0; empirical M3 Pro optimum)
   --threads <n>       CPU threads for lazy PLE / sampling (default: 6 P-cores)
   --draft-max <n>     DFlash2 draft tokens per step (default: 5; empirical M3 Pro MoE-union optimum)
+  --cold-kv <cells>   Enable 100% lossless Tiered Neural-Index QSA with fixed GPU slab (8192 AR / 16384 DFlash2; Patch 0021)
+  --cold-dir <dir>    Spill cold QSA KV 4-tok blocks to F_NOCACHE NVMe (omit for fastest Tier B Host RAM up to 256K; use external NVMe dir for 512K-1M)
+  --cold-stats        Log Tiered QSA slab hit-rate and NVMe I/O telemetry on exit
   --profile           Enable GGML_METAL_PROFILE=1 hardware per-op GPU timing dump (Patch 0016)
   -h, --help          Show this help
 EOF
@@ -52,8 +58,11 @@ while [[ $# -gt 0 ]]; do
         --port)    PORT="$2"; shift 2 ;;
         --margin)    MARGIN="$2"; shift 2 ;;
         --threads)   THREADS="$2"; shift 2 ;;
-        --draft-max) DRAFT_MAX="$2"; shift 2 ;;
-        --profile)   PROFILE=1; shift ;;
+        --draft-max)  DRAFT_MAX="$2"; shift 2 ;;
+        --cold-kv)    COLD_KV="$2"; shift 2 ;;
+        --cold-dir)   COLD_DIR="$2"; shift 2 ;;
+        --cold-stats) COLD_STATS=1; shift ;;
+        --profile)    PROFILE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --)        shift; EXTRA_ARGS+=("$@"); break ;;
         *)         EXTRA_ARGS+=("$1"); shift ;;
@@ -72,6 +81,16 @@ export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-500}"
 export GGML_METAL_N_CB="${GGML_METAL_N_CB:-1}"
 if [ "$PROFILE" = "1" ]; then
     export GGML_METAL_PROFILE=1
+fi
+if [ -n "$COLD_KV" ]; then
+    export LLAMA_QSA_COLD_KV="$COLD_KV"
+fi
+if [ -n "$COLD_DIR" ]; then
+    mkdir -p "$COLD_DIR"
+    export LLAMA_QSA_COLD_DIR="$COLD_DIR"
+fi
+if [ "$COLD_STATS" = "1" ]; then
+    export LLAMA_QSA_COLD_STATS=1
 fi
 
 COMMON_FLAGS=(

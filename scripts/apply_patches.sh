@@ -57,6 +57,7 @@ if [ "${RUN_TESTS:-0}" = "1" ]; then
     "$BUILD_DIR/bin/test-backend-ops" test -b MTL0 -o MUL_MAT -p "type_a=q8_0"
     "$BUILD_DIR/bin/test-backend-ops" test -b MTL0 -o MUL_MAT -p "type_a=q4_K"
     "$BUILD_DIR/bin/test-backend-ops" test -b MTL0 -o MUL_MAT_ID -p "type_a=q4_K"
+    "$BUILD_DIR/bin/test-backend-ops" test -b MTL0 -o LIGHTNING_INDEXER
 fi
 
 echo "=== Build complete: $BUILD_DIR/bin ==="

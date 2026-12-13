@@ -11,7 +11,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 1. **Roofline-First Engineering:** Every model begins with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) computing active bytes/token, sparse CPU-offloadable tables, GPU-wired working set, and physical memory-bandwidth ceiling.
 2. **Zero Further Quantization:** All optimizations preserve exact weight precision and target output distribution. Any change that alters greedy outputs or degrades KL/perplexity beyond floating-point accumulation noise is rejected and logged.
 3. **Hypothesis → Diff → Measure → Verify:** Every kernel tweak, runtime flag, memory-placement rule, and speculative drafter is recorded in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md) with reproducible commands, achieved GB/s (% of roofline), negative results, and lossless verification hashes.
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 19 verified Metal/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 21 verified Metal/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh).
 5. **Cross-Project & Cross-Platform Reuse:** Both Apple Silicon findings ([`docs/architecture/metal-optimization-playbook.md`](docs/architecture/metal-optimization-playbook.md)) and non-Mac / multi-GPU / distributed findings ([`docs/architecture/cross-platform-distributed-findings.md`](docs/architecture/cross-platform-distributed-findings.md)) are explicitly tagged by verification status (`[VERIFIED-M3PRO]`, `[OBSERVED-STRATA-SRC]`, `[UNVERIFIED-DESIGN]`) for direct reuse across parallel projects.
 
 ---
@@ -26,10 +26,12 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | **Full Stack Chat (`0001..0018 + DFlash2 n=5 p=0.45 N_CB=1`)** | **`50.1 t/s`** canonical avg (`53.0 t/s` json; peak **`77.8 t/s`** math!) | **`1.90×`** (**`2.95×`** math!) | **`109.1%`** (**`169.5%`** math!) | `math` & `json` SHA-256 bit-identical |
 | **Full Stack Code (`0001..0018 + DFlash2 n=5 N_CB=1`)** | **`67.37 t/s`** @ `58.4%` accept (**`58.04 ms/step`**, **`~72.8 t/s`** @ `64.9%`!) | **`2.62×`** (**`~2.83×`** eq.) | **`146.7%`** (**`~158.6%`** eq.) | Target GPU **`54.61 ms`** (`-7.57 ms` vs R1); **0/334 draft diffs** |
 | **Multimodal Vision (`mmproj-BF16` + Bit-Plane AR)** | **`28.2 t/s`** gen (`229.5 t/s` img) | `1.10×` | `61.4%` | Accurately read benchmark chart PNG |
+| **Long-Context 32K–64K `F16` (`Patch 0020` Metal `FLASH_ATTN_KV_ROWS`)** | **`26.12 t/s`** @ 32K / **`22.17 t/s`** @ 64K | **`1.42×`** @ 32K / **`1.81×`** @ 64K | **`56.9%`** / **`48.3%`** | `10/10` bit-exact `top_k_rows`, `100%` `LIGHTNING_INDEXER` pass |
+| **Lossless 256K–1M Tiered QSA (`Patch 0021`, `85–160 MiB` GPU Slab)** | **`14.79 t/s`** @ 256K RAM (`9.24` USB) / **`8.21 t/s`** @ 512K / **`7.11 t/s`** @ **1M** `Q8_0` | **`32×–128×` GPU KV RAM cut** | Live 1M on 36 GB! | **100% exact `FALCON-9314-OMEGA` needle @ pos ~80 up to `1,048,064` toks** |
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0019`)
+## Verified Patch Overlay (`patches/0001..0021`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
@@ -52,6 +54,8 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0017` | Cold-DRAM `Q4_K` MoE `nr4_nsg4` (`T≥2`), `nsg=16` MMA tiling, Bit-Plane FP16 round-up bounds, 3 fusions (`-220` ops), dedicated `ka_queue` | `ffn_gate/up` **`1.50×`** (`-3.28 ms`), `hc_attn_dn` **`2.62×`**, 3 fusions **`-1.52 ms`**, target GPU **`54.61 ms`** (`-7.57 ms` vs R1), **`58.04 ms/step`** |
 | `0018` | 2-level ARM64 NEON block-max pure-greedy argmax + profiler non-empty node advance fix | CPU greedy sampling **`61.9 → 30.3 ms` (`2.04×`)**, exact first-index tie-break, profiler parity fixed |
 | `0019` | Barrier-free `NSG==1` `RMS_NORM`, `norm_gated` & `sigmoid_mul` fusions, Bit-Plane `simd_ballot`/coalesced `float4` Stage 2, `ka_queue` `in_flight` `IOGPU` guard, macOS `F_NOCACHE` MoE cache unlock | Target `N=6` median **`59.59 → 58.52 ms` (`-1.07 ms`)**, `RMS_NORM [128,16]` **`-13%`**, zero concurrent `IOGPU` keep-alive contention, `125/125` `Q8_0` + `61/61` `RMS_NORM` pass |
+| `0020` | Native Metal `ggml_internal_top_k_rows` (`FLASH_ATTN_KV_ROWS`), `fa_vec` `n_group=1`/`nwg=1` prefill fix, zero-copy strided `kpool` view, vectorized `kernel_lightning_indexer_vec` | **`64K` `F16` decode `12.25 → 22.17 t/s` (`+81.0%`!)**, `32K` flat at **`26.12 t/s` (`+42.3%`)**, `-2.01 GB/tok` `kpool` copy @ 1M, `10/10` bit-exact `top_k_rows` |
+| `0021` | **100% Lossless Tiered Neural-Index QSA** (`LLAMA_QSA_COLD_KV` fixed GPU LRU slab + pageable Host RAM Tier B / `F_NOCACHE` NVMe Tier C, `8 MiB` bulk checkpoint I/O, airtight ubatch cap) | **Live `256K`, `512K`, and `1,048,576` (1M) context on 36 GB M3 Pro!** **`128×` GPU KV cut (`20.0 GiB → 160 MiB`)**, `<1%` overhead on Tier B RAM, **100% exact needle recall at 1M!** |
 
 ---
 
@@ -65,12 +69,13 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 │   │   ├── framework-design.md                        # 5-tier multi-model optimization methodology
 │   │   ├── metal-qwen4-kernel-audit.md                # Deep audit of ggml-metal + qwen4exp + DFlash2
 │   │   ├── metal-optimization-playbook.md             # Apple Silicon Metal wins & rejected dead-ends
+│   │   ├── long-context-sgf-qsa-gauntlet.md           # Empirical SGF (2612.17084) + QSA 8K-1M gauntlet
 │   │   └── cross-platform-distributed-findings.md     # CUDA/HIP/XPU & distributed inference knowledge base
 │   ├── experiments/
 │   │   └── EXPERIMENTS.md                             # Quantitative experiment log (keep/reject ledger)
 │   └── references/
 │       └── strata-analysis.md                         # Full source audit of Niko1221/Strata (0.2.29)
-├── patches/                                           # 18 versioned git patches over llama.cpp (03ab4fa)
+├── patches/                                           # 21 versioned git patches over llama.cpp (03ab4fa)
 ├── scripts/
 │   ├── apply_patches.sh                               # Reproducible patch-apply + native Release builder
 │   ├── run_qwen4_m3pro.sh                             # Turnkey lossless launcher (CLI / Server / Vision)
@@ -101,6 +106,10 @@ python3 scripts/inspect_gguf.py Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --bw 150
 # 4. Launch OpenAI-compatible server with vision support
 ./scripts/run_qwen4_m3pro.sh --mode server --vision --port 8080
 
-# 5. Run reproducible end-to-end A/B benchmark + greedy SHA-256 equivalence check
+# 5. Launch lossless 256K-1M Tiered Neural-Index QSA (Patch 0021: 160 MiB GPU slab + Tier B RAM or internal SSD Tier C)
+./scripts/run_qwen4_m3pro.sh --mode ar-bitplane --ctx 262144 --cold-kv 8192 --cold-stats
+./scripts/run_qwen4_m3pro.sh --mode ar-bitplane --ctx 1048576 --cold-kv 8192 --cold-dir /tmp/qsa_cold --cold-stats -- -ctk q8_0 -ctv q8_0
+
+# 6. Run reproducible end-to-end A/B benchmark + greedy SHA-256 equivalence check
 python3 scripts/bench_suite.py --tag patched --model Qwen4-35B-A3B-Cyber-Q4_K_M.gguf
 ```
