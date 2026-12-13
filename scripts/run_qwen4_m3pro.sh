@@ -42,8 +42,8 @@ Options:
   --margin <f>        Bit-plane exactness margin in logits (default: 0.0; empirical M3 Pro optimum)
   --threads <n>       CPU threads for lazy PLE / sampling (default: 6 P-cores)
   --draft-max <n>     DFlash2 draft tokens per step (default: 5; empirical M3 Pro MoE-union optimum)
-  --cold-kv <cells>   Enable 100% lossless Tiered Neural-Index QSA with fixed GPU slab (8192 AR / 16384 DFlash2; Patch 0021)
-  --cold-dir <dir>    Spill cold QSA KV 4-tok blocks to F_NOCACHE NVMe (omit for fastest Tier B Host RAM up to 256K; use external NVMe dir for 512K-1M)
+  --cold-kv <cells>   Enable 100% lossless Tiered Neural-Index QSA with fixed GPU slab (8192 AR / 16384 DFlash2; Patches 0021-0022)
+  --cold-dir <dir>    Spill cold QSA KV 4-tok blocks to 16-shard F_NOCACHE NVMe (use /tmp for 15.1 t/s @ 256K & 12.1 t/s @ 1M; omit for Host RAM)
   --cold-stats        Log Tiered QSA slab hit-rate and NVMe I/O telemetry on exit
   --profile           Enable GGML_METAL_PROFILE=1 hardware per-op GPU timing dump (Patch 0016)
   -h, --help          Show this help
