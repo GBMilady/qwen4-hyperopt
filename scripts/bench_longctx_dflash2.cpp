@@ -25,6 +25,7 @@ struct workload_spec {
     const char * name;
     int          n_predict;
     const char * prompt;
+    const char * expected_needle;
 };
 
 struct workload_result {
@@ -65,8 +66,11 @@ int main(int argc, char ** argv) {
 
     const char * save_state_path = getenv("LLAMA_BENCH_SAVE_STATE");
     const char * load_state_path = getenv("LLAMA_BENCH_LOAD_STATE");
+    const char * prefill_file    = getenv("LLAMA_BENCH_PREFILL_FILE");
     const char * multi_env       = getenv("LLAMA_BENCH_MULTI");
     const bool   multi_mode      = multi_env && atoi(multi_env) != 0;
+    const char * real_env        = getenv("LLAMA_BENCH_REAL_NEEDLES");
+    const bool   real_needles    = real_env && atoi(real_env) != 0;
     const char * stream_env      = getenv("LLAMA_BENCH_STREAM");
     const bool   stream_mode     = stream_env && atoi(stream_env) != 0;
 
@@ -154,38 +158,132 @@ int main(int argc, char ** argv) {
         fflush(stderr);
     }
 
+    if (prefill_file && prefill_file[0] != '\0') {
+        FILE * fp = fopen(prefill_file, "rb");
+        if (!fp) {
+            fprintf(stderr, "[bench] ERROR: cannot open prefill file %s\n", prefill_file);
+            return 1;
+        }
+        fseek(fp, 0, SEEK_END);
+        const long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        std::string corpus((size_t) fsz, '\0');
+        if (fsz > 0 && fread(corpus.data(), 1, (size_t) fsz, fp) != (size_t) fsz) {
+            fclose(fp);
+            fprintf(stderr, "[bench] ERROR: failed reading prefill file %s\n", prefill_file);
+            return 1;
+        }
+        fclose(fp);
+        prompt_tgt = common_tokenize(ctx_tgt, corpus, true, true);
+        const int32_t max_prefill = (int32_t) llama_n_ctx(ctx_tgt) - 4096;
+        if ((int32_t) prompt_tgt.size() > max_prefill) {
+            prompt_tgt.resize((size_t) max_prefill);
+        }
+        fprintf(stderr, "[bench] Prefilling real non-repetitive corpus %s (%zu bytes -> %zu tokens)...\n",
+                prefill_file, corpus.size(), prompt_tgt.size());
+        fflush(stderr);
+        const int32_t n_ub_pf = (int32_t) llama_n_ubatch(ctx_tgt);
+        const auto tp0 = ggml_time_us();
+        common_batch batch_pf(ctx_tgt);
+        for (size_t i = 0; i < prompt_tgt.size(); i += (size_t) n_ub_pf) {
+            batch_pf.clear();
+            const size_t end = std::min(prompt_tgt.size(), i + (size_t) n_ub_pf);
+            for (size_t j = i; j < end; ++j) {
+                batch_pf.add(prompt_tgt[j], (llama_pos) j, seq_id, false);
+            }
+            if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_pf.get()) != 0) {
+                fprintf(stderr, "[bench] ERROR: real corpus prefill failed at %zu\n", i);
+                return 1;
+            }
+            if (((i / (size_t) n_ub_pf) % 64) == 0 && i > 0) {
+                const double dt = (ggml_time_us() - tp0) / 1e6;
+                fprintf(stderr, "[bench] prefill progress: %zu / %zu tok (%.1f t/s)\n", i, prompt_tgt.size(), i / dt);
+                fflush(stderr);
+            }
+        }
+        load_s = (ggml_time_us() - tp0) / 1e6;
+        n_past = (int) prompt_tgt.size();
+        fprintf(stderr, "[bench] Prefilled real corpus: depth=%d tokens in %.2f s (%.1f t/s)\n",
+                n_past, load_s, n_past / std::max(1e-6, load_s));
+        fflush(stderr);
+    }
+
     std::vector<workload_spec> workloads;
-    if (multi_mode) {
+    if (real_needles) {
+        workloads = {
+            {
+                "N1_DEPTH_0PCT",
+                128,
+                "\n\nQuestion 1: Inside the repository corpus, find AUDIT-BEACON-01 (near the start of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.\nAnswer:",
+                "ORION-4821-SIGMA"
+            },
+            {
+                "N2_DEPTH_25PCT",
+                160,
+                "\n\nQuestion 2: Find AUDIT-BEACON-02 (around 25% into the archive) and return its exact authorization code, subsystem tag, and write a 10-line C++17 struct validating it.\nAnswer:",
+                "KESTREL-7392-DELTA"
+            },
+            {
+                "N3_DEPTH_50PCT",
+                160,
+                "\n\nQuestion 3: Find AUDIT-BEACON-03 (around the midpoint of the archive) and explain its exact authorization code and security role in a concise bulleted audit.\nAnswer:",
+                "VALKYRIE-6105-THETA"
+            },
+            {
+                "N4_DEPTH_75PCT",
+                160,
+                "\n\nQuestion 4: Find AUDIT-BEACON-04 (around 75% into the archive) and produce a Markdown compliance row with its exact authorization code and subsystem.\nAnswer:",
+                "HYPERION-2948-KAPPA"
+            },
+            {
+                "N5_DEPTH_95PCT",
+                160,
+                "\n\nQuestion 5: Find AUDIT-BEACON-05 (near the end of the archive) and return its exact authorization code and escalation policy in JSON.\nAnswer:",
+                "ZENITH-8517-LAMBDA"
+            },
+            {
+                "W6_ALL5_JUMP",
+                256,
+                "\n\nQuestion 6 (Full-Archive Cross-Jump Verification): List ALL FIVE exact authorization codes from AUDIT-BEACON-01 through AUDIT-BEACON-05 in a single JSON array ordered 01..05, followed by a brief summary of the codebase modules inspected.\nAnswer:",
+                "ZENITH-8517-LAMBDA"
+            },
+        };
+    } else if (multi_mode) {
         workloads = {
             {
                 "W1_NEEDLE_JSON",
                 128,
-                "\n\nQuestion: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.\nAnswer:"
+                "\n\nQuestion: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.\nAnswer:",
+                "FALCON-9314-OMEGA"
             },
             {
                 "W2_CODEGEN_CPP",
                 256,
-                "\n\nTask 2 (C++17 Systems Code): Write a clean, self-contained C++17 header `launch_auth.hpp` that defines a `LaunchMemo` struct holding the exact authorization code, source memo ID, and classification status from MEMO-0001, plus a strict validator function `validate_memo()` and a zero-allocation JSON serializer `to_json()`.\n```cpp\n"
+                "\n\nTask 2 (C++17 Systems Code): Write a clean, self-contained C++17 header `launch_auth.hpp` that defines a `LaunchMemo` struct holding the exact authorization code, source memo ID, and classification status from MEMO-0001, plus a strict validator function `validate_memo()` and a zero-allocation JSON serializer `to_json()`.\n```cpp\n",
+                "FALCON-9314-OMEGA"
             },
             {
                 "W3_REASONING_AUDIT",
                 256,
-                "\n\nTask 3 (Security & Protocol Audit): Perform a rigorous 5-point security audit of storing and validating the MEMO-0001 authorization code (`FALCON-9314-OMEGA`) inside an automated launch pipeline. For each point, state the threat vector, failure mode, and concrete cryptographic mitigation.\n1."
+                "\n\nTask 3 (Security & Protocol Audit): Perform a rigorous 5-point security audit of storing and validating the MEMO-0001 authorization code (`FALCON-9314-OMEGA`) inside an automated launch pipeline. For each point, state the threat vector, failure mode, and concrete cryptographic mitigation.\n1.",
+                "FALCON-9314-OMEGA"
             },
             {
                 "W4_TABLE_SYNTHESIS",
                 256,
-                "\n\nTask 4 (Structured Compliance Matrix): Produce a Markdown audit table with columns `Check ID | Field | Expected Value | Verification Rule | Severity` covering MEMO-0001, followed by a concise YAML deployment policy block.\n| Check ID |"
+                "\n\nTask 4 (Structured Compliance Matrix): Produce a Markdown audit table with columns `Check ID | Field | Expected Value | Verification Rule | Severity` covering MEMO-0001, followed by a concise YAML deployment policy block.\n| Check ID |",
+                "FALCON-9314-OMEGA"
             },
             {
                 "W5_SUSTAINED_REPORT",
                 384,
-                "\n\nTask 5 (Long-Form Engineering Field Report): Write a thorough, detailed post-launch operational readiness report referencing MEMO-0001 and its CONFIDENTIAL status, covering pre-flight telemetry checks, cold-cache failover handling, multi-node verification quorum, rollback triggers, and incident escalation procedures.\n## Operational Readiness Report\n"
+                "\n\nTask 5 (Long-Form Engineering Field Report): Write a thorough, detailed post-launch operational readiness report referencing MEMO-0001, its exact authorization code, and its CONFIDENTIAL status, covering pre-flight telemetry checks, cold-cache failover handling, multi-node verification quorum, rollback triggers, and incident escalation procedures.\n## Operational Readiness Report\n",
+                "FALCON-9314-OMEGA"
             },
         };
     } else {
         workloads = {
-            { "SINGLE", params.n_predict, params.prompt.c_str() }
+            { "SINGLE", params.n_predict, params.prompt.c_str(), "FALCON-9314-OMEGA" }
         };
     }
 
@@ -383,7 +481,15 @@ int main(int argc, char ** argv) {
         }
 
         wr.dec_s     = (ggml_time_us() - t_dec_start) / 1e6;
-        wr.exact_hit = (wr.generated.find("FALCON-9314-OMEGA") != std::string::npos);
+        if (real_needles && std::string(wl.name) == "W6_ALL5_JUMP") {
+            wr.exact_hit = (wr.generated.find("ORION-4821-SIGMA") != std::string::npos) &&
+                           (wr.generated.find("KESTREL-7392-DELTA") != std::string::npos) &&
+                           (wr.generated.find("VALKYRIE-6105-THETA") != std::string::npos) &&
+                           (wr.generated.find("HYPERION-2948-KAPPA") != std::string::npos) &&
+                           (wr.generated.find("ZENITH-8517-LAMBDA") != std::string::npos);
+        } else {
+            wr.exact_hit = (wl.expected_needle && wr.generated.find(wl.expected_needle) != std::string::npos);
+        }
 
         const double tps     = wr.n_predict / std::max(1e-6, wr.dec_s);
         const double mean_ms = (wr.dec_s * 1e3) / std::max(1, wr.n_steps);
@@ -403,7 +509,7 @@ int main(int argc, char ** argv) {
         results.push_back(std::move(wr));
     }
 
-    if (multi_mode) {
+    if (multi_mode || real_needles) {
         int tot_tok = 0, tot_steps = 0, tot_acc = 0, tot_dft = 0;
         double tot_s = 0.0;
         std::vector<double> all_ms;
