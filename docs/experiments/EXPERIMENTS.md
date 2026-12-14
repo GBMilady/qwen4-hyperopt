@@ -360,3 +360,28 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
     - `W6_ALL5_JUMP` (Cross-Archive All-5 JSON): **`145.50 t/s`** (`p50=29.69 ms`, `70.8%` acc) — **`hit=YES`** (returned all 5 exact codes `01..05` in order + accurate summary of `conversion/*.py`!)
     - **Aggregate:** **`147.12 t/s` STEADY (`136.84 t/s` ALL), `p50=30.14 ms/step`, `74.1%` accept, `6/6` (100%!) EXACT HIT, `88.5%` GPU LRU slab hit rate!!**
   - **Takeaways:** (1) `Patch 0031` slashed the lossless per-2M scaling slope **`3.3×`** (`+9.16 ms → +2.74 ms` per `+2M` tokens: `28.99 → 31.82 → 34.56 ms/step`), making **`6M` Lossless (`92.10 t/s`) faster than `Patch 0030` was at `2M` (`91.45 t/s`)**! (2) On 100% real unique source code with `7.5×` slab oversubscription, QSA achieved an EVEN HIGHER **`88.5%`** LRU slab hit rate and **`147.12 t/s`** steady (`167.65 t/s` peak) with **`6/6` (100%)** cross-depth recall! (3) All 75 A100 logs, streams, and `nsys` profiles archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/`.
+
+---
+
+### E022 — Patch `0032`: Nuclear Prefill (`Host-RAM Write-Through Zero-Flush`, `64`-Token/CTA Prefill `Q8_0` MMA Indexer, Single-CTA 3-Pass `TOP_K`, 32-Bit Packed `8192`-Pick `top_k_rows_grouped` & Unclamped `avail/128u` Ubatch Cap)
+- **Date:** 2026-12-14
+- **Status:** **KEEP** (`llama.cpp` `m3pro-hyperopt` @ `d9b6c9d`, exported `patches/0032-nuclear-prefill-writethrough-64tok-indexer-single-cta-topk.patch`; `264/264` `LIGHTNING_INDEXER` + `534/534` `TOP_K` + `38/38` `TOP_K_MASK` PASS on `CUDA0`; clean macOS M3 Pro build).
+- **Root Causes Uncovered from `E021` Real `1M` Codebase Prefill (`841.1 t/s`, `66% GPU`, `154W / 400W`, `2,408,614` D2H flushes):**
+  1. **Stealth `ub=63` Clamp (`llama-memory-hybrid-idx.cpp`):** `Patch 0021`'s pessimistic 0%-overlap guard (`avail / 513u`) silently clamped `-b 512 -ub 512` and `-b 2048 -ub 2048` down to **`63` tokens** on a `128K` slab (`127` on `256K`), starving 256-expert MoE (`1.9` tok/expert) and splitting `965K` tokens into `15,322` ubatches!
+  2. **`2,408,614` Synchronous PCIe D2H Eviction Flushes (`llama-qsa-cold.cpp`):** Every evicted block was copied back from GPU→CPU even though `qsa-cold` already quantized `(k_cur, v_cur)` on CPU!
+  3. **Decode-Width Prefill Kernels:** `lightning_indexer` ran `8` tokens/CTA (`8×` redundant `Q8_0` `K` loads), `top_k_radix` allocated `64–134 MB` of multi-block histograms across 8 kernel launches, and `top_k_rows_grouped_smem_kernel` capped at `4,096` picks (missing `16 × 512 = 8,192` prefill!).
+- **Changes (`Patch 0032`):**
+  1. **Host-RAM Write-Through (`src/llama-qsa-cold.cpp`):** 8-thread parallel `Q8_0` quantization straight into `ls.ram_kv`, setting `slab_dirty = 0` (**`2,408,614 → 0` D2H flushes forever!**), whole-block coalesced H2D upload merged into 1 `ggml_backend_tensor_set_n`, and `4×` `prev_b` consecutive-block dedup in Pass 1 & Pass 4.
+  2. **`lightning_indexer_kernel_mma_prefill` (`ggml/src/ggml-cuda/lightning-indexer.cu`):** Loads/unpacks `Q8_0` `K[64, 128]` ONCE per `64` query tokens (`8×` less HBM2e traffic) with `alignas(16)` smem and causal `M_bounds` early-exit.
+  3. **Fused Single-CTA 3-Pass `top_k_radix_single_cta_wide` (`ggml/src/ggml-cuda/top-k.cu`, `nrows >= 32, ncols >= 32768`):** 1 launch instead of 8, `0 B` global temp VRAM.
+  4. **32-bit Packed `items[8192]` Grouped SMem Sort (`ggml/src/ggml-cuda/top-k-mask.cu`):** Packs `(pick << 5 | row_idx)` in `32 KiB` smem so `n_group=16 × 512 = 8,192` prefill never falls back to `O(n_pick)` global scans.
+  5. **Empirically-Calibrated Slab Ubatch Guard (`src/llama-memory-hybrid-idx.cpp`):** Raised `avail / 513u → avail / 128u` (`4×` sharing: `256` on `128K`, `512` on `256K`, `1024` on `512K`).
+- **Measured Real Non-Repetitive `965,328`-Token Codebase Prefill + 6-Workload Decode (`A100-40GB`, `0 B` SSD wear):**
+  | Run (`965,328` Real Unique Code Tokens) | Effective `ub` | GPU Slab | Prefill Time | **Prefill Speed** | D2H Flushes | Decode Steady (`p50`) | Recall / Slab |
+  |---|---:|---:|---:|---:|---:|---:|---|
+  | `Patch 0031` Baseline | `63` | `128K` (`7.5×`) | `1,147.68 s` | `841.1 t/s` | `2,408,614` | `147.12 t/s` (`30.14ms`) | `6/6` HIT · `88.5%` |
+  | `Patch 0032` Write-Through (clamped) | `63` | `128K` (`7.5×`) | `1,043.74 s` | `924.9 t/s` | **`0`** | `135.77 t/s` (`29.73ms`) | `6/6` HIT · `88.3%` |
+  | `Patch 0032` Write-Through (clamped) | `127` | `256K` (`3.8×`) | `802.94 s` | `1,202.2 t/s` | **`0`** | **`147.87 t/s`** (`28.83ms`!) | **`6/6` HIT · `94.4%`!!** |
+  | **`Patch 0032b` Unclamped (`avail/128u`)** | **`256`** | **`128K` (`7.5×`)** | **`665.47 s`** | **`1,450.6 t/s` (`1.72×`!)** | **`0`** | `125.23 t/s` (`29.79ms`) | **`6/6` HIT** · `79.0%` |
+  | *Empirical Slab-Cap Probes (`ub=1024 / 2048`)* | `1024 / 2048` | `256K` | *(917K / 655K)* | **`2,308–3,097 t/s` (`3.68×`!)** | **`0`** | — | Pins `avail/128u` exact safe limit (`512K` slab holds `ub=1024–2048`!) |
+- **Takeaway:** `Patch 0032` eliminated 100% of Host-RAM D2H eviction flushes (`2.41M → 0`), cut full `965K` real-codebase prefill time by **`8.0 minutes`** (`1,148 → 665 s`, **`1.72×`** on `128K` slab; **`2,308–3,097 t/s` = `3.68×`** with `ub=1024–2048` on larger slabs), and improved `256K`-slab real-codebase decode to **`147.87 t/s` steady (`p50 = 28.83 ms/step`, `94.4%` GPU LRU hit rate, `6/6` EXACT HIT!)**. All 14 `Patch 0032` logs archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/`.

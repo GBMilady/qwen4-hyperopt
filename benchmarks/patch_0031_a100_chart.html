@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    color: var(--foreground, #e5e7eb);
+    line-height: 1.4;
+  }
+  .stack { display: flex; flex-direction: column; gap: 14px; width: 100%; }
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .kpi {
+    background: var(--card, #141822);
+    border: 1px solid var(--border, #252c3d);
+    border-radius: var(--radius, 10px);
+    padding: 12px 14px;
+  }
+  .kpi-lbl {
+    font-size: 10px; font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase;
+    color: var(--muted-foreground, #94a3b8); margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 16.5px; font-weight: 700; color: var(--chart-2, #34d399);
+    white-space: nowrap;
+  }
+  .kpi-val.c1 { color: var(--chart-1, #60a5fa); }
+  .kpi-val.c3 { color: var(--chart-3, #f59e0b); }
+  .kpi-val.c4 { color: var(--chart-4, #c084fc); }
+  .kpi-sub {
+    font-size: 11px; color: var(--muted-foreground, #94a3b8); margin-top: 3px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .card {
+    background: var(--card, #141822);
+    border: 1px solid var(--border, #252c3d);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  .card-hdr {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 10px; margin-bottom: 10px; flex-wrap: wrap;
+  }
+  .card-title { font-size: 13px; font-weight: 700; letter-spacing: 0.01em; }
+  .card-sub { font-size: 11px; color: var(--muted-foreground, #94a3b8); font-family: var(--font-mono, ui-monospace, monospace); }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 11px; color: var(--muted-foreground, #94a3b8); margin-bottom: 8px; }
+  .leg-item { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  .row2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; }
+  @media (max-width: 600px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .row2 { grid-template-columns: 1fr; }
+  }
+  svg { width: 100%; display: block; overflow: visible; }
+  table { width: 100%; border-collapse: collapse; font-size: 11.5px; font-family: var(--font-mono, ui-monospace, monospace); }
+  th {
+    text-align: left; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--muted-foreground, #94a3b8); padding: 6px 8px; border-bottom: 1px solid var(--border, #252c3d);
+  }
+  td { padding: 6px 8px; border-bottom: 1px solid color-mix(in srgb, var(--border, #252c3d) 55%, transparent); }
+  tr:last-child td { border-bottom: none; }
+  .num { text-align: right; }
+  .pill {
+    display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700;
+    background: color-mix(in srgb, var(--success, #22c55e) 18%, transparent);
+    color: var(--success, #4ade80);
+  }
+  .code { color: var(--chart-3, #fbbf24); font-weight: 600; }
+  .hi { color: var(--chart-2, #34d399); font-weight: 700; }
+  .foot-row td {
+    font-weight: 700; color: var(--foreground, #f3f4f6);
+    background: color-mix(in srgb, var(--chart-1, #60a5fa) 10%, transparent);
+    border-top: 1px solid var(--border, #252c3d);
+  }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-lbl">Real 1M Codebase</div>
+      <div class="kpi-val">147.1 t/s</div>
+      <div class="kpi-sub">167.7 pk · 6/6 HIT · 128K slab</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">2M Lossless (2x YaRN)</div>
+      <div class="kpi-val c1">121.3 t/s</div>
+      <div class="kpi-sub">162.7 pk · 28.99ms · 5/5 HIT</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">4M Lossless / Shared</div>
+      <div class="kpi-val c4">100.7 / 130.2</div>
+      <div class="kpi-sub">149.9 pk · 31.8 / 30.1ms</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">6M Lossless / Shared</div>
+      <div class="kpi-val c3">92.1 / 98.3</div>
+      <div class="kpi-sub">126.2 pk · 34.6 / 31.0ms · 5/5</div>
+    </div>
+  </div>
+
+  <div class="row2">
+    <div class="card">
+      <div class="card-hdr">
+        <div class="card-title">Steady Throughput Evolution (1x A100-40GB · 0 B SSD)</div>
+        <div class="card-sub">Qwen4-35B-A3B Q4_K_M + DFlash2</div>
+      </div>
+      <div class="legend">
+        <span class="leg-item"><span class="dot" style="background:var(--muted-foreground,#64748b)"></span>Patch 0029</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-1,#60a5fa)"></span>Patch 0030</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-2,#34d399)"></span>Patch 0031 Lossless</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-4,#c084fc)"></span>Patch 0031 Shared</span>
+      </div>
+      <svg id="barChart" viewBox="0 0 385 215" style="height:215px"></svg>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <div class="card-title">O(N_ctx) Step Latency Flattened 3.3x</div>
+        <div class="card-sub">p50 ms/step (lower = faster)</div>
+      </div>
+      <div class="legend">
+        <span class="leg-item"><span class="dot" style="background:var(--destructive,#f87171)"></span>P0030 Lossless (+9.1ms/2M)</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-2,#34d399)"></span>P0031 Lossless (+2.8ms/2M)</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-4,#c084fc)"></span>P0031 Shared (+1.6ms/2M)</span>
+      </div>
+      <svg id="lineChart" viewBox="0 0 310 215" style="height:215px"></svg>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <div class="card-title">Zero-Asterisk Proof: 965,328 Real Unique llama.cpp Code Tokens · 128K GPU Slab (7.5x Eviction)</div>
+      <div class="card-sub">223 unique files · 88.5% LRU slab hit · 100% lossless · 0 B SSD wear</div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Workload</th>
+          <th>Depth</th>
+          <th>Target Beacon</th>
+          <th class="num">Speed</th>
+          <th class="num">p50 ms</th>
+          <th class="num">Accept</th>
+          <th class="num">Recall</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>N1_DEPTH_0PCT</td><td>0.5%</td><td class="code">ORION-4821-SIGMA</td><td class="num">92.38 t/s</td><td class="num">32.24</td><td class="num">45.0%</td><td class="num"><span class="pill">EXACT HIT</span></td></tr>
+        <tr><td>N2_DEPTH_25PCT</td><td>25%</td><td class="code">KESTREL-7392-DELTA</td><td class="num">125.44 t/s</td><td class="num">31.00</td><td class="num">62.7%</td><td class="num"><span class="pill">EXACT HIT</span></td></tr>
+        <tr><td>N3_DEPTH_50PCT</td><td>50%</td><td class="code">VALKYRIE-6105-THETA</td><td class="num hi">143.15 t/s</td><td class="num">30.08</td><td class="num">71.4%</td><td class="num"><span class="pill">EXACT HIT</span></td></tr>
+        <tr><td>N4_DEPTH_75PCT</td><td>75%</td><td class="code">HYPERION-2948-KAPPA</td><td class="num hi">162.70 t/s</td><td class="num">30.34</td><td class="num">84.9%</td><td class="num"><span class="pill">EXACT HIT</span></td></tr>
+        <tr><td>N5_DEPTH_95PCT</td><td>95%</td><td class="code">ZENITH-8517-LAMBDA</td><td class="num hi">167.65 t/s</td><td class="num">29.67</td><td class="num">87.2%</td><td class="num"><span class="pill">EXACT HIT</span></td></tr>
+        <tr><td>W6_ALL5_JUMP</td><td>0.5→95%</td><td class="code">ALL 5 IN JSON ARRAY</td><td class="num hi">145.50 t/s</td><td class="num">29.69</td><td class="num">70.8%</td><td class="num"><span class="pill">5/5 EXACT</span></td></tr>
+        <tr class="foot-row"><td>STEADY (W2–W6)</td><td>966K tok</td><td>ZERO TILED FILLER</td><td class="num hi">147.12 t/s</td><td class="num">30.14</td><td class="num">74.1%</td><td class="num">6/6 (100%)</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+(function() {
+  const ns = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, text) {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  // Bar Chart: 2M / 4M / 6M across P0029, P0030, P0031 Lossless, P0031 Shared
+  const svgB = document.getElementById("barChart");
+  const groups = [
+    { lbl: "2M (2.10M)", vals: [49.9, 91.5, 121.3, 112.1] },
+    { lbl: "4M (4.19M)", vals: [44.2, 76.0, 100.7, 130.2] },
+    { lbl: "6M (6.29M)", vals: [32.0, 63.1,  92.1,  98.3] },
+  ];
+  const cols = [
+    "var(--muted-foreground, #64748b)",
+    "var(--chart-1, #60a5fa)",
+    "var(--chart-2, #34d399)",
+    "var(--chart-4, #c084fc)",
+  ];
+  const padL = 34, padR = 8, padT = 18, padB = 26, W = 385, H = 215;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const maxY = 145;
+
+  [0, 35, 70, 105, 140].forEach(t => {
+    const y = padT + plotH - (t / maxY) * plotH;
+    svgB.appendChild(el("line", { x1: padL, x2: W - padR, y1: y, y2: y, stroke: "var(--border, #252c3d)", "stroke-dasharray": t ? "2,3" : "none" }));
+    svgB.appendChild(el("text", { x: padL - 6, y: y + 3, "text-anchor": "end", fill: "var(--muted-foreground, #94a3b8)", "font-size": 9.5, "font-family": "var(--font-mono, monospace)" }, t));
+  });
+
+  const gStep = plotW / groups.length;
+  const barW = 20, gap = 4;
+  groups.forEach((g, gi) => {
+    const cx = padL + gi * gStep + gStep / 2;
+    const totalW = g.vals.length * barW + (g.vals.length - 1) * gap;
+    const x0 = cx - totalW / 2;
+    g.vals.forEach((v, bi) => {
+      const h = (v / maxY) * plotH;
+      const x = x0 + bi * (barW + gap);
+      const y = padT + plotH - h;
+      svgB.appendChild(el("rect", { x, y, width: barW, height: h, rx: 3, fill: cols[bi], opacity: bi === 0 ? 0.6 : 0.95 }));
+      svgB.appendChild(el("text", {
+        x: x + barW / 2, y: y - 4, "text-anchor": "middle",
+        fill: bi >= 2 ? cols[bi] : "var(--muted-foreground, #cbd5e1)",
+        "font-size": 8.5, "font-weight": bi >= 2 ? 700 : 500, "font-family": "var(--font-mono, monospace)"
+      }, v.toFixed(0)));
+    });
+    svgB.appendChild(el("text", {
+      x: cx, y: H - 8, "text-anchor": "middle",
+      fill: "var(--foreground, #e5e7eb)", "font-size": 10.5, "font-weight": 600
+    }, g.lbl));
+  });
+
+  // Line Chart: p50 ms/step across 2M, 4M, 6M
+  const svgL = document.getElementById("lineChart");
+  const LW = 310, LH = 215, lL = 36, lR = 16, lT = 18, lB = 26;
+  const lpW = LW - lL - lR, lpH = LH - lT - lB;
+  const minMs = 24, maxMs = 54;
+  const xPts = [lL + 16, lL + lpW / 2, LW - lR - 16];
+  const xLbls = ["2M", "4M", "6M"];
+
+  [25, 32, 40, 48, 54].forEach(t => {
+    const y = lT + lpH - ((t - minMs) / (maxMs - minMs)) * lpH;
+    svgL.appendChild(el("line", { x1: lL, x2: LW - lR, y1: y, y2: y, stroke: "var(--border, #252c3d)", "stroke-dasharray": "2,3" }));
+    svgL.appendChild(el("text", { x: lL - 6, y: y + 3, "text-anchor": "end", fill: "var(--muted-foreground, #94a3b8)", "font-size": 9.5, "font-family": "var(--font-mono, monospace)" }, t + "ms"));
+  });
+
+  xLbls.forEach((lbl, i) => {
+    svgL.appendChild(el("text", { x: xPts[i], y: LH - 8, "text-anchor": "middle", fill: "var(--foreground, #e5e7eb)", "font-size": 10.5, "font-weight": 600 }, lbl));
+  });
+
+  const series = [
+    { name: "P0030 L", color: "var(--destructive, #f87171)", dash: "5,3", vals: [30.71, 39.93, 48.95], dx: [0, 0, 0],  dy: [-9, -8, -8] },
+    { name: "P0031 L", color: "var(--chart-2, #34d399)",     dash: "",    vals: [28.99, 31.82, 34.56], dx: [16, 0, 0], dy: [-1, -8, -8] },
+    { name: "P0031 S", color: "var(--chart-4, #c084fc)",     dash: "",    vals: [27.88, 30.09, 30.98], dx: [0, 0, 0],  dy: [14, 14, 14] },
+  ];
+  series.forEach(s => {
+    const pts = s.vals.map((v, i) => [xPts[i], lT + lpH - ((v - minMs) / (maxMs - minMs)) * lpH]);
+    svgL.appendChild(el("polyline", {
+      points: pts.map(p => p.join(",")).join(" "),
+      fill: "none", stroke: s.color, "stroke-width": 2.4,
+      "stroke-dasharray": s.dash || "none"
+    }));
+    pts.forEach((p, i) => {
+      svgL.appendChild(el("circle", { cx: p[0], cy: p[1], r: 3.6, fill: s.color }));
+      svgL.appendChild(el("text", {
+        x: p[0] + s.dx[i], y: p[1] + s.dy[i], "text-anchor": "middle",
+        fill: s.color, "font-size": 9.2, "font-weight": 700, "font-family": "var(--font-mono, monospace)"
+      }, s.vals[i].toFixed(1)));
+    });
+  });
+
+  // Annotation callout showing -14.4ms drop at 6M
+  const y30 = lT + lpH - ((48.95 - minMs) / (maxMs - minMs)) * lpH;
+  const y31 = lT + lpH - ((34.56 - minMs) / (maxMs - minMs)) * lpH;
+  svgL.appendChild(el("line", { x1: xPts[2] + 10, x2: xPts[2] + 10, y1: y30 + 3, y2: y31 - 3, stroke: "var(--chart-3, #fbbf24)", "stroke-width": 1.6 }));
+  svgL.appendChild(el("text", {
+    x: xPts[2] - 2, y: (y30 + y31) / 2 + 3, "text-anchor": "end",
+    fill: "var(--chart-3, #fbbf24)", "font-size": 9.5, "font-weight": 700, "font-family": "var(--font-mono, monospace)"
+  }, "-14.4ms!"));
+})();
+</script>
+</body>
+</html>

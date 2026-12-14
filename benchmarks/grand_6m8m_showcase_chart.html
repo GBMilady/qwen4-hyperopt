@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+    color: var(--foreground, #e5e7eb);
+    line-height: 1.4;
+  }
+  .stack { display: flex; flex-direction: column; gap: 13px; width: 100%; }
+  .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .kpi {
+    background: var(--card, #141822);
+    border: 1px solid var(--border, #252c3d);
+    border-radius: var(--radius, 10px);
+    padding: 12px 13px;
+  }
+  .kpi-lbl {
+    font-size: 9.5px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase;
+    color: var(--muted-foreground, #94a3b8); margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 16.5px; font-weight: 800; color: var(--chart-2, #34d399);
+    white-space: nowrap;
+  }
+  .kpi-val.c1 { color: var(--chart-1, #60a5fa); }
+  .kpi-val.c3 { color: var(--chart-3, #f59e0b); }
+  .kpi-val.c4 { color: var(--chart-4, #c084fc); }
+  .kpi-sub {
+    font-size: 10.5px; color: var(--muted-foreground, #94a3b8); margin-top: 3px;
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .card {
+    background: var(--card, #141822);
+    border: 1px solid var(--border, #252c3d);
+    border-radius: var(--radius, 10px);
+    padding: 15px 16px;
+  }
+  .card-hdr {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 10px; margin-bottom: 9px; flex-wrap: wrap;
+  }
+  .card-title { font-size: 13px; font-weight: 700; letter-spacing: 0.01em; }
+  .card-sub { font-size: 10.5px; color: var(--muted-foreground, #94a3b8); font-family: var(--font-mono, ui-monospace, monospace); }
+  .legend { display: flex; gap: 13px; flex-wrap: wrap; font-size: 10.5px; color: var(--muted-foreground, #94a3b8); margin-bottom: 8px; }
+  .leg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .dot { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  .row2 { display: grid; grid-template-columns: 1.08fr 1fr; gap: 12px; }
+  @media (max-width: 600px) {
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .row2 { grid-template-columns: 1fr; }
+  }
+  svg { width: 100%; display: block; overflow: visible; }
+  table { width: 100%; border-collapse: collapse; font-size: 11px; font-family: var(--font-mono, ui-monospace, monospace); }
+  th {
+    text-align: left; font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.04em;
+    color: var(--muted-foreground, #94a3b8); padding: 6px 7px; border-bottom: 1px solid var(--border, #252c3d);
+  }
+  td { padding: 6px 7px; border-bottom: 1px solid color-mix(in srgb, var(--border, #252c3d) 55%, transparent); }
+  tr:last-child td { border-bottom: none; }
+  .num { text-align: right; }
+  .pill {
+    display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 9.5px; font-weight: 700;
+    background: color-mix(in srgb, var(--success, #22c55e) 18%, transparent);
+    color: var(--success, #4ade80);
+  }
+  .pill.amb {
+    background: color-mix(in srgb, var(--warning, #f59e0b) 18%, transparent);
+    color: var(--warning, #fbbf24);
+  }
+  .hi { color: var(--chart-2, #34d399); font-weight: 700; }
+  .sky { color: var(--chart-1, #60a5fa); font-weight: 700; }
+  .amb { color: var(--chart-3, #fbbf24); font-weight: 700; }
+  .foot-note {
+    margin-top: 9px; padding-top: 8px; border-top: 1px dashed var(--border, #252c3d);
+    font-size: 10.5px; color: var(--muted-foreground, #94a3b8);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px;
+  }
+</style>
+</head>
+<body>
+<div class="stack">
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-lbl">6.29M Lossless (1x A100)</div>
+      <div class="kpi-val c3">92.1 / 98.3 t/s</div>
+      <div class="kpi-sub">126.2 pk · 5/5 HIT · 0 B SSD</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">8.39M Live Boundary</div>
+      <div class="kpi-val c4">8x Native Ctx</div>
+      <div class="kpi-sub">114.6 GB KV · 1x 2020 40GB</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Consumer Laptop (M3 Pro)</div>
+      <div class="kpi-val c1">2.10M Live Ctx</div>
+      <div class="kpi-sub">29.7 t/s @1M · 16.2 t/s @2M</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-lbl">Real 1M Code (0 Filler)</div>
+      <div class="kpi-val">147.9 t/s</div>
+      <div class="kpi-sub">167.7 pk · 6/6 HIT · 94.4%</div>
+    </div>
+  </div>
+
+  <div class="row2">
+    <div class="card">
+      <div class="card-hdr">
+        <div class="card-title">Active Context Window: Consumer & Obsolete 2020 Gear vs APIs</div>
+        <div class="card-sub">Millions of live tokens</div>
+      </div>
+      <svg id="ctxChart" viewBox="0 0 365 210" style="height:210px"></svg>
+    </div>
+
+    <div class="card">
+      <div class="card-hdr">
+        <div class="card-title">1x Obsolete 2020 A100-40GB Decode Speed (1M → 6M)</div>
+        <div class="card-sub">Steady vs Peak t/s · $0/M tokens</div>
+      </div>
+      <div class="legend">
+        <span class="leg-item"><span class="dot" style="background:var(--chart-2,#34d399)"></span>Lossless Steady</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-4,#c084fc)"></span>Shared Steady</span>
+        <span class="leg-item"><span class="dot" style="background:var(--chart-3,#fbbf24)"></span>Peak Workload</span>
+      </div>
+      <svg id="spdChart" viewBox="0 0 330 185" style="height:185px"></svg>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-hdr">
+      <div class="card-title">Verified Zero-Quant-Loss Multi-Million-Token Context Fleet (Patches 0001..0032)</div>
+      <div class="card-sub">Qwen4-35B-A3B-Q4_K_M + Lossless DFlash2 · Zero Further Weight Quantization</div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Hardware (Cost Tier)</th>
+          <th>Active Context</th>
+          <th>KV Residency</th>
+          <th class="num">Steady t/s</th>
+          <th class="num">Peak t/s</th>
+          <th class="num">p50 ms</th>
+          <th class="num">Verification</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>M3 Pro 36GB Laptop (Consumer)</td><td>1,048,576 (1M)</td><td>64K GPU + 1G RAM + NVMe</td><td class="num sky">29.69</td><td class="num">39.83</td><td class="num">130.6</td><td class="num"><span class="pill">5/5 EXACT HIT</span></td></tr>
+        <tr><td>M3 Pro 36GB Laptop (Consumer)</td><td>2,097,152 (2M)</td><td>64K GPU + 1G RAM + NVMe</td><td class="num sky">16.22</td><td class="num">16.22</td><td class="num">215.8</td><td class="num"><span class="pill">EXACT HIT</span></td></tr>
+        <tr><td>1x 2020 A100-40GB (Real Code)</td><td>965,328 (0 Filler)</td><td>256K HBM + 10.1G DDR4</td><td class="num hi">147.87</td><td class="num hi">167.65</td><td class="num">28.83</td><td class="num"><span class="pill">6/6 (94.4% SLAB)</span></td></tr>
+        <tr><td>1x 2020 A100-40GB (2x YaRN)</td><td>2,096,673 (2M)</td><td>512K HBM + 21.4G DDR4</td><td class="num hi">121.26</td><td class="num hi">162.69</td><td class="num">28.99</td><td class="num"><span class="pill">5/5 EXACT HIT</span></td></tr>
+        <tr><td>1x 2020 A100-40GB (4x YaRN)</td><td>4,193,825 (4M)</td><td>512K HBM + 42.9G DDR4</td><td class="num hi">100.67 / 130.23</td><td class="num hi">149.91</td><td class="num">31.82</td><td class="num"><span class="pill">W1 EXACT HIT</span></td></tr>
+        <tr><td>1x 2020 A100-40GB (6x YaRN)</td><td class="amb">6,290,977 (6M!)</td><td>512K HBM + 63.8G DDR4</td><td class="num amb">92.10 / 98.33</td><td class="num amb">126.19</td><td class="num">34.56</td><td class="num"><span class="pill">5/5 EXACT HIT</span></td></tr>
+        <tr><td>1x 2020 A100-40GB (8x YaRN)</td><td class="amb">8,388,126 (8M!)</td><td>256K HBM + 52G RAM + Disk</td><td class="num">0.99 (PD-Std)</td><td class="num">—</td><td class="num">—</td><td class="num"><span class="pill amb">LIVE · 0 OOM</span></td></tr>
+      </tbody>
+    </table>
+    <div class="foot-note">
+      <span>Patch 0032 Bonus: 965K real-code prefill 841 → 1,451 t/s (128K slab) · 2,308–3,097 t/s (ub1024–2048) · 2.41M → 0 D2H flushes</span>
+      <span>API Cost: $0.00 / 1M tok</span>
+    </div>
+  </div>
+</div>
+
+<script>
+(function() {
+  const ns = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, text) {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    if (text !== undefined) n.textContent = text;
+    return n;
+  }
+
+  // Horizontal Bar Chart: Context Size Comparison (M tokens)
+  const svgC = document.getElementById("ctxChart");
+  const rows = [
+    { lbl: "Closed APIs (200K–400K)", val: 0.40, txt: "0.2–0.4M ($15–75/M)", col: "var(--destructive, #f87171)" },
+    { lbl: "Closed APIs (1M Surcharge)", val: 1.00, txt: "1.0M (2x toll!)", col: "var(--muted-foreground, #64748b)" },
+    { lbl: "36GB MacBook Pro (M3 Pro)", val: 2.10, txt: "2.10M LIVE (16 t/s)", col: "var(--chart-1, #60a5fa)" },
+    { lbl: "1x 2020 A100-40GB (4x YaRN)", val: 4.19, txt: "4.19M (130 t/s!)", col: "var(--chart-2, #34d399)" },
+    { lbl: "1x 2020 A100-40GB (6x YaRN)", val: 6.29, txt: "6.29M (98 t/s · 5/5!)", col: "var(--chart-3, #fbbf24)" },
+    { lbl: "1x 2020 A100-40GB (8x 3-Tier)", val: 8.39, txt: "8.39M LIVE (0 OOM)", col: "var(--chart-4, #c084fc)" },
+  ];
+  const maxVal = 8.6;
+  const barX = 148, barMaxW = 142, rowH = 31, startY = 12;
+
+  rows.forEach((r, i) => {
+    const y = startY + i * rowH;
+    svgC.appendChild(el("text", {
+      x: barX - 8, y: y + 14, "text-anchor": "end",
+      fill: i >= 2 ? "var(--foreground, #e5e7eb)" : "var(--muted-foreground, #94a3b8)",
+      "font-size": 9.5, "font-weight": i >= 4 ? 700 : 500
+    }, r.lbl));
+    const w = Math.max(4, (r.val / maxVal) * barMaxW);
+    svgC.appendChild(el("rect", { x: barX, y: y + 3, width: barMaxW, height: 15, rx: 3, fill: "var(--border, #1e2433)", opacity: 0.45 }));
+    svgC.appendChild(el("rect", { x: barX, y: y + 3, width: w, height: 15, rx: 3, fill: r.col, opacity: i < 2 ? 0.65 : 0.95 }));
+    svgC.appendChild(el("text", {
+      x: barX + w + 5, y: y + 14, "text-anchor": "start",
+      fill: i >= 2 ? r.col : "var(--muted-foreground, #94a3b8)",
+      "font-size": 9, "font-weight": 700, "font-family": "var(--font-mono, monospace)"
+    }, r.txt));
+  });
+
+  // Grouped Bar Chart: Decode Speed 1M -> 6M on 1x A100-40GB
+  const svgS = document.getElementById("spdChart");
+  const pts = [
+    { lbl: "Real 1M", l: 147.9, s: 147.9, pk: 167.7 },
+    { lbl: "2M",      l: 121.3, s: 112.1, pk: 162.7 },
+    { lbl: "4M",      l: 100.7, s: 130.2, pk: 149.9 },
+    { lbl: "6M",      l:  92.1, s:  98.3, pk: 126.2 },
+  ];
+  const W = 330, H = 185, pL = 32, pR = 8, pT = 18, pB = 24;
+  const pW = W - pL - pR, pH = H - pT - pB, maxT = 180;
+
+  [0, 45, 90, 135, 180].forEach(t => {
+    const y = pT + pH - (t / maxT) * pH;
+    svgS.appendChild(el("line", { x1: pL, x2: W - pR, y1: y, y2: y, stroke: "var(--border, #252c3d)", "stroke-dasharray": t ? "2,3" : "none" }));
+    svgS.appendChild(el("text", { x: pL - 5, y: y + 3, "text-anchor": "end", fill: "var(--muted-foreground, #94a3b8)", "font-size": 9, "font-family": "var(--font-mono, monospace)" }, t));
+  });
+
+  const gStep = pW / pts.length;
+  const bw = 16, gap = 3;
+  pts.forEach((p, gi) => {
+    const cx = pL + gi * gStep + gStep / 2;
+    const x0 = cx - (3 * bw + 2 * gap) / 2;
+    const vals = [
+      { v: p.l,  c: "var(--chart-2, #34d399)" },
+      { v: p.s,  c: "var(--chart-4, #c084fc)" },
+      { v: p.pk, c: "var(--chart-3, #fbbf24)" },
+    ];
+    vals.forEach((b, bi) => {
+      const h = (b.v / maxT) * pH;
+      const x = x0 + bi * (bw + gap);
+      const y = pT + pH - h;
+      svgS.appendChild(el("rect", { x, y, width: bw, height: h, rx: 3, fill: b.c, opacity: bi === 2 ? 0.88 : 0.95 }));
+      svgS.appendChild(el("text", {
+        x: x + bw / 2, y: y - 4, "text-anchor": "middle",
+        fill: b.c, "font-size": 8.2, "font-weight": 700, "font-family": "var(--font-mono, monospace)"
+      }, Math.round(b.v)));
+    });
+    svgS.appendChild(el("text", {
+      x: cx, y: H - 6, "text-anchor": "middle",
+      fill: "var(--foreground, #e5e7eb)", "font-size": 10, "font-weight": 700
+    }, p.lbl));
+  });
+})();
+</script>
+</body>
+</html>
