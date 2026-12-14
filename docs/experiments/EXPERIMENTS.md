@@ -269,3 +269,34 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
     | **4M (`4,193,822`!) YaRN Lossless** | `322 →` **`160.23 s`** (`2.0×`) | `33.08 → 20.52 →` **`12.28 ms/10L`** (**`2.69×`** vs `0026`!) | **`88.28 ms`** (`-4.56 ms`) | `30.11 t/s`* (`33.3%` acc) | **`EXACT HIT`** (`0 B` SSD!) |
     | **4M (`4,193,822`!) YaRN `--shared-idx`** | `282 →` **`159.97 s`** (`1.8×`) | `19.01 → 13.52 →` **`8.25 ms/10L`** (**`2.30×`** vs `0026`!) | **`46.35 ms`** (`-13.65 ms`!) | **`71.92 t/s`** (`46.7%` acc!) | **`EXACT HIT`** (**`4×` native 1M @ `71.9 t/s`!!**) |
     *(Note: `*` runs used `LLAMA_QSA_IDX_TYPE=q8_0`; default `F16` `mem_idx` removes `+18.8 ms` @ 2M / `+37.9 ms` @ 4M GPU indexer overhead on top of the `1.67×–1.95×` DMA speedup!)*
+
+- **E019 (`Patch 0029` — 2-Stage Hardware-DMA + HBM2e-Scatter, Bit-Exact Intra-Graph `Q8_1` Activation Cache, Linux Tier-C Packing & Live `6M` `EXACT HIT` / `8M` YaRN Boundary Characterization on `NVIDIA A100-SXM4-40GB`):** `2026-12-14` **[KEPT & VERIFIED-A100]**
+  - **Commit & Patch:** `patches/0029-cuda-hbm-staged-dma-q8_1-cache-linux-pack.patch` (verified `29/29` clean macOS M3 Pro Metal build + `0 bytes diff` across 128 greedy tokens on `A100-40GB`).
+  - **1. Bit-Exact Intra-Graph `Q8_1` Activation Quantization Cache (`ggml/src/ggml-cuda/{mmvq.cuh,mmvq.cu,ggml-cuda.cu}`, `LLAMA_CUDA_Q8_1_CACHE=1` default):**
+    - Dedicated per-device 2-slot `512 KiB` device cache (zero `cudaMalloc` during CUDA Graph capture, stream-0 gated, address-range invalidation on every executed/fused node + chunk/concurrent-join reset).
+    - **Verified `0 bytes diff`** across 128 greedy tokens; `nsys --cuda-graph-trace=node` confirmed `quantize_q8_1<float>` dropped **`11,352 → 9,489` instances (`-16.4%`, `-56.5` launches/tok)**!
+    - **New `0K` A100 Records:** `llama-bench` `pp2048` **`3,657.87 ± 16.51 t/s`**, `tg128` **`113.31 ± 0.39 t/s`**; `DFlash2` `n_max=5` **`288.88 t/s`**, `n_max=6` **`314.66 t/s`** (`522.95 t/s` target verify!), `n_max=7` **`319.1–320.1 t/s`** (`533.0+ t/s` target verify!).
+  - **2. 2-Stage Hardware-DMA + HBM2e-Scatter (`ggml/src/ggml-cuda/batch-copy.cu`, `LLAMA_CUDA_BATCH_HBM_STAGE=1` default):**
+    - Replaced SM zero-copy PCIe reads (`~2.4 GB/s`) with **1 single hardware DMA Copy Engine `cudaMemcpyAsync`** (`~24–26 GB/s` PCIe Gen4) into a cached per-device HBM2e staging buffer (`<= 32 MiB`) followed by pure HBM2e→HBM2e `ggml_cuda_batch_copy_kernel` scatter (`1,555 GB/s`, `~2 µs`), lowering `min_batch_reads` `128 → 8`.
+    - **New Cold PCIe DMA Records (`qsa-cold`, `0 B` SSD wear):**
+      - `2M` Lossless: `31.43 → 18.61 → 9.93 →` **`8.41 ms/10L`** (**`3.74×`** vs `0026`!); `2M --shared-idx`: **`5.77 ms/10L`** (`50.87 ms/step`, `25.11 s` warm load, **`3.38×`** vs `0026`!).
+      - `4M` Lossless: `33.08 → 20.52 → 12.28 →` **`11.96 ms/10L`** (**`2.77×`** vs `0026`!, `87.63 ms/step`, **`EXACT HIT`**!); `4M --shared-idx`: **`7.89 ms/10L`** (**`2.41×`** vs `0026`!, `66.36 t/s`, **`EXACT HIT`**!).
+  - **3. Linux Tier-C Exact Packing (`src/llama-qsa-cold.cpp:154`) & Live `6M` (`6,290,974`!) + `8M` (`8,388,126`!) YaRN Scaling Audit:**
+    - Fixed `#if defined(__APPLE__)` guard on `LLAMA_QSA_COLD_PACK` → `#if defined(__APPLE__) || defined(__linux__)`, cutting Linux Tier C disk footprint `1.88×` (`160 GiB → 85 GiB` @ `8M` `Q8_0`).
+    - **LIVE `6M` (`6,290,974` = `6×` native `1M`!) YaRN `100%` in DDR4 (`63.8 GiB / 81 GiB` RAM, `0 B` SSD wear, `512K` HBM2e slab + `3.84 GiB` `F16` `mem_idx`):**
+      - **6M 100% Lossless:** **`32.03 t/s`** (`103.34 ms/step`, `47.2%` accept, `qsa-cold = 10.34 ms/10L`, `66.0%` GPU hits, `237.2 s` load) — **PERFECT JSON `EXACT HIT`** (`{"code":"FALCON-9314-OMEGA","source":"MEMO-0001","status":"CONFIDENTIAL"}`)!!
+      - **6M `--shared-idx`:** **`50.64 t/s`** (`60.43 ms/step`, `41.2%` accept, **`qsa-cold = 6.47 ms/10L`**, `238.2 s` load) — **`EXACT HIT`**!!
+    - **LIVE `8M` (`8,388,126` = `8×` native `1M`!) YaRN 3-Tier (`256K` HBM2e + `52 GiB` DDR4 LRU + `85 GiB` Packed 16-Shard NVMe):**
+      - Executed end-to-end with **ZERO crash and ZERO OOM** on a single 40 GB A100 (`114.59 GB` state loaded in `850.7 s`, 96 tokens generated), empirically pinning TWO hard boundary cliffs:
+        1. **Model YaRN Zero-Shot Recall Cliff:** `1M → 2M → 4M → 6M` (`6×` native) all achieved **`EXACT HIT`**, while **`8M` (`8×` native)** hit the base model's zero-shot YaRN coherence cliff (`NEEDLE=MISS`, question-repetition loop) — establishing **`6M` (`6,290,974` tokens)** as the verified lossless exact-recall ceiling of `Qwen4-35B-A3B` without long-context fine-tuning!
+        2. **Cloud PD-Standard (`overlayfs`) vs Host DDR4 / Local NVMe Cliff:** Cloud virtual disk random 4.3 KiB reads throttled to ~`1.6K` IOPS (`7,233 ms/10L` → `0.99 t/s`), `~700×` slower than Tier B Host DDR4 (`6.47–10.34 ms/10L` @ `6M`) and `~50×` slower than local Apple M3 Pro Gen4 NVMe (`77.4K` IOPS). Production `>= 8M` serving requires either host RAM `>= 10.7 GiB / 1M` (e.g. `128+ GiB` RAM for `8M–10M`) or true local NVMe (`io_uring` / `O_DIRECT`).
+  - **Complete `Patch 0029` `2M → 8M` YaRN A100 Table:**
+    | Context & Mode | Residency (`A100-40GB` + `83G` DDR4) | `qsa-cold` (`ms/10L`) | `ms/step` | Decode `t/s` | Needle (`FALCON-9314-OMEGA`) |
+    |---|---|---:|---:|---:|---|
+    | **2M (`2,096,669`) YaRN Lossless** | `512K` HBM + `21.4G` DDR4 (`0 B` SSD) | **`8.41 ms`** (`3.74×` vs `0026`) | `70.97 ms` | `27.61–50.93 t/s` | **`EXACT HIT`** |
+    | **2M (`2,096,669`) YaRN `--shared-idx`** | `512K` HBM + `21.4G` DDR4 (`0 B` SSD) | **`5.77 ms`** (`3.38×` vs `0026`) | **`50.87 ms`** | `46.03–60.13 t/s` | **`EXACT HIT`** (`25.1 s` warm load!) |
+    | **4M (`4,193,822`) YaRN Lossless** | `512K` HBM + `42.9G` DDR4 (`0 B` SSD) | **`11.96 ms`** (`2.77×` vs `0026`) | **`87.63 ms`** | `30.33–33.36 t/s` | **`EXACT HIT`** |
+    | **4M (`4,193,822`) YaRN `--shared-idx`** | `512K` HBM + `42.9G` DDR4 (`0 B` SSD) | **`7.89 ms`** (`2.41×` vs `0026`) | `46.35–50.23 ms` | **`66.36–71.92 t/s`** | **`EXACT HIT`** |
+    | **LIVE 6M (`6,290,974`!) YaRN Lossless** | `512K` HBM + `63.8G` DDR4 (**`0 B` SSD!**) | **`10.34 ms`** (`66.0%` GPU hit!) | **`103.34 ms`** | **`32.03 t/s`** (`47.2%` acc) | **`EXACT HIT`** (Perfect JSON @ **`6×` native 1M!**) |
+    | **LIVE 6M (`6,290,974`!) YaRN `--shared-idx`** | `512K` HBM + `63.8G` DDR4 (**`0 B` SSD!**) | **`6.47 ms`** (`54.5%` GPU hit!) | **`60.43 ms`** | **`50.64 t/s`** (`41.2%` acc) | **`EXACT HIT`** (**`50.6 t/s` @ 6 MILLION!**) |
+    | **LIVE 8M (`8,388,126`!) YaRN 3-Tier** | `256K` HBM + `52G` DDR4 + `85G` PD-Std | `7,233 ms` (PD-Std IOPS wall) | `5,379 ms` | `0.99 t/s` | **`MISS`** (Zero crash/OOM; YaRN `8×` cliff!) |

@@ -1,0 +1,422 @@
+From eb56622decc72ff42118d7d3e3a4b1f56ef8f076 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 04:40:30 -0500
+Subject: [PATCH] cuda: 2-stage HBM-staged hardware DMA, bit-exact intra-graph
+ Q8_1 cache & Linux Tier-C packing
+
+---
+ ggml/src/ggml-cuda/batch-copy.cu |  50 +++++++--
+ ggml/src/ggml-cuda/ggml-cuda.cu  |  23 ++++
+ ggml/src/ggml-cuda/mmvq.cu       | 175 +++++++++++++++++++++++++++++--
+ ggml/src/ggml-cuda/mmvq.cuh      |   4 +
+ src/llama-qsa-cold.cpp           |   4 +-
+ 5 files changed, 241 insertions(+), 15 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
+index ee3d34f..ec06c53 100644
+--- a/ggml/src/ggml-cuda/batch-copy.cu
++++ b/ggml/src/ggml-cuda/batch-copy.cu
+@@ -104,6 +104,8 @@ struct ggml_cuda_batch_copy_desc_cache {
+         size_t cap_bytes = 0;
+         ggml_backend_buffer_ptr dev_buf;
+         ggml_backend_buffer_ptr host_buf;
++        size_t stage_cap_bytes = 0;
++        ggml_backend_buffer_ptr stage_dev_buf;
+     };
+     entry devices[GGML_CUDA_MAX_DEVICES];
+ };
+@@ -129,8 +131,9 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+ #else
+     const bool to_host = direction == cudaMemcpyDeviceToHost;
+     // Provisional dispatch values based on experiments.
+-    constexpr size_t min_batch_reads = 128;
++    constexpr size_t min_batch_reads = 8;
+     constexpr size_t max_kernel_read_bytes = 128 * 1024;
++    constexpr size_t max_stage_bytes = 32 * 1024 * 1024;
+     // Collect destination ranges; repeated sources are allowed.
+     std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+     ranges.reserve(n_tensors);
+@@ -181,15 +184,28 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+     if (!mapping.host) {
+         return false;
+     }
+-    // Reads selected for the kernel; zero means all reads use DMA.
+-    size_t n_reads_kernel = mapping.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;
+-    // Reuse cached per-device descriptor buffers across calls (zero cudaMalloc/cudaHostAlloc churn per QSA layer!).
++    // Prefer 2-stage Hardware DMA Copy Engine (cudaMemcpyAsync @ ~25 GB/s PCIe Gen4) + HBM2e scatter (~1.5 TB/s)
++    // over SM zero-copy PCIe reads (~2.4 GB/s) whenever the contiguous pinned span fits in the cached HBM2e staging buffer!
++    const size_t span_bytes = end - begin;
++    static const bool use_hbm_stage_env = []() {
++        const char * env = getenv("LLAMA_CUDA_BATCH_HBM_STAGE");
++        return !env || env[0] == '\0' || atoi(env) != 0;
++    }();
++    const bool can_hbm_stage = use_hbm_stage_env &&
++                               span_bytes > 0 && span_bytes <= max_stage_bytes &&
++                               n_reads_small == n_reads && n_reads >= min_batch_reads &&
++                               (!to_host || span_bytes == payload_bytes);
++
++    // Reads selected for the kernel; zero means all reads use individual cudaMemcpyAsync.
++    size_t n_reads_kernel = (can_hbm_stage || (mapping.device && n_reads_small >= 128)) ? n_reads_small : 0;
++    // Reuse cached per-device descriptor + HBM staging buffers across calls (zero cudaMalloc/cudaHostAlloc churn!).
+     constexpr size_t max_batch_descriptors = 128 * 1024;
+     const size_t bytes = std::min(n_reads_kernel, max_batch_descriptors) * sizeof(ggml_cuda_batch_copy_descriptor);
+     auto & desc_cache = ggml_cuda_batch_desc_cache();
+     std::unique_lock<std::mutex> desc_lock(desc_cache.mtx, std::defer_lock);
+     ggml_cuda_batch_copy_descriptor * copies = nullptr;
+     ggml_cuda_batch_copy_descriptor * device_copies = nullptr;
++    unsigned char * stage_dev = nullptr;
+     if (n_reads_kernel && device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+         desc_lock.lock();
+         auto & ent = desc_cache.devices[device];
+@@ -204,9 +220,22 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+                 ent.cap_bytes = alloc_bytes;
+             }
+         }
++        if (can_hbm_stage && ent.stage_cap_bytes < span_bytes) {
++            const size_t alloc_stage = std::max<size_t>(span_bytes, 4 * 1024 * 1024);
++            ggml_backend_buffer_ptr new_stage(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), alloc_stage));
++            if (new_stage) {
++                ent.stage_dev_buf   = std::move(new_stage);
++                ent.stage_cap_bytes = alloc_stage;
++            }
++        }
+         if (ent.cap_bytes >= bytes && ent.dev_buf && ent.host_buf) {
+             copies        = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(ent.host_buf.get()));
+             device_copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(ent.dev_buf.get()));
++            if (can_hbm_stage && ent.stage_cap_bytes >= span_bytes && ent.stage_dev_buf) {
++                stage_dev = static_cast<unsigned char *>(ggml_backend_buffer_get_base(ent.stage_dev_buf.get()));
++            } else if (!mapping.device || n_reads_small < 128) {
++                n_reads_kernel = 0;
++            }
+         } else {
+             n_reads_kernel = 0;
+         }
+@@ -214,6 +243,11 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+         n_reads_kernel = 0;
+     }
+     if (n_reads_kernel) {
++        if (stage_dev && !to_host) {
++            // Stage 1 (H2D): Single hardware DMA Copy Engine transfer at full PCIe Gen4/5 speed (~24-26 GB/s)!
++            CUDA_CHECK(cudaMemcpyAsync(stage_dev, (const void *) begin, span_bytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
++        }
++        unsigned char * base_src_or_dst = stage_dev ? stage_dev : mapping.device;
+         const int threads = 256;
+         const size_t nsm = ggml_cuda_info().devices[device].nsm;
+         size_t i = 0;
+@@ -224,9 +258,9 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+                 if (sizes[i] == 0 || sizes[i] > max_kernel_read_bytes) {
+                     continue;
+                 }
+-                auto * host = mapping.device + ((uintptr_t) data[i] - begin);
++                auto * staged = base_src_or_dst + ((uintptr_t) data[i] - begin);
+                 auto * tensor = (unsigned char *) tensors[i]->data + offsets[i];
+-                copies[count++] = {to_host ? tensor : host, to_host ? host : tensor, sizes[i]};
++                copies[count++] = {to_host ? tensor : staged, to_host ? staged : tensor, sizes[i]};
+             }
+             const size_t blocks_per_copy = std::min<size_t>(UINT16_MAX, std::max<size_t>(1, (nsm + n_batch - 1) / n_batch));
+             const dim3 blocks((unsigned int) n_batch, (unsigned int) blocks_per_copy);
+@@ -239,6 +273,10 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+                 CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+             }
+         }
++        if (stage_dev && to_host) {
++            // Stage 2 (D2H): Single hardware DMA Copy Engine transfer back to pinned host buffer!
++            CUDA_CHECK(cudaMemcpyAsync((void *) begin, stage_dev, span_bytes, cudaMemcpyDeviceToHost, cudaStreamPerThread));
++        }
+     }
+     // Keep the CPU span pinned for DMA too; overlapping destinations already declined above.
+     for (size_t i = 0; i < n_tensors; ++i) {
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 45669ba..0b27d3a 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -3414,6 +3414,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 stream_ctx.concurrent_events.clear();
+             }
+ 
++            auto invalidate_q8_1_node = [&](const ggml_tensor * t) {
++                if (!t) {
++                    return;
++                }
++                if (t->op == GGML_OP_CUSTOM) {
++                    ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
++                    return;
++                }
++                if (t->data) {
++                    ggml_cuda_q8_1_cache_invalidate_ptr(cuda_ctx->device, t->data, ggml_nbytes(t));
++                }
++                if (t->op == GGML_OP_CPY && t->src[1] && t->src[1]->data) {
++                    ggml_cuda_q8_1_cache_invalidate_ptr(cuda_ctx->device, t->src[1]->data, ggml_nbytes(t->src[1]));
++                }
++            };
++            ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
++
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+ #ifdef USE_CUDA_GRAPH
+@@ -3421,6 +3438,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 // a concurrent region must join before its capture can end
+                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
++                    ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
+                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+                     chunk_end = i + chunk_size;
+                 }
+@@ -3430,6 +3448,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                     if (node == concurrent_event->join_node) {
+                         cuda_ctx->curr_stream_no = 0;
++                        ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
+                         for (int i = 1; i <= concurrent_event->n_streams; ++i) {
+                             // Wait on join events of forked streams in the main stream
+                             CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1],
+@@ -3475,6 +3494,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 }
+ 
+                 if (nodes_to_skip != 0) {
++                    for (int j = i; j <= i + nodes_to_skip; ++j) {
++                        invalidate_q8_1_node(cgraph->nodes[j]);
++                    }
+ #ifdef GGML_CUDA_DEBUG
+                     const int last_fused = i + nodes_to_skip;
+                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
+@@ -3506,6 +3528,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
+                 }
+                 GGML_ASSERT(ok);
++                invalidate_q8_1_node(node);
+ 
+                 if (!is_concurrent_event_active) {
+                     try_launch_concurrent_event(node);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index b5ad3f5..fafe42a 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -4,8 +4,93 @@
+ #include "vecdotq.cuh"
+ 
+ #include <cstdint>
++#include <cstdlib>
+ #include <type_traits>
+ 
++namespace {
++
++// Per-device 2-slot intra-graph Q8_1 activation cache (CUDA-Graph safe, 100% bit-exact!).
++// Eliminates redundant quantize_row_q8_1_cuda calls when multiple quantized matmuls read the exact same unmodified src1
++// (e.g., QKV/indexer projections, MoE routed + shared experts, PLE key/value).
++struct ggml_cuda_q8_1_cache_slot {
++    bool         valid       = false;
++    const void * src1_data   = nullptr;
++    size_t       src1_span   = 0;
++    ggml_type    src1_type   = GGML_TYPE_F32;
++    int64_t      ne10        = 0;
++    int64_t      s11         = 0;
++    int64_t      s12         = 0;
++    int64_t      s13         = 0;
++    int64_t      ne10_padded = 0;
++    int64_t      ne11        = 0;
++    int64_t      ne12        = 0;
++    int64_t      ne13        = 0;
++    cudaStream_t stream      = nullptr;
++    char       * q8_buf      = nullptr;
++    size_t       cap_bytes   = 0;
++    uint64_t     lru_tick    = 0;
++
++    ~ggml_cuda_q8_1_cache_slot() {
++        if (q8_buf) {
++            cudaFree(q8_buf);
++            q8_buf = nullptr;
++        }
++    }
++};
++
++struct ggml_cuda_q8_1_device_cache {
++    static constexpr int N_SLOTS = 2;
++    static constexpr size_t DEFAULT_SLOT_BYTES = 512 * 1024; // 512 KiB covers K<=16384, N<=8
++    static constexpr size_t MAX_CACHE_BYTES    = 2 * 1024 * 1024;
++    ggml_cuda_q8_1_cache_slot slots[N_SLOTS];
++    uint64_t tick = 0;
++};
++
++static ggml_cuda_q8_1_device_cache & ggml_cuda_get_q8_1_cache(int device) {
++    static ggml_cuda_q8_1_device_cache caches[GGML_CUDA_MAX_DEVICES];
++    return caches[device];
++}
++
++static bool ggml_cuda_q8_1_cache_enabled() {
++    static const bool enabled = []() {
++        const char * env = getenv("LLAMA_CUDA_Q8_1_CACHE");
++        return !env || env[0] == '\0' || atoi(env) != 0;
++    }();
++    return enabled;
++}
++
++} // anonymous namespace
++
++void ggml_cuda_q8_1_cache_reset(int device) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
++        return;
++    }
++    auto & dc = ggml_cuda_get_q8_1_cache(device);
++    for (int s = 0; s < ggml_cuda_q8_1_device_cache::N_SLOTS; ++s) {
++        dc.slots[s].valid = false;
++    }
++}
++
++void ggml_cuda_q8_1_cache_invalidate_ptr(int device, const void * ptr, size_t size) {
++    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !ptr || size == 0) {
++        return;
++    }
++    const uintptr_t p0 = (uintptr_t) ptr;
++    const uintptr_t p1 = p0 + size;
++    auto & dc = ggml_cuda_get_q8_1_cache(device);
++    for (int s = 0; s < ggml_cuda_q8_1_device_cache::N_SLOTS; ++s) {
++        auto & sl = dc.slots[s];
++        if (!sl.valid) {
++            continue;
++        }
++        const uintptr_t s0 = (uintptr_t) sl.src1_data;
++        const uintptr_t s1 = s0 + sl.src1_span;
++        if (p0 < s1 && s0 < p1) {
++            sl.valid = false;
++        }
++    }
++}
++
+ // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
+ // has little exposed latency left to hide and the extra requests cost more than they save.
+ // For perf data, see https://github.com/ggml-org/llama.cpp/pull/26705#issuecomment-5569335031
+@@ -1680,12 +1765,88 @@ void ggml_cuda_mul_mat_vec_q(
+     }
+ 
+     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
+-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
+-    {
+-        const int64_t s11 = src1->nb[1] / ts_src1;
+-        const int64_t s12 = src1->nb[2] / ts_src1;
+-        const int64_t s13 = src1->nb[3] / ts_src1;
+-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++    const size_t q8_bytes = (size_t) (ne13*ne12 * ne11*ne10_padded) * sizeof(block_q8_1) / QK8_1;
++    const int64_t s11_q = src1->nb[1] / ts_src1;
++    const int64_t s12_q = src1->nb[2] / ts_src1;
++    const int64_t s13_q = src1->nb[3] / ts_src1;
++
++    const char * q8_ptr = nullptr;
++    ggml_cuda_pool_alloc<char> src1_q8_1_pool;
++
++    if (ggml_cuda_q8_1_cache_enabled() && ctx.curr_stream_no == 0 &&
++        ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES &&
++        q8_bytes > 0 && q8_bytes <= ggml_cuda_q8_1_device_cache::MAX_CACHE_BYTES) {
++        auto & dc = ggml_cuda_get_q8_1_cache(ctx.device);
++        // Check for an exact cache hit on an unmodified src1 activation tensor
++        for (int s = 0; s < ggml_cuda_q8_1_device_cache::N_SLOTS; ++s) {
++            auto & sl = dc.slots[s];
++            if (sl.valid && sl.q8_buf &&
++                sl.src1_data == src1->data && sl.src1_type == src1->type &&
++                sl.ne10 == ne10 && sl.s11 == s11_q && sl.s12 == s12_q && sl.s13 == s13_q &&
++                sl.ne10_padded == ne10_padded && sl.ne11 == ne11 && sl.ne12 == ne12 && sl.ne13 == ne13 &&
++                sl.stream == stream) {
++                sl.lru_tick = ++dc.tick;
++                q8_ptr = sl.q8_buf;
++                break;
++            }
++        }
++        if (!q8_ptr) {
++            // Pick LRU slot and populate if allocated (never cudaMalloc during CUDA Graph capture!)
++            int pick = 0;
++            for (int s = 1; s < ggml_cuda_q8_1_device_cache::N_SLOTS; ++s) {
++                if (!dc.slots[s].valid || dc.slots[s].lru_tick < dc.slots[pick].lru_tick) {
++                    pick = s;
++                }
++            }
++            auto & sl = dc.slots[pick];
++            if (sl.cap_bytes < q8_bytes) {
++                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
++                const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess) &&
++                                       (cap_st != cudaStreamCaptureStatusNone);
++                if (!capturing) {
++                    const size_t alloc_sz = std::max<size_t>(q8_bytes, ggml_cuda_q8_1_device_cache::DEFAULT_SLOT_BYTES);
++                    char * new_buf = nullptr;
++                    if (cudaMalloc(&new_buf, alloc_sz) == cudaSuccess) {
++                        if (sl.q8_buf) {
++                            cudaFree(sl.q8_buf);
++                        }
++                        sl.q8_buf    = new_buf;
++                        sl.cap_bytes = alloc_sz;
++                        sl.valid     = false;
++                    } else {
++                        (void) cudaGetLastError();
++                    }
++                }
++            }
++            if (sl.q8_buf && sl.cap_bytes >= q8_bytes) {
++                quantize_row_q8_1_cuda(src1->data, src1->type, sl.q8_buf, ne10, s11_q, s12_q, s13_q, ne10_padded, ne11, ne12, ne13, stream);
++                const size_t span = (size_t) (ne13 > 0 ? (ne13 - 1) * src1->nb[3] : 0) +
++                                    (size_t) (ne12 > 0 ? (ne12 - 1) * src1->nb[2] : 0) +
++                                    (size_t) (ne11 > 0 ? (ne11 - 1) * src1->nb[1] : 0) +
++                                    (size_t) ne10 * ts_src1;
++                sl.valid       = true;
++                sl.src1_data   = src1->data;
++                sl.src1_span   = std::max<size_t>(span, ggml_nbytes(src1));
++                sl.src1_type   = src1->type;
++                sl.ne10        = ne10;
++                sl.s11         = s11_q;
++                sl.s12         = s12_q;
++                sl.s13         = s13_q;
++                sl.ne10_padded = ne10_padded;
++                sl.ne11        = ne11;
++                sl.ne12        = ne12;
++                sl.ne13        = ne13;
++                sl.stream      = stream;
++                sl.lru_tick    = ++dc.tick;
++                q8_ptr = sl.q8_buf;
++            }
++        }
++    }
++
++    if (!q8_ptr) {
++        src1_q8_1_pool.alloc(ctx.pool(), q8_bytes);
++        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_pool.get(), ne10, s11_q, s12_q, s13_q, ne10_padded, ne11, ne12, ne13, stream);
++        q8_ptr = src1_q8_1_pool.get();
+     }
+ 
+     const int64_t s01 = src0->nb[1] / ts_src0;
+@@ -1711,7 +1872,7 @@ void ggml_cuda_mul_mat_vec_q(
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
+     mul_mat_vec_q_switch_type(
+-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
++        src0->data, src0->type, q8_ptr, ids_d, fusion_local, dst_d, ne00,
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 5605bf7..867f824 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -16,3 +16,7 @@ void ggml_cuda_op_mul_mat_vec_q(
+     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
+     const int64_t src1_padded_row_size, cudaStream_t stream);
++
++// Bit-exact intra-graph Q8_1 activation quantization cache (skips redundant quantize_row_q8_1_cuda on shared src1)
++void ggml_cuda_q8_1_cache_reset(int device);
++void ggml_cuda_q8_1_cache_invalidate_ptr(int device, const void * ptr, size_t size);
+diff --git a/src/llama-qsa-cold.cpp b/src/llama-qsa-cold.cpp
+index c055fe1..38e8589 100644
+--- a/src/llama-qsa-cold.cpp
++++ b/src/llama-qsa-cold.cpp
+@@ -151,8 +151,8 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
+     block_k_bytes     = BLOCK_CELLS * k_row_bytes;
+     block_v_bytes     = BLOCK_CELLS * v_row_bytes;
+     block_ram_bytes   = block_k_bytes + block_v_bytes;
+-#if defined(__APPLE__)
+-    // Default 4 KiB alignment maximizes random F_NOCACHE decode IOPS (avoids 3-page straddle);
++#if defined(__APPLE__) || defined(__linux__)
++    // Default 4 KiB alignment maximizes random direct/F_NOCACHE decode IOPS (avoids 3-page straddle);
+     // compact exact packing (LLAMA_QSA_COLD_PACK=1, auto-enabled for >1M contexts) cuts disk 1.88x for Q8_0 (4352B vs 8192B)
+     const char * env_pack = getenv("LLAMA_QSA_COLD_PACK");
+     const bool use_pack = env_pack ? (atoi(env_pack) != 0) : (kv_size > 1048576u);
+-- 
+2.45.2
+
