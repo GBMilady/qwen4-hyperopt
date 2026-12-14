@@ -11,7 +11,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 1. **Roofline-First Engineering:** Every model begins with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) computing active bytes/token, sparse CPU-offloadable tables, GPU-wired working set, and physical memory-bandwidth ceiling.
 2. **Zero Further Quantization:** All optimizations preserve exact weight precision and target output distribution. Any change that alters greedy outputs or degrades KL/perplexity beyond floating-point accumulation noise is rejected and logged.
 3. **Hypothesis → Diff → Measure → Verify:** Every kernel tweak, runtime flag, memory-placement rule, and speculative drafter is recorded in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md) with reproducible commands, achieved GB/s (% of roofline), negative results, and lossless verification hashes.
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 33 verified Metal/CUDA/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 34 verified Metal/CUDA/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA).
 5. **Cross-Project & Cross-Platform Reuse:** Both Apple Silicon findings ([`docs/architecture/metal-optimization-playbook.md`](docs/architecture/metal-optimization-playbook.md)) and non-Mac / multi-GPU / distributed findings ([`docs/architecture/cross-platform-distributed-findings.md`](docs/architecture/cross-platform-distributed-findings.md)) are explicitly tagged by verification status (`[VERIFIED-M3PRO]`, `[OBSERVED-STRATA-SRC]`, `[UNVERIFIED-DESIGN]`) for direct reuse across parallel projects.
 
 ---
@@ -33,7 +33,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | **LIVE `2,097,152` (2M!) YaRN `DFlash2` (`Patch 0025`, 100% Lossless)** | **`16.22 t/s`** (`215.83 ms/step`, `51.1%` accept) @ **`2,096,640` toks** (`3.55 GiB` phys, `22.8 GiB` auto-packed SSD!) | **`2×` native `1M` training ctx** on a 36 GB laptop! | **`35.3%` of 1-tok roofline at 2 MILLION context!** | **`EXACT HIT` (`FALCON-9314-OMEGA` / `MEMO-0001` / `CONFIDENTIAL`)** |
 | **Long-Context `DFlash2` 1M + Opt-In `--shared-idx` (`Patches 0024–0025`)** | **`31.68–39.83 t/s`** (`98.5–101.2 ms/step`) @ **1M `Q8_0`** / **`32.49 t/s`** (`112.58 ms/step`) @ **1M Full `F16` KV** (`1.76 GiB`!) | **`4.93×–6.19×` vs `0022` @ 1M** (`3.2×–3.5×` less cold I/O!) | **`86.8%` of 1-tok roofline at 1,048,576 context!** | Strictly opt-in (`EXACT HIT` on `1M-B`/`1M-D`; rare anchor misses on `1M-E`/packed) |
 
-### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-40GB` · `1,555 GB/s` HBM2e · `83 GiB` DDR4, `Patches 0001..0033`)
+### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-40GB` · `1,555 GB/s` HBM2e · `83 GiB` DDR4, `Patches 0001..0034`)
 
 | Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Prefill Speed | Decode Speed (Steady / Peak) | KV Residency | Lossless / Needle Verification |
 |---|---|---|---|---|
@@ -43,14 +43,14 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | **64K / 256K Full HBM2e (`DFlash2 n_max=5`)** | **`3,475.6`** / **`3,141.1 t/s`** | **`162.3 t/s`** / **`134.5 t/s`** | 100% HBM2e | **`EXACT HIT`** (`FALCON-9314-OMEGA`) |
 | **1M (`1,048,576`) Full HBM2e (ZERO offload!)** | **`2,161.2 t/s`** (real 1M prompt!) | **`127.5 t/s`** | **100% HBM2e** (`Patch 0023`!) | **`EXACT HIT`** (`MEMO-0001` / `CONFIDENTIAL`) |
 | **REAL 1M Codebase (`965,328` Unique Tok · `128K–256K` Slab)** | **`1,450.6 t/s`** (`128K`) / **`2,308–3,097 t/s`** (`ub1024+`, `0` flushes!) | **`147.87` / `167.65 t/s`** (`100%` lossless!) | `128K–256K` HBM + `10.1G` DDR4 | **`6/6` (100%!) EXACT HIT** @ `0.5/25/50/75/95%` + All-5 Jump · **`94.4%` slab!** |
-| **2M (`2,096,673`) YaRN `DFlash2` (`Patch 0033` 5-Workload)** | — | **`137.10` / `169.39 t/s`** lossless · **`139.94` / `177.40 t/s`** shared | `512K` HBM + `21.4G` DDR4 | **`p50 22.61 / 22.00 ms`** (`-6.38 ms` vs `0031`!), **`10/10` (100%!) HIT**, `86.0%` slab, `0 B` SSD! |
-| **4M (`4,192,289`) YaRN `DFlash2` (`Patch 0033` 5-Workload)** | — | **`111.65` / `154.48 t/s`** lossless · **`130.68` / `167.55 t/s`** shared | `512K` HBM + `42.9G` DDR4 | **`p50 25.18 / 23.73 ms`** (`-6.64 ms` vs `0031`, `+2.57ms/2M`!), `85.9%` slab, `0 B` SSD! |
-| **LIVE 6M (`6,290,977`!) YaRN `DFlash2` (`Patch 0033` 5-Workload)** | — | **`117.30` / `136.06 t/s`** lossless · **`118.72` / `131.64 t/s`** shared | `512K` HBM + `63.8G` DDR4 | **`p50 28.76 / 25.61 ms`** (faster/step than `0031` @ 2M!!), **`W1 EXACT HIT`** both, `0 B` SSD! |
+| **2M (`2,096,673`) YaRN `DFlash2` (`Patch 0034` 5-Workload)** | — | **`139.32` / `181.66 t/s`** lossless · **`144.00` / `187.12 t/s`** shared (**`193.33` peak `n7`!**) | `512K` HBM + `21.4G` DDR4 | **`p50 22.38 / 21.60 ms`**, **`10/10` (100%!) HIT**, `86.0%` slab, `0 B` SSD! |
+| **4M (`4,193,825`) YaRN `DFlash2` (`Patch 0034` 5-Workload)** | — | **`129.40` / `169.88 t/s`** lossless · **`119.45` / `157.04 t/s`** shared | `512K` HBM + `42.9G` DDR4 | **`p50 24.86 / 23.51 ms`**, **`10/10` (100%!) EXACT HIT**, `0 B` SSD! |
+| **LIVE 6M (`6,290,977`!) YaRN `DFlash2` (`Patch 0034` 5-Workload)** | — | **`119.13` / `137.36 t/s`** lossless · **`121.81` / `141.65 t/s`** shared | `512K` HBM + `63.8G` DDR4 | **`p50 28.31 / 25.14 ms`** (`W5: 27.93 / 25.01 ms`!), **`W1 EXACT HIT`** both, `0 B` SSD! |
 | **LIVE 8M (`8,388,126`!) YaRN 3-Tier Boundary (`8×` native!)** | — | `0.99 t/s` (cloud PD-Std IOPS wall) | `256K` HBM + `52G` DDR4 + `85G` NVMe | Zero crash/OOM (`114.6 GB` loaded); pins **`6M`** as zero-shot YaRN recall ceiling! |
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0033`)
+## Verified Patch Overlay (`patches/0001..0034`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
@@ -87,6 +87,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0031` | **Zero-Copy Compact `kpool` (`48 B` `pool_mask` + `16 B` `pool_idxs`), Coalesced `LDG.E.128` 8-Warp `Q8_0` Indexer, 3-Pass Coalesced `11/11/10`-Bit `TOP_K`, Bitonic `top_k_rows` & `GGML_CUDA_GRAPH_CHUNK_SIZE=0`** | **A100-40GB (`3.3×` flatter scaling: `+2.74 ms/2M`!):** **`2M`** **`121.26` (`162.7` peak, `5/5` HIT!)** lossless (`28.99 ms`); **`4M`** **`100.67`** lossless / **`130.23` (`149.9` peak)** shared (`31.82/30.09 ms`); **`6M`** **`92.10` (`121.0` peak, `5/5` HIT!)** lossless / **`98.33`** shared (`34.56/30.98 ms`); **REAL `965K` Unique Codebase (`128K` slab `7.5×` evict): `147.12 t/s` (`167.7` peak), `6/6` (100%!) HIT, `88.5%` slab!** |
 | `0032` | **Nuclear Prefill: Host-RAM Write-Through (`0` D2H Flushes!), `64`-Tok/CTA `Q8_0` MMA Prefill Indexer, Single-CTA 3-Pass `TOP_K`, 32-Bit Packed `8192`-Pick `top_k_rows_grouped` & `avail/128u` Slab Cap** | **A100-40GB (`965K` Real Unique Codebase):** Eliminated **`2,408,614 → 0`** D2H flushes; **`128K`-slab prefill `841 → 1,450.6 t/s` (`1.72×`, `-8.0 min`)**; **`2,308–3,097 t/s` (`3.68×`!)** at `ub=1024–2048`; **`256K`-slab decode `147.87 t/s` (`p50=28.83 ms`, `94.4%` slab, `6/6` HIT!)**; `264/264` + `534/534` + `38/38` `CUDA0` PASS! |
 | `0033` | **7-Win Decode Turbo: Head-Start CUDA Graph Chunking (`HEAD=32` + `cudaGraphUpload`), `cp.async` Warp-Shuffle `K_CHUNKS=4` `Q8_0` Indexer, `float4` Warp-Atomic `TOP_K` Gather (`max_bpr=16`), Compact 8B/16B QSA Meta + Prefetch, Batched Async Split D2H & Zero-Logits GPU Greedy (`24 B` vs `5.82 MB`)** | **A100-40GB (`2M–6M` 5-Workload Gauntlet, `0 B` SSD, `-84 MiB` host RAM @ 6M):** **`2M`** **`137.10` (`169.4` peak) lossless / `139.94` (`177.4` peak) shared** (`p50 22.61/22.00 ms`, **`10/10` HIT**); **`4M`** **`111.65` (`154.5` peak) lossless / `130.68` (`167.6` peak) shared** (`25.18/23.73 ms`); **`6M`** **`117.30` (`136.1` peak, `+27.4%`!) lossless / `118.72` (`131.6` peak) shared** (`28.76/25.61 ms` — faster/step @ 6M than `0031` @ 2M!!); `264/264` + `534/534` + `38/38` + `10/10` `CUDA0` PASS! |
+| `0034` | **5-Win Full-Stack Turbo: Multi-CTA `float4` 2-Stage `argmax_f32` (`10.1×`), Dedicated `dma_thread` Ping-Pong Gather↔DMA + Overlapped Pass 4 (`llama-qsa-cold`), Zero-Tie Fast `top_k_radix_gather_wide` (`-32%`) + Odd-`ncols` Fix, `float2` Indexer Stores & Baked `HEAD_CHUNK=16/CHUNK_SIZE=1024`** | **A100-40GB (`--load-mode none -lzm off`, `0 B` SSD):** `argmax` **`467→46.4 µs`** (`10.1×`); `6M` cold DMA **`-11%` / `-15.1%`**; **`2M`** **`139.32` (`181.7` peak) lossless / `144.00` (`187.1` peak; `193.33` peak `n7`!) shared** (`22.38/21.60 ms`, `10/10` HIT); **exact `4.19M` (`4,193,825`)** **`129.40` (`169.9` peak, `+15.9%`!) lossless / `119.45` shared** (`24.86/23.51 ms`, **`10/10` 100% HIT!**); **`6.29M`** **`119.13` (`137.4` peak, `W5 27.93 ms`!) lossless / `121.81` (`141.7` peak, `25.01 ms`) shared**; `846/846` `CUDA0` PASS! |
 
 ---
 
@@ -106,7 +107,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 │   │   └── EXPERIMENTS.md                             # Quantitative experiment log (keep/reject ledger)
 │   └── references/
 │       └── strata-analysis.md                         # Full source audit of Niko1221/Strata (0.2.29)
-├── patches/                                           # 33 versioned git patches over llama.cpp (03ab4fa)
+├── patches/                                           # 34 versioned git patches over llama.cpp (03ab4fa)
 ├── scripts/
 │   ├── apply_patches.sh                               # Reproducible patch-apply + native Release builder
 │   ├── colab_a100_setup.sh                            # Automated Linux/CUDA A100 patch + Ninja build script

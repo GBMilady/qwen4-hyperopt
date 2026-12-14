@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, system-ui, sans-serif);
+    color: var(--foreground, #e6edf3);
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .kpi {
+    background: var(--card, #111827);
+    border: 1px solid var(--border, #1f2937);
+    border-radius: var(--radius, 10px);
+    padding: 12px 14px;
+  }
+  .kpi-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted-foreground, #94a3b8); font-weight: 700; }
+  .kpi-val { font-size: 20px; font-weight: 800; margin-top: 3px; font-variant-numeric: tabular-nums; }
+  .kpi-val.c1 { color: var(--chart-1, #10b981); }
+  .kpi-val.c2 { color: var(--chart-2, #38bdf8); }
+  .kpi-val.c3 { color: var(--chart-3, #a78bfa); }
+  .kpi-val.c4 { color: var(--chart-4, #fbbf24); }
+  .kpi-sub { font-size: 11px; color: var(--muted-foreground, #94a3b8); margin-top: 3px; }
+  .charts {
+    display: grid;
+    grid-template-columns: 1.12fr 0.88fr;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .card {
+    background: var(--card, #111827);
+    border: 1px solid var(--border, #1f2937);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+  }
+  .card-title { font-size: 13px; font-weight: 700; margin-bottom: 2px; }
+  .card-sub { font-size: 11px; color: var(--muted-foreground, #94a3b8); margin-bottom: 10px; }
+  .legend {
+    display: flex;
+    gap: 9px;
+    font-size: 10px;
+    color: var(--muted-foreground, #cbd5e1);
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .leg { display: inline-flex; align-items: center; gap: 4px; }
+  .dot { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
+  .wins {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .win {
+    background: var(--secondary, #0f172a);
+    border: 1px solid var(--border, #1e293b);
+    border-radius: 8px;
+    padding: 9px 10px;
+  }
+  .win-k { font-size: 10px; font-weight: 800; color: var(--chart-2, #38bdf8); text-transform: uppercase; letter-spacing: 0.04em; }
+  .win-t { font-size: 11.5px; font-weight: 700; margin-top: 2px; }
+  .win-v { font-size: 11px; font-weight: 700; color: var(--chart-1, #34d399); margin-top: 3px; font-family: var(--font-mono, monospace); }
+  @media (max-width: 560px) {
+    .kpis, .wins { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .charts { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+  <div class="kpis">
+    <div class="kpi">
+      <div class="kpi-label">6.29M Lossless</div>
+      <div class="kpi-val c1">119.13 t/s</div>
+      <div class="kpi-sub">137.4 peak · 27.9ms W5</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">4.19M Lossless</div>
+      <div class="kpi-val c2">129.40 t/s</div>
+      <div class="kpi-sub">169.9 peak · 10/10 EXACT</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">2.10M Peak (n7)</div>
+      <div class="kpi-val c3">193.33 t/s</div>
+      <div class="kpi-sub">144.0 steady · 21.6ms p50</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Argmax &amp; Cold DMA</div>
+      <div class="kpi-val c4">10.1× / -15%</div>
+      <div class="kpi-sub">0 B SSD · 846/846 CUDA0</div>
+    </div>
+  </div>
+
+  <div class="charts">
+    <div class="card">
+      <div class="card-title">Steady Decode Speed (2.1M → 6.29M Context)</div>
+      <div class="card-sub">Single 2020 A100-40GB · Q4_K_M + Lossless DFlash2 (n=5)</div>
+      <div class="legend">
+        <span class="leg"><span class="dot" style="background:var(--muted-foreground,#64748b)"></span>P0030</span>
+        <span class="leg"><span class="dot" style="background:var(--chart-2,#38bdf8)"></span>P0031</span>
+        <span class="leg"><span class="dot" style="background:var(--chart-4,#fbbf24)"></span>P0033 L</span>
+        <span class="leg"><span class="dot" style="background:var(--chart-1,#10b981)"></span>P0034 L</span>
+        <span class="leg"><span class="dot" style="background:var(--chart-3,#a78bfa)"></span>P0034 S</span>
+      </div>
+      <svg viewBox="0 0 380 210" width="100%" height="210">
+        <g stroke="var(--border,#1e293b)" stroke-width="1">
+          <line x1="34" y1="176" x2="372" y2="176"/>
+          <line x1="34" y1="138" x2="372" y2="138" stroke-dasharray="3,3"/>
+          <line x1="34" y1="100" x2="372" y2="100" stroke-dasharray="3,3"/>
+          <line x1="34" y1="62"  x2="372" y2="62"  stroke-dasharray="3,3"/>
+          <line x1="34" y1="24"  x2="372" y2="24"  stroke-dasharray="3,3"/>
+        </g>
+        <!-- Y scale: 0..160 -> 176..24 (0.95 px per t/s) -->
+        <g fill="var(--muted-foreground,#94a3b8)" font-size="9.5" text-anchor="end">
+          <text x="29" y="179">0</text>
+          <text x="29" y="141">40</text>
+          <text x="29" y="103">80</text>
+          <text x="29" y="65">120</text>
+          <text x="29" y="27">160</text>
+        </g>
+        <line x1="34" y1="81" x2="372" y2="81" stroke="var(--chart-4,#fbbf24)" stroke-width="1" stroke-dasharray="4,4" opacity="0.55"/>
+
+        <!-- 2.10M: P0030=91, P0031=121, P0033L=137, P0034L=139, P0034S=144 -->
+        <rect x="42"  y="89.1" width="17" height="86.9"  rx="2.5" fill="var(--muted-foreground,#64748b)" opacity="0.55"/>
+        <text x="50.5" y="85" fill="var(--muted-foreground,#94a3b8)" font-size="8" font-weight="700" text-anchor="middle">91</text>
+        <rect x="61"  y="60.8" width="17" height="115.2" rx="2.5" fill="var(--chart-2,#38bdf8)" opacity="0.72"/>
+        <text x="69.5" y="57" fill="var(--chart-2,#38bdf8)" font-size="8" font-weight="700" text-anchor="middle">121</text>
+        <rect x="80"  y="45.8" width="17" height="130.2" rx="2.5" fill="var(--chart-4,#fbbf24)" opacity="0.78"/>
+        <text x="88.5" y="42" fill="var(--chart-4,#fbbf24)" font-size="8" font-weight="700" text-anchor="middle">137</text>
+        <rect x="99"  y="43.6" width="17" height="132.4" rx="2.5" fill="var(--chart-1,#10b981)"/>
+        <text x="107.5" y="39" fill="var(--chart-1,#10b981)" font-size="9" font-weight="800" text-anchor="middle">139</text>
+        <rect x="118" y="39.2" width="17" height="136.8" rx="2.5" fill="var(--chart-3,#a78bfa)"/>
+        <text x="126.5" y="34" fill="var(--chart-3,#a78bfa)" font-size="9" font-weight="800" text-anchor="middle">144</text>
+        <text x="88" y="196" fill="var(--foreground,#e2e8f0)" font-size="10.5" font-weight="700" text-anchor="middle">2.10M</text>
+
+        <!-- 4.19M: P0030=76, P0031=101, P0033L=112, P0034L=129, P0034S=119 -->
+        <rect x="155" y="103.8" width="17" height="72.2"  rx="2.5" fill="var(--muted-foreground,#64748b)" opacity="0.55"/>
+        <text x="163.5" y="100" fill="var(--muted-foreground,#94a3b8)" font-size="8" font-weight="700" text-anchor="middle">76</text>
+        <rect x="174" y="80.4"  width="17" height="95.6"  rx="2.5" fill="var(--chart-2,#38bdf8)" opacity="0.72"/>
+        <text x="182.5" y="76" fill="var(--chart-2,#38bdf8)" font-size="8" font-weight="700" text-anchor="middle">101</text>
+        <rect x="193" y="69.9"  width="17" height="106.1" rx="2.5" fill="var(--chart-4,#fbbf24)" opacity="0.78"/>
+        <text x="201.5" y="66" fill="var(--chart-4,#fbbf24)" font-size="8" font-weight="700" text-anchor="middle">112</text>
+        <rect x="212" y="53.1"  width="17" height="122.9" rx="2.5" fill="var(--chart-1,#10b981)"/>
+        <text x="220.5" y="48" fill="var(--chart-1,#10b981)" font-size="9" font-weight="800" text-anchor="middle">129</text>
+        <rect x="231" y="62.5"  width="17" height="113.5" rx="2.5" fill="var(--chart-3,#a78bfa)"/>
+        <text x="239.5" y="58" fill="var(--chart-3,#a78bfa)" font-size="9" font-weight="800" text-anchor="middle">119</text>
+        <text x="201" y="196" fill="var(--foreground,#e2e8f0)" font-size="10.5" font-weight="700" text-anchor="middle">4.19M</text>
+
+        <!-- 6.29M: P0030=63, P0031=92, P0033L=117, P0034L=119, P0034S=122 -->
+        <rect x="268" y="116.1" width="17" height="59.9"  rx="2.5" fill="var(--muted-foreground,#64748b)" opacity="0.55"/>
+        <text x="276.5" y="112" fill="var(--muted-foreground,#94a3b8)" font-size="8" font-weight="700" text-anchor="middle">63</text>
+        <rect x="287" y="88.5"  width="17" height="87.5"  rx="2.5" fill="var(--chart-2,#38bdf8)" opacity="0.72"/>
+        <text x="295.5" y="84" fill="var(--chart-2,#38bdf8)" font-size="8" font-weight="700" text-anchor="middle">92</text>
+        <rect x="306" y="64.6"  width="17" height="111.4" rx="2.5" fill="var(--chart-4,#fbbf24)" opacity="0.78"/>
+        <text x="314.5" y="61" fill="var(--chart-4,#fbbf24)" font-size="8" font-weight="700" text-anchor="middle">117</text>
+        <rect x="325" y="62.8"  width="17" height="113.2" rx="2.5" fill="var(--chart-1,#10b981)"/>
+        <text x="333.5" y="58" fill="var(--chart-1,#10b981)" font-size="9" font-weight="800" text-anchor="middle">119</text>
+        <rect x="344" y="60.3"  width="17" height="115.7" rx="2.5" fill="var(--chart-3,#a78bfa)"/>
+        <text x="352.5" y="55" fill="var(--chart-3,#a78bfa)" font-size="9" font-weight="800" text-anchor="middle">122</text>
+        <text x="314" y="196" fill="var(--foreground,#e2e8f0)" font-size="10.5" font-weight="700" text-anchor="middle">6.29M</text>
+      </svg>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Step Latency Scaling (p50 ms · Lower Better)</div>
+      <div class="card-sub">Sub-28.3ms @ 6.29M Lossless · 25.1ms Shared</div>
+      <div class="legend">
+        <span class="leg"><span class="dot" style="background:var(--muted-foreground,#64748b)"></span>P0030</span>
+        <span class="leg"><span class="dot" style="background:var(--chart-2,#38bdf8)"></span>P0031</span>
+        <span class="leg"><span class="dot" style="background:var(--chart-1,#10b981)"></span>P0034 L</span>
+        <span class="leg"><span class="dot" style="background:var(--chart-3,#a78bfa)"></span>P0034 S</span>
+      </div>
+      <svg viewBox="0 0 295 210" width="100%" height="210">
+        <!-- Y: 15..55 ms -> 176..24 (3.8 px/ms) -->
+        <g stroke="var(--border,#1e293b)" stroke-width="1">
+          <line x1="34" y1="176" x2="282" y2="176"/>
+          <line x1="34" y1="138" x2="282" y2="138" stroke-dasharray="3,3"/>
+          <line x1="34" y1="100" x2="282" y2="100" stroke-dasharray="3,3"/>
+          <line x1="34" y1="62"  x2="282" y2="62"  stroke-dasharray="3,3"/>
+          <line x1="34" y1="24"  x2="282" y2="24"  stroke-dasharray="3,3"/>
+        </g>
+        <g fill="var(--muted-foreground,#94a3b8)" font-size="9.5" text-anchor="end">
+          <text x="29" y="179">15</text>
+          <text x="29" y="141">25</text>
+          <text x="29" y="103">35</text>
+          <text x="29" y="65">45</text>
+          <text x="29" y="27">55</text>
+        </g>
+        <!-- X: 2M=66, 4M=158, 6M=250 -->
+        <polyline fill="none" stroke="var(--muted-foreground,#64748b)" stroke-width="2" stroke-dasharray="4,3" points="66,116.3 158,81.3 250,47.0"/>
+        <circle cx="66" cy="116.3" r="3" fill="var(--muted-foreground,#64748b)"/>
+        <circle cx="158" cy="81.3" r="3" fill="var(--muted-foreground,#64748b)"/>
+        <circle cx="250" cy="47.0" r="3" fill="var(--muted-foreground,#64748b)"/>
+        <text x="250" y="39" fill="var(--muted-foreground,#94a3b8)" font-size="9" font-weight="700" text-anchor="middle">49.0ms</text>
+
+        <polyline fill="none" stroke="var(--chart-2,#38bdf8)" stroke-width="2.2" points="66,122.8 158,112.1 250,101.7"/>
+        <circle cx="66" cy="122.8" r="3.5" fill="var(--chart-2,#38bdf8)"/>
+        <circle cx="158" cy="112.1" r="3.5" fill="var(--chart-2,#38bdf8)"/>
+        <circle cx="250" cy="101.7" r="3.5" fill="var(--chart-2,#38bdf8)"/>
+        <text x="66" y="114" fill="var(--chart-2,#38bdf8)" font-size="8.5" font-weight="700" text-anchor="middle">29.0</text>
+        <text x="250" y="94" fill="var(--chart-2,#38bdf8)" font-size="9" font-weight="700" text-anchor="middle">34.6ms</text>
+
+        <!-- P0034 Lossless: 22.38 -> 148.0, 24.86 -> 138.5, 28.31 -> 125.4 -->
+        <polyline fill="none" stroke="var(--chart-1,#10b981)" stroke-width="3" points="66,148.0 158,138.5 250,125.4"/>
+        <circle cx="66" cy="148.0" r="4" fill="var(--chart-1,#10b981)"/>
+        <circle cx="158" cy="138.5" r="4" fill="var(--chart-1,#10b981)"/>
+        <circle cx="250" cy="125.4" r="4" fill="var(--chart-1,#10b981)"/>
+        <text x="66"  y="139" fill="var(--chart-1,#10b981)" font-size="9.5" font-weight="800" text-anchor="middle">22.4</text>
+        <text x="158" y="130" fill="var(--chart-1,#10b981)" font-size="9.5" font-weight="800" text-anchor="middle">24.9</text>
+        <text x="250" y="117" fill="var(--chart-1,#10b981)" font-size="9.5" font-weight="800" text-anchor="middle">28.3ms</text>
+
+        <!-- P0034 Shared: 21.60 -> 150.9, 23.51 -> 143.7, 25.14 -> 137.5 -->
+        <polyline fill="none" stroke="var(--chart-3,#a78bfa)" stroke-width="2.4" points="66,150.9 158,143.7 250,137.5"/>
+        <circle cx="66" cy="150.9" r="3.5" fill="var(--chart-3,#a78bfa)"/>
+        <circle cx="158" cy="143.7" r="3.5" fill="var(--chart-3,#a78bfa)"/>
+        <circle cx="250" cy="137.5" r="3.5" fill="var(--chart-3,#a78bfa)"/>
+        <text x="66"  y="165" fill="var(--chart-3,#a78bfa)" font-size="9" font-weight="700" text-anchor="middle">21.6</text>
+        <text x="158" y="158" fill="var(--chart-3,#a78bfa)" font-size="9" font-weight="700" text-anchor="middle">23.5</text>
+        <text x="250" y="152" fill="var(--chart-3,#a78bfa)" font-size="9" font-weight="700" text-anchor="middle">25.1ms</text>
+
+        <text x="66"  y="196" fill="var(--foreground,#e2e8f0)" font-size="10.5" font-weight="700" text-anchor="middle">2.10M</text>
+        <text x="158" y="196" fill="var(--foreground,#e2e8f0)" font-size="10.5" font-weight="700" text-anchor="middle">4.19M</text>
+        <text x="250" y="196" fill="var(--foreground,#e2e8f0)" font-size="10.5" font-weight="700" text-anchor="middle">6.29M</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-title">Patch 0034 · 5 Verified Code Wins + Systems &amp; Speculative Findings (Commit 72d103c)</div>
+    <div class="card-sub">Zero further weight quantization · 7 files (+451/-131) · 846/846 CUDA0 + 274/274 MTL0 unit tests PASS · --load-mode none -lzm off</div>
+    <div class="wins">
+      <div class="win"><div class="win-k">Win 1</div><div class="win-t">64-CTA float4 Argmax</div><div class="win-v">467 → 46.4 µs (10.1×)</div></div>
+      <div class="win"><div class="win-k">Win 2</div><div class="win-t">Ping-Pong DMA+Pass4</div><div class="win-v">6M Cold -11% / -15.1%</div></div>
+      <div class="win"><div class="win-k">Win 3</div><div class="win-t">Zero-Tie Top-K Gather</div><div class="win-v">34.8 → 23.8 µs (-32%)</div></div>
+      <div class="win"><div class="win-k">Win 4</div><div class="win-t">Indexer float2 Stores</div><div class="win-v">2× fewer HBM writes</div></div>
+      <div class="win"><div class="win-k">Win 5</div><div class="win-t">CUDA Graphs HC=16</div><div class="win-v">CS=1024 (-1.55 ms)</div></div>
+      <div class="win"><div class="win-k">Systems</div><div class="win-t">-lzm off PLE Fix</div><div class="win-v">Zero disk faults (2.1×)</div></div>
+      <div class="win"><div class="win-k">Peak Mode</div><div class="win-t">DFlash2 n_max=7</div><div class="win-v">193.33 t/s @ 2.1M!</div></div>
+      <div class="win"><div class="win-k">Accuracy</div><div class="win-t">Exact 4.19M Check</div><div class="win-v">10/10 (100%) EXACT!</div></div>
+    </div>
+  </div>
+</body>
+</html>
