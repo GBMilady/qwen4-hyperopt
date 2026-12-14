@@ -288,6 +288,24 @@ int main(int argc, char ** argv) {
     }
 
     common_sampler_ptr smpl(common_sampler_init(model_tgt, params.sampling));
+    llama_sampler * gpu_greedy_chain = nullptr;
+    {
+        const char * gpu_greedy_env = getenv("LLAMA_BENCH_GPU_GREEDY");
+        const bool want_gpu_greedy = (gpu_greedy_env == nullptr || atoi(gpu_greedy_env) != 0) &&
+                                     params.sampling.temp <= 0.0f &&
+                                     params.sampling.grammar.empty() &&
+                                     params.sampling.n_probs == 0;
+        if (want_gpu_greedy) {
+            gpu_greedy_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(gpu_greedy_chain, llama_sampler_init_greedy());
+            if (!llama_set_sampler(ctx_tgt, seq_id, gpu_greedy_chain)) {
+                llama_sampler_free(gpu_greedy_chain);
+                gpu_greedy_chain = nullptr;
+            } else {
+                fprintf(stderr, "[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)\n");
+            }
+        }
+    }
     struct common_speculative * spec = nullptr;
     if (use_spec) {
         spec = common_speculative_init(params.speculative, 1);
@@ -561,6 +579,10 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "OUTPUT:\n%s\n", wr.generated.c_str());
     }
 
+    if (gpu_greedy_chain) {
+        llama_set_sampler(ctx_tgt, seq_id, nullptr);
+        llama_sampler_free(gpu_greedy_chain);
+    }
     if (spec) {
         common_speculative_free(spec);
     }
