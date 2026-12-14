@@ -1,0 +1,587 @@
+From 4c0bb218bc96b759c80c550677999b67ab95a068 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 19:48:12 -0500
+Subject: [PATCH] qsa: async GDN-overlapped cold prefetch and opt-in shared
+ speculative idx (Patch 0024)
+
+---
+ src/llama-memory-hybrid-idx.cpp |  91 ++++++++++++++------
+ src/llama-qsa-cold.cpp          | 148 ++++++++++++++++++++++++++++++--
+ src/llama-qsa-cold.h            |  17 +++-
+ src/models/qwen4exp.cpp         |  58 ++++++++++---
+ 4 files changed, 270 insertions(+), 44 deletions(-)
+
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 8b2a155..445fb8c 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -100,6 +100,12 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr
+         const uint32_t n_slab_blocks = get_mem_attn()->get_cold_slab_size() / 4u;
+         const uint32_t avail = n_slab_blocks > 64u ? (n_slab_blocks - 64u) : 0u;
+         uint32_t max_ub = std::max<uint32_t>(1u, avail / 513u);
++        // When opt-in LLAMA_QSA_SHARED_IDX=1 is active on small speculative verify batches (<=16 tokens),
++        // all tokens share one 512-block selection plus <=4 local tail blocks, so up to 16 tokens fit cleanly.
++        const char * env_shared = getenv("LLAMA_QSA_SHARED_IDX");
++        if (env_shared && atoi(env_shared) != 0 && balloc.get_n_tokens() <= 16 && n_slab_blocks >= 640u) {
++            max_ub = std::max<uint32_t>(max_ub, 16u);
++        }
+         if (const char * env_ub = getenv("LLAMA_QSA_COLD_MAX_UB")) {
+             const long v = std::strtol(env_ub, nullptr, 10);
+             if (v > 0) {
+@@ -967,7 +973,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+     GGML_ASSERT(st.new_pools.size() == n_new);
+     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+-    GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
++    const uint32_t tail_w = (uint32_t) tail_idxs->ne[0];
++    const bool shared_idx_mode = (tail_w > kpool - 1);
++    GGML_ASSERT(tail_w == kpool - 1 || (by_order && ubatch->n_seqs_unq == 1 && tail_w == kpool - 1 + n_tokens));
+     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
+     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
+     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
+@@ -1228,13 +1236,24 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+         }
+     }
+ 
++    // In opt-in shared_idx mode (Patch 0024, speculative verify N<=16), all tokens share the historical pools
++    // strictly before min_rank's own block ([0 .. nv_anchor)), while each token's expanded tail_idxs carries
++    // 100% exact causal cells from base_tail_rank = nv_anchor * kpool through rank[i] (zero overlap, zero future leak).
++    uint32_t shared_nv_anchor = 0;
++    if (shared_idx_mode) {
++        const llama_seq_id s0 = ubatch->seq_id_unq[0];
++        const int64_t min_rank = *std::min_element(rank.begin(), rank.end());
++        shared_nv_anchor = std::min((uint32_t) lay.seqs[s0].pools.size(), (uint32_t) (min_rank / kpool));
++    }
++
+     // a pool is visible when it belongs to the token's sequence and ends at or before it
+     // single-pass fill with memset(0) for the keep span (0.0f is all-zero bits in both F16 and F32)
+     auto fill_mask = [&](auto * data) {
+         using T = std::remove_pointer_t<decltype(data)>;
+         const T drop = llama_cast<T>(-INFINITY);
+ 
+-        for (uint32_t i = 0; i < n_tokens; ++i) {
++        const uint32_t n_mask_rows = shared_idx_mode ? 1u : n_tokens;
++        for (uint32_t i = 0; i < n_mask_rows; ++i) {
+             const llama_seq_id s = ubatch->seq_id[i][0];
+             const llama_pos    p = ubatch->pos[i];
+ 
+@@ -1242,8 +1261,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+             const uint32_t p0 = seq_pool_start[s];
+             const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+-            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+-                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
++            const uint32_t nv = shared_idx_mode ? shared_nv_anchor :
++                (by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
++                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0)));
+ 
+             if (p0 > 0) {
+                 std::fill(row, row + p0, drop);
+@@ -1273,34 +1293,49 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+     }
+ 
+     int32_t * tidx = (int32_t *) tail_idxs->data;
+-    for (uint32_t i = 0; i < n_tokens; ++i) {
+-        const llama_seq_id s = ubatch->seq_id[i][0];
+-        const llama_pos    p = ubatch->pos[i];
+-        const auto & sq = lay.seqs[s];
++    if (shared_idx_mode) {
++        const llama_seq_id s0 = ubatch->seq_id_unq[0];
++        const auto & sq = lay.seqs[s0];
++        const int64_t base_tail_rank = (int64_t) shared_nv_anchor * kpool;
++        for (uint32_t i = 0; i < n_tokens; ++i) {
++            const int64_t n_local = rank[i] >= base_tail_rank ? (rank[i] - base_tail_rank + 1) : 0;
++            GGML_ASSERT(n_local <= (int64_t) tail_w);
++            for (uint32_t k = 0; k < tail_w; ++k) {
++                tidx[(size_t) i*tail_w + k] = ((int64_t) k < n_local)
++                    ? (int32_t) sq.cells[base_tail_rank + k].second
++                    : sentinel;
++            }
++        }
++    } else {
++        for (uint32_t i = 0; i < n_tokens; ++i) {
++            const llama_seq_id s = ubatch->seq_id[i][0];
++            const llama_pos    p = ubatch->pos[i];
++            const auto & sq = lay.seqs[s];
++
++            const uint32_t n_tail = by_order ?
++                (uint32_t) ((rank[i] + 1) % kpool) :
++                (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool);
+ 
+-        const uint32_t n_tail = by_order ?
+-            (uint32_t) ((rank[i] + 1) % kpool) :
+-            (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool);
+-
+-        for (uint32_t k = 0; k < kpool - 1; ++k) {
+-            int32_t cell = sentinel;
+-            bool    real = false;
+-            if (k < n_tail && by_order) {
+-                const uint32_t c = sq.cells[rank[i] - k].second;
+-                cell = (int32_t) c;
+-                real = true;
+-            } else if (k < n_tail) {
+-                const llama_pos pt = p - (llama_pos) k;
+-                auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
+-                if (it != sq.cells.end() && it->first == pt) {
+-                    cell = (int32_t) it->second;
++            for (uint32_t k = 0; k < kpool - 1; ++k) {
++                int32_t cell = sentinel;
++                bool    real = false;
++                if (k < n_tail && by_order) {
++                    const uint32_t c = sq.cells[rank[i] - k].second;
++                    cell = (int32_t) c;
+                     real = true;
++                } else if (k < n_tail) {
++                    const llama_pos pt = p - (llama_pos) k;
++                    auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
++                    if (it != sq.cells.end() && it->first == pt) {
++                        cell = (int32_t) it->second;
++                        real = true;
++                    }
+                 }
+-            }
+-            tidx[(size_t) i*(kpool - 1) + k] = cell;
++                tidx[(size_t) i*(kpool - 1) + k] = cell;
+ 
+-            if (gm != nullptr && n_sel % kpool != 0) {
+-                gm[(size_t) i*n_sel + (size_t) n_top*kpool + k] = real ? 0.0f : -INFINITY;
++                if (gm != nullptr && n_sel % kpool != 0) {
++                    gm[(size_t) i*n_sel + (size_t) n_top*kpool + k] = real ? 0.0f : -INFINITY;
++                }
+             }
+         }
+     }
+diff --git a/src/llama-qsa-cold.cpp b/src/llama-qsa-cold.cpp
+index 1c8e9b3..8724977 100644
+--- a/src/llama-qsa-cold.cpp
++++ b/src/llama-qsa-cold.cpp
+@@ -112,6 +112,13 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
+     const char * env_stats = getenv("LLAMA_QSA_COLD_STATS");
+     stats_enabled = env_stats && atoi(env_stats) != 0;
+ 
++    if (const char * env_pf = getenv("LLAMA_QSA_COLD_PREFETCH")) {
++        const long v = std::strtol(env_pf, nullptr, 10);
++        prefetch_max = v > 0 ? (uint32_t) std::min<long>(v, 512) : 0u;
++    }
++    async_blocks.reserve(512);
++    async_slots.reserve(512);
++
+     // Allocate 4 KiB-aligned per-worker DMA buffers and launch persistent worker pool
+     worker_io_bufs.resize(N_WORKERS, nullptr);
+     for (size_t t = 0; t < N_WORKERS; ++t) {
+@@ -246,6 +253,7 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
+         ls.block_to_slot.assign(n_cold_blocks, -1);
+         ls.slot_to_block.assign(n_slab_blocks, -1);
+         ls.slab_dirty.assign(n_slab_blocks, 0);
++        ls.slot_prefetched.assign(n_slab_blocks, 0);
+         ls.cold_valid.assign(n_cold_blocks, 0);
+         ls.slot_pin_gen.assign(n_slab_blocks, 0);
+         ls.block_seen_gen.assign(n_cold_blocks, 0);
+@@ -259,6 +267,7 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
+         ls.lru_tail = (int32_t) n_slab_blocks - 1;
+         ls.miss_blocks.reserve(1024);
+         ls.miss_slots.reserve(1024);
++        ls.hit_blocks.reserve(1024);
+         ls.flush_jobs.reserve(1024);
+ 
+         userdatas[i] = { this, i };
+@@ -266,6 +275,7 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
+ }
+ 
+ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
++    wait_async();
+     log_stats();
+ 
+     {
+@@ -318,10 +328,12 @@ void llama_qsa_cold_kv::bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml
+ }
+ 
+ void llama_qsa_cold_kv::clear() {
++    wait_async();
+     for (auto & ls : layers) {
+         std::fill(ls.block_to_slot.begin(), ls.block_to_slot.end(), -1);
+         std::fill(ls.slot_to_block.begin(), ls.slot_to_block.end(), -1);
+         std::fill(ls.slab_dirty.begin(), ls.slab_dirty.end(), 0);
++        std::fill(ls.slot_prefetched.begin(), ls.slot_prefetched.end(), 0);
+         std::fill(ls.cold_valid.begin(), ls.cold_valid.end(), 0);
+         std::fill(ls.slot_pin_gen.begin(), ls.slot_pin_gen.end(), 0);
+         for (uint32_t s = 0; s < n_slab_blocks; ++s) {
+@@ -359,6 +371,7 @@ static bool pwrite_all(int fd, const uint8_t * buf, size_t len, off_t off) {
+ }
+ 
+ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, uint8_t * dst) {
++    wait_async();
+     GGML_ASSERT(ikv < n_layers && cell_from <= cell_to && cell_to <= kv_size);
+     if (cell_from == cell_to) {
+         return;
+@@ -446,6 +459,7 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
+ }
+ 
+ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, const uint8_t * src) {
++    wait_async();
+     GGML_ASSERT(ikv < n_layers && cell_from <= cell_to && cell_to <= kv_size);
+     if (cell_from == cell_to) {
+         return;
+@@ -579,6 +593,42 @@ void llama_qsa_cold_kv::run_parallel(
+     }
+ }
+ 
++void llama_qsa_cold_kv::launch_async_fetch(uint32_t target_ikv) {
++    if (async_blocks.empty()) {
++        return;
++    }
++    async_ikv = target_ikv;
++    async_fn = [this](size_t /*tid*/, size_t i, uint8_t * io_buf) {
++        io_fetch_one(async_ikv, async_blocks[i], async_slots[i], io_buf);
++    };
++    {
++        std::lock_guard<std::mutex> lk(pool_mtx);
++        pool_fn          = &async_fn;
++        pool_count       = async_blocks.size();
++        pool_next.store(0, std::memory_order_relaxed);
++        pool_active_done = 0;
++        async_in_flight  = true;
++        ++pool_epoch;
++    }
++    pool_cv.notify_all();
++}
++
++void llama_qsa_cold_kv::wait_async() {
++    if (!async_in_flight) {
++        return;
++    }
++    const auto tw0 = stats_enabled ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
++    {
++        std::unique_lock<std::mutex> lk(pool_mtx);
++        pool_done_cv.wait(lk, [&]() { return pool_active_done == N_WORKERS; });
++        async_in_flight = false;
++    }
++    if (stats_enabled) {
++        const auto tw1 = std::chrono::high_resolution_clock::now();
++        stat_prefetch_wait_us += std::chrono::duration<double, std::micro>(tw1 - tw0).count();
++    }
++}
++
+ void llama_qsa_cold_kv::io_flush_one(uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf) {
+     auto & ls = layers[ikv];
+     const size_t k_off = (size_t) slot * block_k_bytes;
+@@ -668,6 +718,9 @@ void llama_qsa_cold_kv::step(
+         ggml_tensor *        dst_slab_rows) {
+     const auto t0 = stats_enabled ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+ 
++    // Drain any background GDN-overlapped prefetch targeting this layer before reading/mutating slabs
++    wait_async();
++
+     GGML_ASSERT(ikv < n_layers);
+     auto & ls = layers[ikv];
+     GGML_ASSERT(ls.k_slab != nullptr && ls.v_slab != nullptr);
+@@ -702,6 +755,7 @@ void llama_qsa_cold_kv::step(
+ 
+     ls.miss_blocks.clear();
+     ls.miss_slots.clear();
++    ls.hit_blocks.clear();
+     ls.flush_jobs.clear();
+ 
+     // Pass 1: Identify & pin ALL blocks touched by new writes (k_idxs) and attention reads (sel_rows)
+@@ -745,6 +799,11 @@ void llama_qsa_cold_kv::step(
+         if (s >= 0) {
+             ls.slot_pin_gen[s] = cur_pin;
+             ls.lru_touch(s);
++            if (ls.slot_prefetched[s]) {
++                ls.slot_prefetched[s] = 0;
++                ++stat_prefetch_hits;
++            }
++            ls.hit_blocks.push_back(b);
+             ++step_hits;
+         } else {
+             read_missing.push_back(b);
+@@ -768,9 +827,10 @@ void llama_qsa_cold_kv::step(
+             }
+             ls.block_to_slot[old_b] = -1;
+         }
+-        ls.slot_to_block[s] = b;
+-        ls.block_to_slot[b] = s;
+-        ls.slot_pin_gen[s]  = cur_pin;
++        ls.slot_to_block[s]   = b;
++        ls.block_to_slot[b]   = s;
++        ls.slot_pin_gen[s]    = cur_pin;
++        ls.slot_prefetched[s] = 0;
+         ls.lru_touch(s);
+         if (need_cold_read && ls.cold_valid[b]) {
+             ls.miss_blocks.push_back(b);
+@@ -833,6 +893,77 @@ void llama_qsa_cold_kv::step(
+         }
+     }
+ 
++    // Pass 5 (Patch 0024): Launch non-blocking background cold-KV prefetch for the NEXT QSA layer
++    // overlapped behind Metal's FLASH_ATTN + 3 GDN layers (~6.5 ms GPU compute window!).
++    // Uses only clean LRU-tail victims (zero flushes) and leaves them at LRU tail until actually hit.
++    if (prefetch_max > 0 && n_layers > 1 && n_slab_blocks >= 2048) {
++        const uint32_t next_ikv = (ikv + 1u) % n_layers;
++        auto & nls = layers[next_ikv];
++        if (!nls.k_base && nls.k_slab && nls.k_slab->buffer && ggml_backend_buffer_get_base(nls.k_slab->buffer) != nullptr) {
++            nls.k_base = (uint8_t *) nls.k_slab->data;
++            nls.v_base = (uint8_t *) nls.v_slab->data;
++        }
++        if (nls.k_slab != nullptr && nls.v_slab != nullptr) {
++            async_blocks.clear();
++            async_slots.clear();
++
++            const uint64_t pf_pin = ++nls.pin_gen;
++            if (pf_pin == 0) {
++                std::fill(nls.slot_pin_gen.begin(), nls.slot_pin_gen.end(), 0);
++                nls.pin_gen = 1;
++            }
++            int32_t scan_s = nls.lru_tail;
++            uint32_t scan_steps = 0;
++
++            auto try_prefetch = [&](int32_t b) -> bool {
++                if (async_blocks.size() >= prefetch_max) {
++                    return false;
++                }
++                if (b < 0 || (uint32_t) b >= n_cold_blocks || !nls.cold_valid[b] || nls.block_to_slot[b] >= 0) {
++                    return true;
++                }
++                // Advance from LRU tail to find a clean, unpinned victim (max 512 steps)
++                while (scan_s >= 0 && scan_steps < 512) {
++                    ++scan_steps;
++                    if (nls.slot_pin_gen[scan_s] != pf_pin && !nls.slab_dirty[scan_s]) {
++                        break;
++                    }
++                    scan_s = nls.prev[scan_s];
++                }
++                if (scan_s < 0 || scan_steps >= 512) {
++                    return false;
++                }
++                const int32_t s = scan_s;
++                scan_s = nls.prev[scan_s];
++
++                const int32_t old_b = nls.slot_to_block[s];
++                if (old_b >= 0) {
++                    nls.block_to_slot[old_b] = -1;
++                }
++                nls.slot_to_block[s]   = b;
++                nls.block_to_slot[b]   = s;
++                nls.slab_dirty[s]      = 0;
++                nls.slot_prefetched[s] = 1;
++                nls.slot_pin_gen[s]    = pf_pin;
++
++                async_blocks.push_back(b);
++                async_slots.push_back(s);
++                return true;
++            };
++
++            // Novelty-only cross-layer prefetch: only blocks that just missed in current layer
++            // (avoids flooding SSD queue or churning next layer's LRU tail with layer-specific hits)
++            for (int32_t b : read_missing) {
++                if (!try_prefetch(b)) break;
++            }
++
++            if (!async_blocks.empty()) {
++                stat_prefetch_issued += async_blocks.size();
++                launch_async_fetch(next_ikv);
++            }
++        }
++    }
++
+     if (stats_enabled) {
+         const auto t1 = std::chrono::high_resolution_clock::now();
+         stat_steps   += 1;
+@@ -876,14 +1007,21 @@ void llama_qsa_cold_kv::log_stats() const {
+     }
+     const uint64_t total_lookups = stat_hits + stat_misses;
+     const double hit_pct = total_lookups > 0 ? 100.0 * (double) stat_hits / (double) total_lookups : 100.0;
+-    LLAMA_LOG_INFO("llama_qsa_cold_kv stats (%s, slab=%u cells): steps=%llu, block_hits=%llu, block_misses=%llu (%.2f%% hit), flushes=%llu, avg=%.1f us/layer (%.2f ms/10L)\n",
+-            !fds.empty() ? "F_NOCACHE NVMe sharded" : "Host RAM",
++    const double pf_pct  = stat_prefetch_issued > 0 ? 100.0 * (double) stat_prefetch_hits / (double) stat_prefetch_issued : 0.0;
++    fprintf(stderr, "[qsa-cold] %s (slab=%u cells, shards=%u, pf_max=%u): steps=%llu, hits=%llu, misses=%llu (%.2f%% hit), flushes=%llu, pf=%llu/%llu (%.1f%% useful, wait=%.2f ms/10L), avg=%.1f us/L (%.2f ms/10L)\n",
++            !fds.empty() ? "F_NOCACHE NVMe" : "Host RAM",
+             slab_size,
++            !fds.empty() ? n_shards : 0u,
++            prefetch_max,
+             (unsigned long long) stat_steps,
+             (unsigned long long) stat_hits,
+             (unsigned long long) stat_misses,
+             hit_pct,
+             (unsigned long long) stat_flushes,
++            (unsigned long long) stat_prefetch_hits,
++            (unsigned long long) stat_prefetch_issued,
++            pf_pct,
++            (stat_prefetch_wait_us / (double) stat_steps) * 10.0 / 1000.0,
+             stat_us_total / (double) stat_steps,
+             (stat_us_total / (double) stat_steps) * 10.0 / 1000.0);
+ }
+diff --git a/src/llama-qsa-cold.h b/src/llama-qsa-cold.h
+index 5d292e7..558c370 100644
+--- a/src/llama-qsa-cold.h
++++ b/src/llama-qsa-cold.h
+@@ -103,6 +103,7 @@ private:
+         std::vector<int32_t>  block_to_slot; // [n_cold_blocks], -1 if not in GPU slab
+         std::vector<int32_t>  slot_to_block; // [n_slab_blocks], -1 if free
+         std::vector<uint8_t>  slab_dirty;    // [n_slab_blocks], 1 if modified since last cold flush
++        std::vector<uint8_t>  slot_prefetched; // [n_slab_blocks], 1 if filled by async prefetch and not yet hit
+         std::vector<uint8_t>  cold_valid;    // [n_cold_blocks], 1 if written to cold store
+         std::vector<uint64_t> slot_pin_gen;  // [n_slab_blocks], == pin_gen if pinned by current step
+         std::vector<int32_t>  prev;          // [n_slab_blocks]
+@@ -116,6 +117,7 @@ private:
+         uint64_t              seen_gen = 1;
+         std::vector<int32_t>  miss_blocks;
+         std::vector<int32_t>  miss_slots;
++        std::vector<int32_t>  hit_blocks;
+         std::vector<std::pair<int32_t, int32_t>> flush_jobs; // (old_block, slot)
+ 
+         // Tier B (RAM) backing per layer (when fd < 0)
+@@ -140,8 +142,10 @@ private:
+     void io_fetch_one  (uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf);
+     void io_flush_one  (uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf);
+ 
+-    // Persistent 6-thread P-core parallel I/O runner
++    // Persistent 8-thread parallel I/O runner (sync + async background prefetch behind GDN layers)
+     void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
++    void launch_async_fetch(uint32_t target_ikv);
++    void wait_async();
+ 
+     uint32_t  n_layers     = 0;
+     uint32_t  kv_size      = 0;
+@@ -184,11 +188,22 @@ private:
+     size_t                   pool_active_done = 0;
+     bool                     pool_stop = false;
+ 
++    // Async GDN-overlapped cold KV prefetch state (Patch 0024)
++    uint32_t                 prefetch_max = 32; // LLAMA_QSA_COLD_PREFETCH (0 disables; novelty-only read_missing)
++    bool                     async_in_flight = false;
++    uint32_t                 async_ikv = 0;
++    std::vector<int32_t>     async_blocks;
++    std::vector<int32_t>     async_slots;
++    std::function<void(size_t, size_t, uint8_t *)> async_fn;
++
+     // Telemetry
+     bool     stats_enabled = false;
+     uint64_t stat_steps    = 0;
+     uint64_t stat_hits     = 0;
+     uint64_t stat_misses   = 0;
+     uint64_t stat_flushes  = 0;
++    uint64_t stat_prefetch_issued  = 0;
++    uint64_t stat_prefetch_hits    = 0;
++    double   stat_prefetch_wait_us = 0.0;
+     double   stat_us_total = 0.0;
+ };
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 80e2293..b682cc8 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -759,14 +759,19 @@ public:
+ 
+         bool res = true;
+ 
++        const uint32_t cur_n_group = sel_group(params.cparams, params.ubatch);
++        const bool cur_shared_idx = is_shared_idx(params.ubatch, cur_n_group);
++
+         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
+         res &= pool_cells->ne[0] == mctx->get_n_kpool();
+         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
++        res &= tail_idxs->ne[0]  == (int64_t) (cur_shared_idx ? (kpool - 1 + params.ubatch.n_tokens) : (kpool - 1));
+         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
+         // the scatter mask shape follows n_kv
+         res &= n_kv              == idx->get_n_kv();
+         res &= n_new             == mctx->get_n_kpool_new();
+-        res &= n_group           == sel_group(params.cparams, params.ubatch);
++        res &= n_group           == cur_n_group;
++        res &= shared_idx        == cur_shared_idx;
+ 
+         int64_t cur_c0 = -1;
+         int64_t cur_step = 0;
+@@ -802,6 +807,18 @@ public:
+         return 1;
+     }
+ 
++    // Opt-in amortized speculative QSA indexing (Patch 0024): LLAMA_QSA_SHARED_IDX=1
++    // When explicitly enabled on small speculative verify batches (2..16 tokens, single sequence),
++    // runs LIGHTNING_INDEXER + TOP_K once on the anchor token (t=0) and broadcasts the 512 historical
++    // blocks with zero-copy nb1=0 views while preserving 100% exact per-token causal tail_idxs.
++    static bool is_shared_idx(const llama_ubatch & ubatch, uint32_t n_group) {
++        static const bool enabled = []() {
++            const char * env = getenv("LLAMA_QSA_SHARED_IDX");
++            return env != nullptr && atoi(env) != 0;
++        }();
++        return enabled && n_group == 1 && ubatch.n_tokens > 1 && ubatch.n_tokens <= 16 && ubatch.n_seqs_unq == 1;
++    }
++
+     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
+     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
+     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
+@@ -820,6 +837,7 @@ public:
+     uint32_t n_group = 0; // see sel_group
+     int64_t  pool_c0   = -1;
+     int64_t  pool_step = 0;
++    bool     shared_idx = false;
+ };
+ 
+ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+@@ -831,11 +849,15 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+ 
+     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+ 
++    inp->n_group    = llm_graph_input_kpool::sel_group(cparams, ubatch);
++    inp->shared_idx = llm_graph_input_kpool::is_shared_idx(ubatch, inp->n_group);
++    const uint32_t tail_w = inp->shared_idx ? (kpool - 1 + n_tokens) : (kpool - 1);
++
+     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+     inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+-    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
++    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, tail_w, n_tokens);
+     ggml_set_input(inp->pool_cells);
+     ggml_set_input(inp->pool_idxs);
+     ggml_set_input(inp->pool_mask);
+@@ -850,8 +872,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     inp->n_kv  = mctx_idx->get_n_kv();
+     inp->n_new = mctx_hyb->get_n_kpool_new();
+     // the top blocks plus the tail
+-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
+-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
++    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + tail_w;
+     mctx_hyb->get_kpool_strided(inp->pool_c0, inp->pool_step);
+ 
+     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
+@@ -988,13 +1009,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+ 
+     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
+     // which is the lightning indexer with every head weight set to that scale
+-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+-    cb(score, "indexer_score", il);
+-
+     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+-    cb(top_k, "indexer_top_k", il);
++    ggml_tensor * score = nullptr;
++    ggml_tensor * top_k = nullptr;
++    if (inp_kpool->shared_idx) {
++        // Opt-in amortized speculative QSA indexing (Patch 0024): score/select once on anchor t=0,
++        // broadcast zero-copy (nb1=0) across n_tokens; qsa_top_k_rows applies exact per-token causal tail_idxs.
++        ggml_tensor * q_0    = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, 1, q->nb[1], q->nb[2], 0);
++        ggml_tensor * w_0    = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, 1), 1.0f/sqrtf((float) idx_dim));
++        ggml_tensor * pm_0   = ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, 1, inp_kpool->pool_mask->nb[1], 0);
++        ggml_tensor * sc_0   = ggml_lightning_indexer(ctx0, q_0, pooled, w_0, pm_0); // [n_pool, 1]
++        cb(sc_0, "indexer_score", il);
++        ggml_tensor * tk_0   = ggml_top_k(ctx0, sc_0, n_top_pool);                   // [n_top_pool, 1]
++        cb(tk_0, "indexer_top_k", il);
++
++        score = ggml_view_2d(ctx0, sc_0, n_pool,     n_tokens, 0, 0);
++        top_k = ggml_view_2d(ctx0, tk_0, n_top_pool, n_tokens, 0, 0);
++    } else {
++        ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
++        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
++        cb(score, "indexer_score", il);
++
++        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
++        cb(top_k, "indexer_top_k", il);
++    }
+ 
+     // flash attention requires an f16 mask
+     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+-- 
+2.45.2
+

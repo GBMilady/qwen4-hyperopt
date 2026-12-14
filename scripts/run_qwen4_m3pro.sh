@@ -22,6 +22,8 @@ PROFILE=0
 COLD_KV=""
 COLD_DIR=""
 COLD_STATS=0
+IDX_TYPE=""
+SHARED_IDX=0
 EXTRA_ARGS=()
 
 usage() {
@@ -42,9 +44,11 @@ Options:
   --margin <f>        Bit-plane exactness margin in logits (default: 0.0; empirical M3 Pro optimum)
   --threads <n>       CPU threads for lazy PLE / sampling (default: 6 P-cores)
   --draft-max <n>     DFlash2 draft tokens per step (default: 5; empirical M3 Pro MoE-union optimum)
-  --cold-kv <cells>   Enable 100% lossless Tiered Neural-Index QSA with fixed GPU slab (8192 AR / 16384 DFlash2; Patches 0021-0022)
-  --cold-dir <dir>    Spill cold QSA KV 4-tok blocks to 16-shard F_NOCACHE NVMe (use /tmp for 15.1 t/s @ 256K & 12.1 t/s @ 1M; omit for Host RAM)
-  --cold-stats        Log Tiered QSA slab hit-rate and NVMe I/O telemetry on exit
+  --cold-kv <cells>   Enable 100% lossless Tiered Neural-Index QSA with fixed GPU slab (8192 AR / 16384-65536 DFlash2; Patches 0021-0024)
+  --cold-dir <dir>    Spill cold QSA KV 4-tok blocks to 16-shard F_NOCACHE NVMe (use /tmp for internal PCIe SSD; omit for Host RAM)
+  --cold-stats        Log Tiered QSA slab hit-rate, async prefetch, and NVMe I/O telemetry on exit
+  --idx-type <type>   Independent compact QSA indexer precision: f16|q8_0|q4_0 (Patch 0023; e.g. q8_0 = 340 MiB @ 1M with Full F16 KV)
+  --shared-idx        [OPT-IN] Amortized speculative QSA indexing (Patch 0024): 6x faster DFlash2 indexing + 3-5x fewer cold misses (exact local causal tail)
   --profile           Enable GGML_METAL_PROFILE=1 hardware per-op GPU timing dump (Patch 0016)
   -h, --help          Show this help
 EOF
@@ -62,6 +66,8 @@ while [[ $# -gt 0 ]]; do
         --cold-kv)    COLD_KV="$2"; shift 2 ;;
         --cold-dir)   COLD_DIR="$2"; shift 2 ;;
         --cold-stats) COLD_STATS=1; shift ;;
+        --idx-type)   IDX_TYPE="$2"; shift 2 ;;
+        --shared-idx) SHARED_IDX=1; shift ;;
         --profile)    PROFILE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --)        shift; EXTRA_ARGS+=("$@"); break ;;
@@ -92,6 +98,12 @@ if [ -n "$COLD_DIR" ]; then
 fi
 if [ "$COLD_STATS" = "1" ]; then
     export LLAMA_QSA_COLD_STATS=1
+fi
+if [ -n "$IDX_TYPE" ]; then
+    export LLAMA_QSA_IDX_TYPE="$IDX_TYPE"
+fi
+if [ "$SHARED_IDX" = "1" ]; then
+    export LLAMA_QSA_SHARED_IDX=1
 fi
 
 COMMON_FLAGS=(
