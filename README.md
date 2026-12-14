@@ -11,7 +11,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 1. **Roofline-First Engineering:** Every model begins with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) computing active bytes/token, sparse CPU-offloadable tables, GPU-wired working set, and physical memory-bandwidth ceiling.
 2. **Zero Further Quantization:** All optimizations preserve exact weight precision and target output distribution. Any change that alters greedy outputs or degrades KL/perplexity beyond floating-point accumulation noise is rejected and logged.
 3. **Hypothesis → Diff → Measure → Verify:** Every kernel tweak, runtime flag, memory-placement rule, and speculative drafter is recorded in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md) with reproducible commands, achieved GB/s (% of roofline), negative results, and lossless verification hashes.
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 24 verified Metal/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 25 verified Metal/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh).
 5. **Cross-Project & Cross-Platform Reuse:** Both Apple Silicon findings ([`docs/architecture/metal-optimization-playbook.md`](docs/architecture/metal-optimization-playbook.md)) and non-Mac / multi-GPU / distributed findings ([`docs/architecture/cross-platform-distributed-findings.md`](docs/architecture/cross-platform-distributed-findings.md)) are explicitly tagged by verification status (`[VERIFIED-M3PRO]`, `[OBSERVED-STRATA-SRC]`, `[UNVERIFIED-DESIGN]`) for direct reuse across parallel projects.
 
 ---
@@ -25,15 +25,17 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | **+ Exact Bit-Plane AR (`0001..0016`)** | **`30.34 t/s`** (`bench tg128`; `pp2048: 491.8`) | **`1.18×`** | **`66.1%`** | **3/3 greedy SHA-256 100% identical** |
 | **Full Stack Chat (`0001..0018 + DFlash2 n=5 p=0.45 N_CB=1`)** | **`50.1 t/s`** canonical avg (`53.0 t/s` json; peak **`77.8 t/s`** math!) | **`1.90×`** (**`2.95×`** math!) | **`109.1%`** (**`169.5%`** math!) | `math` & `json` SHA-256 bit-identical |
 | **Full Stack Code (`0001..0018 + DFlash2 n=5 N_CB=1`)** | **`67.37 t/s`** @ `58.4%` accept (**`58.04 ms/step`**, **`~72.8 t/s`** @ `64.9%`!) | **`2.62×`** (**`~2.83×`** eq.) | **`146.7%`** (**`~158.6%`** eq.) | Target GPU **`54.61 ms`** (`-7.57 ms` vs R1); **0/334 draft diffs** |
+| **Full Stack Live OpenAI Server (`--mode server`, Tachibana live)** | **`78.49 t/s`** thinking (`80.0%` accept) / **`66.10 t/s`** low (`81.3%`) | **`3.05×`** vs stock! | **`171.0%`** | Live `/v1/chat/completions` + KV prefix cache |
 | **Multimodal Vision (`mmproj-BF16` + Bit-Plane AR)** | **`28.2 t/s`** gen (`229.5 t/s` img) | `1.10×` | `61.4%` | Accurately read benchmark chart PNG |
 | **Long-Context 32K–64K `F16` (`Patch 0020` Metal `FLASH_ATTN_KV_ROWS`)** | **`26.12 t/s`** @ 32K / **`22.17 t/s`** @ 64K | **`1.42×`** @ 32K / **`1.81×`** @ 64K | **`56.9%`** / **`48.3%`** | `10/10` bit-exact `top_k_rows`, `100%` `LIGHTNING_INDEXER` pass |
 | **Lossless 256K–1M Tiered QSA AR (`Patches 0021–0022`, `85–160 MiB` GPU Slab)** | **`15.06 t/s`** @ 256K F16 (`2.09 GiB`!) / **`8.21 t/s`** @ 512K / **`12.08 t/s`** @ **1M** `Q8_0` (`3.69 GiB`!) | **`32×–128×` GPU KV RAM cut**, **`2.10×` vs `0021` @ 1M** | Live 1M AR @ **12.1 t/s** on 36 GB! | **100% exact `FALCON-9314-OMEGA` needle @ pos ~80 up to `1,048,064` toks** |
-| **Long-Context `DFlash2` 64K–1M (`Patches 0023–0024`, 100% Lossless)** | **`50.00 t/s`** @ 64K F16 / **`37.65 t/s`** @ 256K F16 / **`23.18 t/s`** @ **1M `Q8_0`** (`1.81 GiB`!) / **`20.61 t/s`** @ **1M Full `F16` KV** (`1.78 GiB`!) | **`3.60×` vs `0022` @ 1M** (`-2.12 GiB` RAM, `8×` smaller `mem_idx`!) | **`109%`** @ 64K / **`82%`** @ 256K / **`50.5%`** @ **1M**! | **100% bit-exact on real 10K prompt; `4/4` `EXACT HIT` up to 1M!** |
-| **Long-Context `DFlash2` 1M + Opt-In `--shared-idx` (`Patch 0024`)** | **`31.68 t/s`** (`98.54 ms/step`) @ **1M `Q8_0`** / **`32.49 t/s`** (`112.58 ms/step`) @ **1M Full `F16` KV** (`1.76 GiB`!) | **`4.93×–5.05×` vs `0022` @ 1M** (`3.2×–3.5×` less cold I/O!) | **`70.8%` of 1-tok roofline at 1,048,576 context!** | Strictly opt-in (`EXACT HIT` on `1M-B`/`1M-D`; rare anchor miss on `1M-E`) |
+| **Long-Context `DFlash2` 64K–1M (`Patches 0023–0025`, 100% Lossless)** | **`50.00 t/s`** @ 64K F16 / **`37.65 t/s`** @ 256K F16 / **`29.69 t/s`** @ **1M `Q8_0`** (`2.83 GiB`, Tier B `1 GiB`!) / **`20.61 t/s`** @ **1M Full `F16` KV** (`1.78 GiB`!) | **`4.62×` vs `0022` @ 1M** (**faster than stock `0K` `25.71 t/s`!**) | **`109%`** @ 64K / **`82%`** @ 256K / **`64.7%`** @ **1M**! | **100% bit-exact on real 10K prompt; `5/5` `EXACT HIT` up to 1M!** |
+| **LIVE `2,097,152` (2M!) YaRN `DFlash2` (`Patch 0025`, 100% Lossless)** | **`16.22 t/s`** (`215.83 ms/step`, `51.1%` accept) @ **`2,096,640` toks** (`3.55 GiB` phys, `22.8 GiB` auto-packed SSD!) | **`2×` native `1M` training ctx** on a 36 GB laptop! | **`35.3%` of 1-tok roofline at 2 MILLION context!** | **`EXACT HIT` (`FALCON-9314-OMEGA` / `MEMO-0001` / `CONFIDENTIAL`)** |
+| **Long-Context `DFlash2` 1M + Opt-In `--shared-idx` (`Patches 0024–0025`)** | **`31.68–39.83 t/s`** (`98.5–101.2 ms/step`) @ **1M `Q8_0`** / **`32.49 t/s`** (`112.58 ms/step`) @ **1M Full `F16` KV** (`1.76 GiB`!) | **`4.93×–6.19×` vs `0022` @ 1M** (`3.2×–3.5×` less cold I/O!) | **`86.8%` of 1-tok roofline at 1,048,576 context!** | Strictly opt-in (`EXACT HIT` on `1M-B`/`1M-D`; rare anchor misses on `1M-E`/packed) |
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0024`)
+## Verified Patch Overlay (`patches/0001..0025`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
@@ -61,6 +63,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0022` | **16-Shard `F_NOCACHE` APFS Lock-Busting + Multi-TG Parallel Radix `TOP_K` (`k>32`)** (`block_id % 16` unlinked vnodes + `32`-TG `11/11/10`-bit radix select) | Internal SSD IOPS **`28.3K → 77.4K` (`2.74×`)**; **1M `Idx+TopK` `15.46 → 6.45 ms` (`2.40×`)**; **Live `256K F16` `9.82 → 15.06 t/s` (`2.09 GiB`)** & **Live `1M Q8_0` `5.76 → 12.08 t/s` (`2.10×`, `3.69 GiB`)**! `534/534` `TOP_K` pass |
 | `0023` | **Compact Pooled-Only `mem_idx` (`8×` Shrink, `step=1` Contiguous) + `O(1)` Incremental `kpool`** (4096-row `k_raw_ring`, independent `LLAMA_QSA_IDX_TYPE`, persistent `rep_gen`, canary `O(delta)` `pcell`/`pidx`, `memset` `pool_mask`) | `1M` `mem_idx` **`5.12 GiB → 640 MiB` F16 / `2.72 GiB → 340 MiB` Q8_0**; **`64K` `DFlash2` `50.00 t/s`** (`-5.18 ms/step`); **`256K` `37.65 t/s`**; **`1M` `Q8_0` `6.43 → 23.18 t/s` (`3.60×`)**; **`1M` Full `F16` KV `20.61 t/s`**; 100% bit-exact on real 10K prompt |
 | `0024` | **Async GDN-Overlapped Cold-KV Prefetch (`pf_max=32`, novelty-only) + Strictly Opt-In `LLAMA_QSA_SHARED_IDX=1`** (clean LRU-tail victims, `wait=0.00 ms/10L`, zero-copy `nb1=0` anchor broadcast + exact causal `tail_idxs`) | 64K cold AR misses `-11.4%` (`39.3%` useful, `0.00 ms` wait); opt-in `--shared-idx` cuts `qsa-cold` **`3.2×–3.5×`** → **`31.68 t/s` (`98.54 ms/step`) @ 1M `Q8_0`** & **`32.49 t/s` (`112.58 ms/step`) @ 1M Full `F16` KV** (`1.76 GiB` phys!) |
+| `0025` | **3-Tier Bounded-RAM QSA Cold Cache (`LLAMA_QSA_COLD_RAM_MB`) + Auto-Packed `2M` YaRN Storage (`LLAMA_QSA_COLD_PACK`)** (`Tier A` GPU → `Tier B` bounded host RAM LRU → `Tier C` 16-shard NVMe; auto `4K` `<= 1M` / exact `4352 B` `> 1M`) | **100% Lossless `1M` `DFlash2` `29.69 t/s` (`130.63 ms/step`, `76.53 ms/10L`, `2.83 GiB`, `EXACT HIT` — beats 0K stock!)**; **LIVE `2,097,152` (2M!) YaRN `16.22 t/s` (`215.83 ms/step`, `3.55 GiB`, `22.8 GiB` SSD, `EXACT HIT`)**; `4.0×` faster checkpoint load (`24.2 s`) |
 
 ---
 
@@ -80,7 +83,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 │   │   └── EXPERIMENTS.md                             # Quantitative experiment log (keep/reject ledger)
 │   └── references/
 │       └── strata-analysis.md                         # Full source audit of Niko1221/Strata (0.2.29)
-├── patches/                                           # 24 versioned git patches over llama.cpp (03ab4fa)
+├── patches/                                           # 25 versioned git patches over llama.cpp (03ab4fa)
 ├── scripts/
 │   ├── apply_patches.sh                               # Reproducible patch-apply + native Release builder
 │   ├── run_qwen4_m3pro.sh                             # Turnkey lossless launcher (CLI / Server / Vision)
@@ -111,9 +114,12 @@ python3 scripts/inspect_gguf.py Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --bw 150
 # 4. Launch OpenAI-compatible server with vision support
 ./scripts/run_qwen4_m3pro.sh --mode server --vision --port 8080
 
-# 5. Launch lossless 256K-1M Tiered Neural-Index QSA + DFlash2 (Patches 0021-0024: 8x compact mem_idx + 16-shard SSD + async prefetch)
+# 5. Launch lossless 256K-1M-2M Tiered Neural-Index QSA + DFlash2 (Patches 0021-0025: 3-tier GPU+RAM+NVMe + 8x compact mem_idx)
 ./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 262144 --cold-kv 65536 --cold-dir /tmp/qsa_cold --cold-stats
-./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 1048576 --cold-kv 65536 --cold-dir /tmp/qsa_cold --cold-stats -- -ctk q8_0 -ctv q8_0
+# Peak 100% Lossless 1M (29.69 t/s, 2.83 GiB phys — faster than stock 0K!)
+./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 1048576 --cold-kv 65536 --cold-ram-mb 1024 --cold-dir /tmp/qsa_cold --cold-stats -- -ctk q8_0 -ctv q8_0
+# LIVE 2,097,152 (2M!) YaRN Context (16.22 t/s, 3.55 GiB phys, auto-packed 22.8 GiB SSD, 100% lossless!)
+./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 2097152 --cold-kv 65536 --cold-ram-mb 1024 --cold-dir /tmp/qsa_cold --cold-stats -- -ctk q8_0 -ctv q8_0 --rope-scaling yarn --rope-scale 2 --rope-orig-ctx 1048576
 # 1M Full Unquantized F16 KV + Q8_0 Compact mem_idx (340 MiB) + optional --shared-idx turbo mode (32.49 t/s @ 1M!)
 ./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 1048576 --cold-kv 32768 --cold-dir /tmp/qsa_cold --idx-type q8_0 --cold-stats [--shared-idx]
 
