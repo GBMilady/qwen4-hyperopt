@@ -14,6 +14,7 @@ MMPROJ="${MMPROJ:-$ROOT_DIR/mmproj-Qwen4-35B-A3B-BF16.gguf}"
 MODE="dflash2-max"
 VISION=0
 PORT=8080
+PARALLEL=1     # Default -np 1 for single-user M3 Pro serving: enables Patch 0023 compact_idx (8x smaller mem_idx) and avoids 4x GDN/DFlash2 slot bloat
 CTX=16384
 THREADS=6      # M3 Pro has exactly 6 P-cores; pinning to 6 avoids E-core stragglers
 DRAFT_MAX=5    # Empirical M3 Pro optimum (MoE 256E-top8 union vs acceptance curve)
@@ -41,6 +42,7 @@ Options:
   --vision            Attach mmproj-Qwen4-35B-A3B-BF16.gguf multimodal projector
   --ctx <n>           Context size (default: 16384)
   --port <p>          Server port for --mode server (default: 8080)
+  --parallel <n>      Server slots -np for --mode server (default: 1; keeps Patch 0023 compact_idx active & avoids 4x slot RAM bloat)
   --margin <f>        Bit-plane exactness margin in logits (default: 0.0; empirical M3 Pro optimum)
   --threads <n>       CPU threads for lazy PLE / sampling (default: 6 P-cores)
   --draft-max <n>     DFlash2 draft tokens per step (default: 5; empirical M3 Pro MoE-union optimum)
@@ -59,7 +61,8 @@ while [[ $# -gt 0 ]]; do
         --mode)    MODE="$2"; shift 2 ;;
         --vision)  VISION=1; shift ;;
         --ctx)     CTX="$2"; shift 2 ;;
-        --port)    PORT="$2"; shift 2 ;;
+        --port)       PORT="$2"; shift 2 ;;
+        --parallel)   PARALLEL="$2"; shift 2 ;;
         --margin)    MARGIN="$2"; shift 2 ;;
         --threads)   THREADS="$2"; shift 2 ;;
         --draft-max)  DRAFT_MAX="$2"; shift 2 ;;
@@ -147,6 +150,7 @@ case "$MODE" in
         exec "$BIN_DIR/llama-server" "${COMMON_FLAGS[@]}" \
             "${DRAFT_FLAGS[@]}" \
             --port "$PORT" \
+            -np "$PARALLEL" \
             "${EXTRA_ARGS[@]}"
         ;;
     *)
