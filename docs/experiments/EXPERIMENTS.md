@@ -237,3 +237,35 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
     | **2M (`2,096,671`) YaRN `--shared-idx`** | `512K` HBM + `21.4G` DDR4 | — | **`60.13 / 59.95 t/s`** | **`55.99 ms`** | `19.48 →` **`12.34 ms`** (`0.00`) | **`EXACT HIT`** |
     | **4M (`4,193,823`!) YaRN Lossless (`0026→0027`)** | `512K` HBM + `42.9G` DDR4 | — | `30.85 →` **`33.36 t/s`** | `100.38 →` **`92.84 ms`** | `33.08 →` **`20.52 ms`** (`0.00`) | **`EXACT HIT`** (**`4×` native 1M, `0 B` SSD!**) |
     | **4M (`4,193,823`!) YaRN `--shared-idx`** | `512K` HBM + `42.9G` DDR4 | — | `52.44 →` **`53.22 t/s`** | **`60.00 ms`** | `19.01 →` **`13.52 ms`** (`0.00`) | **`EXACT HIT`** (`4/4` hits at 2M & 4M!) |
+
+- **E018 (`Patch 0028` — Exact 16-Row `__dp4a` Bit-Plane `Q8_0` LM Head, `qwen4exp` CUDA Elementwise Fusions & Zero-Alloc Permanently Pinned Batch-Copy PCIe DMA on `NVIDIA A100-SXM4-40GB`):** `2026-12-14` **[KEPT & VERIFIED-A100]**
+  - **Commit & Patch:** `b9409ac` → `patches/0028-cuda-bitplane-q8-fusions-pinned-dma.patch` (verified `30/30` clean macOS M3 Pro Metal build + `100%` `CUDA0` `test-backend-ops` PASS on `TOP_K`, `LIGHTNING_INDEXER`, `MUL_MAT q8_0`).
+  - **1. Exact 16-Row `__dp4a` + Cauchy-Schwarz Bit-Plane `Q8_0` LM Head (`ggml/src/ggml-cuda/bitplane-q8.{cuh,cu}`, opt-in `LLAMA_CUDA_BITPLANE_LMHEAD=1`, `LLAMA_CUDA_BITPLANE_MARGIN=0.0`):**
+    - One-time GPU repack (`k_bp_repack_q8_0`, `742 µs`) into coalesced SoA `bp_d` (`30.3 MiB`) + `__dp4a`-native `bp_hi4` (`242.5 MiB`) + FP16 round-up Cauchy-Schwarz group norms `bp_rho_lo` + `bp_rho_hi` (`7.6 MiB`, `K/256=8` groups/row); **zero `bp_lo4` buffer (`-254 MiB` VRAM saved)** — Stage 2 reads original `block_q8_0` directly!
+    - **Progression on `nsys --cuda-graph-trace=node` (`A100-SXM4-40GB`, `V=248,320, K=2048`):**
+      - Baseline `Q8_0` `mul_mat_vec_q`: **`687.7 µs`** (`786 GB/s`, 50% of HBM2e).
+      - v1 (scalar `fmaf` + L1 bound `7.5*sum(|y|)` + `margin=12.0`): `stage1 = 905 µs`, `stage2 = 2,295 µs` (L1 bound overflowed `8192` survivors).
+      - v2 (`__dp4a` + Cauchy-Schwarz `rho_lo/rho_hi`, 4 rows/CTA, `margin=0.0`): `stage1 = 279.9 µs` (`1,050 GB/s`), `stage2 = 15.3 µs` on real tokens (`0` bytes diff across 128 greedy tokens; `llama-cli` `104.7 → 107.8 t/s`).
+      - **v3 FINAL (16 rows/CTA `BP_ROWS_WARP=4` → `4×` less `s_qy` L2 traffic + `uint16`-packed `qs` Stage 2 + `1024`-block grid):**
+        - `k_bp_prep_y`: **`7.3 µs`** | `k_bp_stage1_dp4a`: **`211.9 µs` med (`208.9 µs` min = `1,407 GB/s`, `90.5%` of A100 HBM2e!!)** | `k_bp_seed_exact`: **`5.2 µs`** | `k_bp_filter`: **`3.6 µs`** | `k_bp_stage2_exact`: **`7.5 µs` med (`5.98 µs` min — `305×` faster than v1!!)**
+        - **Total 5-stage exact LM Head: `235.6 µs` vs `687.7 µs` stock `Q8_0` MMVQ = `2.92×` FASTER (`-452 µs/tok`)!**
+        - Live `llama-cli` real-text AR: `103.8 →` **`109.2 t/s` (`+5.2%`)**; `DFlash2` `n_max=6` target verify **`521.24 t/s` vs `515.60 t/s`** with **100.000% identical `n_accept`** across all `n_max=5,6,7` (`217/225`, `224/234`, `229/241`)!
+  - **2. `qwen4exp` CUDA Elementwise Chain Fusions (`ggml/src/ggml-cuda/{unary.cuh,unary.cu,fusion.cu}` — `-160` serial kernels/tok!):**
+    - `k_hc_scale_silu_f32` (`80×/tok`, dual live outputs `lo_inject` & `silu(lo)`): slashed `unary_op<&op_silu>` `2,706 → 70` (`-97.4%`) and `scale_f32` `3,244 → 957` (`-70.5%`).
+    - `k_shexp_gate_add_f32_vec4` (`40×/tok`, vectorized `float4` `moe + shexp * sigmoid(gate[1,nt])`): slashed `unary_op<&op_sigmoid>` `1,528 → 501`, `k_bin_bcast<&op_mul>` `1,419 → 258`, `k_bin_bcast<&op_add>` `2,475 → 1,254`.
+    - **Measured `0K` A100 speedups (`-r 3` / `DFlash2`):**
+      - `0K` AR `llama-bench`: `pp2048` **`3,624.27 ± 23.50 t/s`**, `tg128` **`112.64 ± 0.39 t/s`** (up from `110.25 t/s`!).
+      - `0K` `DFlash2` high-accept JSON/math: `n_max=5` **`287.65 t/s`** (`96.4%`), `n_max=6` **`312.14 t/s`** (`95.7%`), **`n_max=7` `320.10 t/s`** (`95.0%`, target verify **`533.87 t/s`** — up from `309.25 t/s` / `492.9 t/s` in `E017`!).
+  - **3. Zero-Alloc Permanently Pinned Batch-Copy PCIe DMA (`src/llama-qsa-cold.{h,cpp}` + `ggml/src/ggml-cuda/batch-copy.cu`):**
+    - Allocated `dma_stage_buf` once via `ggml_backend_dev_host_buffer_type` (`>= 16 MiB` permanently CUDA-pinned) + added `cudaPointerGetAttributes` fast path skipping `cudaHostRegister`/`cudaHostUnregister` + cached per-device descriptor buffers (`ggml_cuda_batch_desc_cache()`) eliminating `20` kernel pin/unpin + `cudaMalloc`/`cudaHostAlloc`/`cudaFree` roundtrips per step!
+    - Gated Linux `MADV_HUGEPAGE` behind opt-in `LLAMA_QSA_COLD_THP=1`, cutting `4M` (`53.39 GiB` `.state`) cold load **`2.01×`** (`322 s → 159.97 s`) and `2M` warm load to **`34.80 s`**!
+    - **Architectural Finding (`LLAMA_QSA_IDX_TYPE` on `>= 40 GB` GPUs):** Passing `LLAMA_QSA_IDX_TYPE=q8_0` slowed `LIGHTNING_INDEXER` by `+18.8 ms/step` @ 2M (`+37.9 ms/step` @ 4M) vs `F16` `half2` vector loads; on `>= 40 GB` GPUs, keep default `F16` compact `mem_idx` (`1.28 GiB` @ 2M, `2.56 GiB` @ 4M) and only use `q8_0` on `<= 36 GB` laptops!
+    - **Architectural Finding (`per_layer_token_embd.*=CPU` on `pp2048`):** Offloading lazy `10.73 GiB` PLE to CPU is free for small-batch decode (`tg128: 110.5 t/s`, `DFlash2: 222.3 vs 223.8 t/s`) and essential to fit `512K` HBM slab + `4M` `mem_idx` on 40 GB A100, but causes cold mmap page-fault thrashing during `pp2048` (`176.8` vs `3,624 t/s`) — keep PLE in HBM when `VRAM >= 35 GiB + KV`, offload to CPU only for `>= 2M` on 40 GB cards!
+  - **Live `Patch 0028` `2M` & `4M` YaRN A100 Results (`Tier A=512K HBM2e` + `Tier B DDR4`, `0 B` SSD wear, `4/4 EXACT HIT`):**
+    | Context & Mode | `load_s` (`0027 → 0028`) | `qsa-cold` (`0026 → 0027 → 0028`) | `ms/step` | Decode `t/s` | Needle (`FALCON-9314-OMEGA`) |
+    |---|---:|---:|---:|---:|---|
+    | **2M (`2,096,670`) YaRN Lossless** | `78.3 s` cold | `31.43 → 18.61 →` **`9.93 ms/10L`** (**`3.17×`** vs `0026`!) | `74.47 ms`* | `39.06 t/s`* (`39.4%` acc) | **`EXACT HIT`** |
+    | **2M (`2,096,670`) YaRN `--shared-idx`** | **`34.80 s`** warm | `19.48 → 12.34 →` **`6.32 ms/10L`** (**`3.08×`** vs `0026`!) | **`52.06 ms`** | `46.10 t/s`* (`29.0%` acc) | **`EXACT HIT`** |
+    | **4M (`4,193,822`!) YaRN Lossless** | `322 →` **`160.23 s`** (`2.0×`) | `33.08 → 20.52 →` **`12.28 ms/10L`** (**`2.69×`** vs `0026`!) | **`88.28 ms`** (`-4.56 ms`) | `30.11 t/s`* (`33.3%` acc) | **`EXACT HIT`** (`0 B` SSD!) |
+    | **4M (`4,193,822`!) YaRN `--shared-idx`** | `282 →` **`159.97 s`** (`1.8×`) | `19.01 → 13.52 →` **`8.25 ms/10L`** (**`2.30×`** vs `0026`!) | **`46.35 ms`** (`-13.65 ms`!) | **`71.92 t/s`** (`46.7%` acc!) | **`EXACT HIT`** (**`4×` native 1M @ `71.9 t/s`!!**) |
+    *(Note: `*` runs used `LLAMA_QSA_IDX_TYPE=q8_0`; default `F16` `mem_idx` removes `+18.8 ms` @ 2M / `+37.9 ms` @ 4M GPU indexer overhead on top of the `1.67×–1.95×` DMA speedup!)*

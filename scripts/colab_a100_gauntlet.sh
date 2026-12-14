@@ -18,14 +18,14 @@ echo "=== [1/4] CUDA Backend Op Verification (TOP_K, LIGHTNING_INDEXER) ==="
 "$BIN/test-backend-ops" -b CUDA0 -o LIGHTNING_INDEXER 2>&1 | tail -n 8
 
 echo "=== [2/4] 0K AR Roofline (llama-bench: pp512, pp2048, tg128) ==="
-# Offload 10.73 GiB lazy PLE (blk.1) to host RAM so 40GB A100 has max HBM headroom for KV/context
-"$BIN/llama-bench" -m "$MODEL" -fa 1 -ngl 99 -ot "blk\.1\.ffn_.*_ple.*=CPU" -p 512,2048 -n 128 -r 3 | tee "$OUT_DIR/bench_0k_ar.txt"
+# Keep lazy 10.73 GiB PLE in HBM2e for 0K-1M on 40GB A100 (fastest pp2048); offload via -ot "per_layer_token_embd.*=CPU" for >=2M
+"$BIN/llama-bench" -m "$MODEL" -fa 1 -ngl 99 -p 512,2048 -n 128 -r 3 | tee "$OUT_DIR/bench_0k_ar.txt"
 
 if [ -f "$DRAFTER" ]; then
     echo "=== [3/4] Short-Ctx DFlash2 n_max=5,6,7 Sweep (temp=0, 256 toks) ==="
     for NMAX in 5 6 7; do
         echo "--- DFlash2 n_max=$NMAX ---"
-        "$BIN/llama-cli" -m "$MODEL" -md "$DRAFTER" -fa on -ngl 99 -ot "blk\.1\.ffn_.*_ple.*=CPU" \
+        "$BIN/llama-cli" -m "$MODEL" -md "$DRAFTER" -fa on -ngl 99 \
             --no-warmup --temp 0 -c 16384 -n 256 --spec-draft-n-max "$NMAX" \
             -p "Write a clean lock-free C++17 SPSC ring buffer with acquire/release memory ordering and explain every barrier." \
             --single-turn --no-display-prompt 2>&1 | tee "$OUT_DIR/dflash2_n${NMAX}.txt" | tail -n 12
@@ -49,13 +49,13 @@ else
 fi
 
 echo "--- 64K Full HBM2e (Compact IDX=1) ---"
-"$BIN/llama-cli" -m "$MODEL" "${DFLASH_ARGS[@]}" -fa on -ngl 99 -ot "blk\.1\.ffn_.*_ple.*=CPU" \
+"$BIN/llama-cli" -m "$MODEL" "${DFLASH_ARGS[@]}" -fa on -ngl 99 \
     --no-warmup --temp 0 -c 65536 -ctk q8_0 -ctv q8_0 -n 96 \
     -f "$OUT_DIR/prompt_64k.txt" --single-turn --no-display-prompt 2>&1 | tee "$OUT_DIR/needle_64k.txt" | tail -n 20
 
 echo "--- 64K Tier-A->B Batched PCIe DMA Verification (slab=16384, Patch 0026) ---"
 LLAMA_QSA_COLD_KV=16384 LLAMA_QSA_COLD_STATS=1 \
-"$BIN/llama-cli" -m "$MODEL" "${DFLASH_ARGS[@]}" -fa on -ngl 99 -ot "blk\.1\.ffn_.*_ple.*=CPU" \
+"$BIN/llama-cli" -m "$MODEL" "${DFLASH_ARGS[@]}" -fa on -ngl 99 \
     --no-warmup --temp 0 -c 65536 -ctk q8_0 -ctv q8_0 -n 96 \
     -f "$OUT_DIR/prompt_64k.txt" --single-turn --no-display-prompt 2>&1 | tee "$OUT_DIR/needle_64k_cold.txt" | tail -n 22
 
