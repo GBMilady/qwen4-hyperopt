@@ -1,0 +1,1204 @@
+From 145fd7d2f542f412ce5d99ec28a2fe6ef569866e Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 06:18:07 -0500
+Subject: [PATCH] Patch 0037: zero-copy mmap cold KV + compact-idx state
+ (33.55M 32x native!) + vec4 dsv4-hc/silu + MoE rpb4/mmq-few tuning
+
+---
+ ggml/src/ggml-cuda/dsv4-hc.cu | 198 ++++++++++++++++++++-
+ ggml/src/ggml-cuda/mmq-few.cu |  15 +-
+ ggml/src/ggml-cuda/mmvq.cu    |  75 +++++---
+ ggml/src/ggml-cuda/unary.cu   |  38 ++++
+ src/llama-context.cpp         |  17 ++
+ src/llama-io.h                |   5 +
+ src/llama-kv-cache.cpp        | 122 +++++++++++--
+ src/llama-qsa-cold.cpp        | 324 ++++++++++++++++++++++++++++------
+ src/llama-qsa-cold.h          |  23 +++
+ 9 files changed, 722 insertions(+), 95 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index 783e92e..c90eb17 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -146,6 +146,134 @@ static __global__ void dsv4_hc_pre(
+     dst[i0*sd0 + it*sd1] = ggml_cuda_cast<T>(scale * sum);
+ }
+ 
++// Vectorized float4 2D-grid fast path for dsv4_hc_pre (Patch 0037):
++// Zero 64-bit integer div/mod, 128-bit coalesced LDG.E.128/STG.E.128, fast __expf().
++template <bool gated>
++static __global__ void dsv4_hc_pre_f32_vec4(
++        const float4 * __restrict__ x,
++        const float  * __restrict__ weights,
++        float4       * __restrict__ dst,
++        int64_t n_embd4,
++        int64_t hc,
++        int64_t sx1_4,
++        int64_t sx2_4,
++        int64_t sw0,
++        int64_t sw1,
++        int64_t sw2,
++        int64_t sd1_4,
++        float   scale) {
++    ggml_cuda_pdl_lc();
++    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t it = (int64_t) blockIdx.y;
++    if (i4 >= n_embd4) {
++        return;
++    }
++    ggml_cuda_pdl_sync();
++
++    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    const float4 * x_it = x + it * sx2_4 + i4;
++    if constexpr (gated) {
++        const float4 * w4 = (const float4 *) weights;
++        const int64_t sw1_4 = sw1 >> 2;
++        const int64_t sw2_4 = sw2 >> 2;
++        const float4 * w_it = w4 + it * sw2_4 + i4;
++        for (int64_t ih = 0; ih < hc; ++ih) {
++            const float4 xv = x_it[ih * sx1_4];
++            const float4 wv = w_it[ih * sw1_4];
++            sum.x += xv.x / (1.0f + __expf(-wv.x));
++            sum.y += xv.y / (1.0f + __expf(-wv.y));
++            sum.z += xv.z / (1.0f + __expf(-wv.z));
++            sum.w += xv.w / (1.0f + __expf(-wv.w));
++        }
++    } else {
++        const float * w_it = weights + it * sw1;
++        for (int64_t ih = 0; ih < hc; ++ih) {
++            const float4 xv = x_it[ih * sx1_4];
++            const float  wv = w_it[ih * sw0];
++            sum.x = fmaf(xv.x, wv, sum.x);
++            sum.y = fmaf(xv.y, wv, sum.y);
++            sum.z = fmaf(xv.z, wv, sum.z);
++            sum.w = fmaf(xv.w, wv, sum.w);
++        }
++    }
++    sum.x *= scale;
++    sum.y *= scale;
++    sum.z *= scale;
++    sum.w *= scale;
++    dst[it * sd1_4 + i4] = sum;
++}
++
++// Vectorized float4 2D-grid fast path for dsv4_hc_post (Patch 0037):
++// Loads x (float4) ONCE across all hc streams, computes __expf() ONCE per stream, zero 64-bit div/mod!
++template <bool has_comb, bool gated>
++static __global__ void dsv4_hc_post_f32_vec4(
++        const float4 * __restrict__ x,
++        const float4 * __restrict__ residual,
++        const float  * __restrict__ post,
++        const float  * __restrict__ comb,
++        float4       * __restrict__ dst,
++        int64_t n_embd4,
++        int64_t hc,
++        int64_t sx1_4,
++        int64_t sr1_4,
++        int64_t sr2_4,
++        int64_t sp0,
++        int64_t sp1,
++        int64_t sc0,
++        int64_t sc1,
++        int64_t sc2,
++        int64_t sd1_4,
++        int64_t sd2_4,
++        float gate_scale_in,
++        float gate_scale_out) {
++    ggml_cuda_pdl_lc();
++    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t it = (int64_t) blockIdx.y;
++    if (i4 >= n_embd4) {
++        return;
++    }
++    ggml_cuda_pdl_sync();
++
++    const float4 xv = x[it * sx1_4 + i4];
++    const float4 * r_it = residual + it * sr2_4 + i4;
++    float4 * d_it = dst + it * sd2_4 + i4;
++
++    if constexpr (has_comb) {
++        float4 r_reg[8];
++        for (int64_t isrc = 0; isrc < hc; ++isrc) {
++            r_reg[isrc] = r_it[isrc * sr1_4];
++        }
++        for (int64_t idst = 0; idst < hc; ++idst) {
++            float p = post[idst * sp0 + it * sp1];
++            if constexpr (gated) {
++                p = gate_scale_out / (1.0f + __expf(-(gate_scale_in * p)));
++            }
++            float4 s = make_float4(xv.x * p, xv.y * p, xv.z * p, xv.w * p);
++            for (int64_t isrc = 0; isrc < hc; ++isrc) {
++                const float c = comb[idst * sc0 + isrc * sc1 + it * sc2];
++                s.x = fmaf(r_reg[isrc].x, c, s.x);
++                s.y = fmaf(r_reg[isrc].y, c, s.y);
++                s.z = fmaf(r_reg[isrc].z, c, s.z);
++                s.w = fmaf(r_reg[isrc].w, c, s.w);
++            }
++            d_it[idst * sd1_4] = s;
++        }
++    } else {
++        for (int64_t idst = 0; idst < hc; ++idst) {
++            float p = post[idst * sp0 + it * sp1];
++            if constexpr (gated) {
++                p = gate_scale_out / (1.0f + __expf(-(gate_scale_in * p)));
++            }
++            const float4 rv = r_it[idst * sr1_4];
++            d_it[idst * sd1_4] = make_float4(
++                    fmaf(xv.x, p, rv.x),
++                    fmaf(xv.y, p, rv.y),
++                    fmaf(xv.z, p, rv.z),
++                    fmaf(xv.w, p, rv.w));
++        }
++    }
++}
++
+ // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
+ template <bool has_comb, bool gated, typename T>
+ static __global__ void dsv4_hc_post(
+@@ -312,6 +440,33 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+ 
+     const int block_size = 256;
++    const int64_t sx0 = nbx0 / sizeof(T);
++    const int64_t sx1 = nbx1 / sizeof(T);
++    const int64_t sx2 = nbx2 / sizeof(T);
++    const int64_t sw0 = nbw0 / sizeof(T);
++    const int64_t sw1 = nbw1 / sizeof(T);
++    const int64_t sw2 = nbw2 / sizeof(T);
++    const int64_t sd0 = nbd0 / sizeof(T);
++    const int64_t sd1 = nbd1 / sizeof(T);
++
++    if constexpr (std::is_same_v<T, float>) {
++        const bool aligned_vec4 = (n_embd % 4 == 0) && (n_tokens <= 65535) &&
++            sx0 == 1 && sd0 == 1 && (sx1 % 4 == 0) && (sx2 % 4 == 0) && (sd1 % 4 == 0) &&
++            (((uintptr_t) x->data & 15) == 0) && (((uintptr_t) dst->data & 15) == 0) &&
++            (!gated || (sw0 == 1 && (sw1 % 4 == 0) && (sw2 % 4 == 0) && (((uintptr_t) weights->data & 15) == 0)));
++        if (aligned_vec4) {
++            const int64_t n_embd4 = n_embd >> 2;
++            const dim3 block_dims(block_size, 1, 1);
++            const dim3 grid_dims((n_embd4 + block_size - 1) / block_size, n_tokens, 1);
++            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++            auto kernel = gated ? dsv4_hc_pre_f32_vec4<true> : dsv4_hc_pre_f32_vec4<false>;
++            ggml_cuda_kernel_launch(kernel, launch_params,
++                    (const float4 *) x->data, (const float *) weights->data, (float4 *) dst->data,
++                    n_embd4, hc, sx1 >> 2, sx2 >> 2, sw0, sw1, sw2, sd1 >> 2, scale);
++            return;
++        }
++    }
++
+     const int64_t nr = n_embd * n_tokens;
+     const dim3 block_dims(block_size, 1, 1);
+     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+@@ -321,9 +476,9 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+     ggml_cuda_kernel_launch(kernel, launch_params,
+             (const T *) x->data, (const T *) weights->data, (T *) dst->data,
+             n_embd, hc, n_tokens,
+-            nbx0 / sizeof(T), nbx1 / sizeof(T), nbx2 / sizeof(T),
+-            nbw0 / sizeof(T), nbw1 / sizeof(T), nbw2 / sizeof(T),
+-            nbd0 / sizeof(T), nbd1 / sizeof(T),
++            sx0, sx1, sx2,
++            sw0, sw1, sw2,
++            sd0, sd1,
+             scale);
+ }
+ 
+@@ -375,6 +530,33 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+     const int64_t hc       = residual->ne[1];
+ 
+     const int block_size = 256;
++    const int64_t sx0 = nbx0 / sizeof(T), sx1 = nbx1 / sizeof(T);
++    const int64_t sr0 = nbr0 / sizeof(T), sr1 = nbr1 / sizeof(T), sr2 = nbr2 / sizeof(T);
++    const int64_t sp0 = nbp0 / sizeof(T), sp1 = nbp1 / sizeof(T);
++    const int64_t sc0 = nbc0 / sizeof(T), sc1 = nbc1 / sizeof(T), sc2 = nbc2 / sizeof(T);
++    const int64_t sd0 = nbd0 / sizeof(T), sd1 = nbd1 / sizeof(T), sd2 = nbd2 / sizeof(T);
++
++    if constexpr (std::is_same_v<T, float>) {
++        const bool aligned_vec4 = (n_embd % 4 == 0) && (n_tokens <= 65535) && (hc <= 8) &&
++            sx0 == 1 && sr0 == 1 && sd0 == 1 &&
++            (sx1 % 4 == 0) && (sr1 % 4 == 0) && (sr2 % 4 == 0) && (sd1 % 4 == 0) && (sd2 % 4 == 0) &&
++            (((uintptr_t) x->data & 15) == 0) && (((uintptr_t) residual->data & 15) == 0) && (((uintptr_t) dst->data & 15) == 0);
++        if (aligned_vec4) {
++            const int64_t n_embd4 = n_embd >> 2;
++            const dim3 block_dims(block_size, 1, 1);
++            const dim3 grid_dims((n_embd4 + block_size - 1) / block_size, n_tokens, 1);
++            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++            auto kernel = comb ? (gated ? dsv4_hc_post_f32_vec4<true,  true> : dsv4_hc_post_f32_vec4<true,  false>)
++                               : (gated ? dsv4_hc_post_f32_vec4<false, true> : dsv4_hc_post_f32_vec4<false, false>);
++            ggml_cuda_kernel_launch(kernel, launch_params,
++                    (const float4 *) x->data, (const float4 *) residual->data,
++                    (const float *) post->data, comb ? (const float *) comb->data : nullptr, (float4 *) dst->data,
++                    n_embd4, hc, sx1 >> 2, sr1 >> 2, sr2 >> 2, sp0, sp1, sc0, sc1, sc2, sd1 >> 2, sd2 >> 2,
++                    gate_in, gate_out);
++            return;
++        }
++    }
++
+     const int64_t nr = n_embd * hc * n_tokens;
+     const dim3 block_dims(block_size, 1, 1);
+     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
+@@ -386,11 +568,11 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+             (const T *) x->data, (const T *) residual->data,
+             (const T *) post->data, comb ? (const T *) comb->data : nullptr, (T *) dst->data,
+             n_embd, hc, n_tokens,
+-            nbx0 / sizeof(T), nbx1 / sizeof(T),
+-            nbr0 / sizeof(T), nbr1 / sizeof(T), nbr2 / sizeof(T),
+-            nbp0 / sizeof(T), nbp1 / sizeof(T),
+-            nbc0 / sizeof(T), nbc1 / sizeof(T), nbc2 / sizeof(T),
+-            nbd0 / sizeof(T), nbd1 / sizeof(T), nbd2 / sizeof(T),
++            sx0, sx1,
++            sr0, sr1, sr2,
++            sp0, sp1,
++            sc0, sc1, sc2,
++            sd0, sd1, sd2,
+             gate_in, gate_out);
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 3d94083..4db4637 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1636,6 +1636,13 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
+     }
+     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
++        static const int env_id_min = []() -> int {
++            const char * e = getenv("GGML_CUDA_MMQ_FEW_ID_MIN");
++            return e ? atoi(e) : -1;
++        }();
++        if (env_id_min >= 0) {
++            return env_id_min;
++        }
+         return get_mmvq_mmid_max_batch(type, cc) + 1;
+     }
+     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
+@@ -1644,7 +1651,13 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+         case GGML_TYPE_Q4_K:   return 4;
+         case GGML_TYPE_IQ4_NL: return 4;
+         case GGML_TYPE_Q6_K:   return 4;
+-        case GGML_TYPE_Q8_0:   return 5;
++        case GGML_TYPE_Q8_0: {
++            static const int env_q8_min = []() -> int {
++                const char * e = getenv("GGML_CUDA_MMQ_FEW_Q8_MIN");
++                return e ? atoi(e) : 5;
++            }();
++            return env_q8_min;
++        }
+         case GGML_TYPE_IQ3_S:  return 5;
+         case GGML_TYPE_IQ4_XS: return 6;
+         default:               return 0;
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index fafe42a..21a6994 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -382,6 +382,13 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
+ 
+ // Host function: returns the max batch size for the current arch+type at runtime.
+ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
++    static const int env_max = []() -> int {
++        const char * e = getenv("GGML_CUDA_MMVQ_MMID_MAX");
++        return e ? atoi(e) : -1;
++    }();
++    if (env_max >= 0) {
++        return std::min(env_max, MMVQ_MAX_BATCH_SIZE);
++    }
+     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
+     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+         cc = ggml_cuda_highest_compiled_arch(cc);
+@@ -1195,9 +1202,22 @@ static __global__ void mul_mat_vec_q_moe(
+         }
+     }
+ 
+-    // Write results
++    // Write results (compile-time unrolled lane select keeps tmp/tmp_gate 100% in registers for rpb=4/8!)
+     if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+-        float result = tmp[threadIdx.x];
++        float result = tmp[0];
++        float gate_value = 0.0f;
++        if constexpr (has_fusion) {
++            gate_value = tmp_gate[0];
++        }
++#pragma unroll
++        for (int i = 1; i < c_rows_per_block; ++i) {
++            if ((int) threadIdx.x == i) {
++                result = tmp[i];
++                if constexpr (has_fusion) {
++                    gate_value = tmp_gate[i];
++                }
++            }
++        }
+         if constexpr (has_fusion) {
+             const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
+ 
+@@ -1210,7 +1230,6 @@ static __global__ void mul_mat_vec_q_moe(
+                 result += x_bias[bias_idx];
+             }
+             if (use_gate) {
+-                float gate_value = tmp_gate[threadIdx.x];
+                 if constexpr (type == GGML_TYPE_NVFP4) {
+                     if (gate_scale) {
+                         gate_value *= gate_scale[channel_x];
+@@ -1301,27 +1320,43 @@ static void mul_mat_vec_q_moe_launch(
+         const uint32_t ncols_dst, const uint32_t ids_stride,
+         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+ 
+-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
+-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
+-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+-    const dim3 block_dims(warp_size, ncols_dst);
+-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+-
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
+                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
+ 
+-    if (has_fusion) {
+-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
+-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+-            stride_row_x, stride_col_y, stride_col_dst,
+-            stride_channel_x, stride_channel_y, stride_channel_dst,
+-            ncols_dst, ids_stride);
++    static const int env_rpb = []() -> int {
++        const char * e = getenv("GGML_CUDA_MMVQ_MOE_RPB");
++        return e ? atoi(e) : 0;
++    }();
++    const int rpb = (env_rpb == 2 || env_rpb == 4 || env_rpb == 8) ? env_rpb : 2;
++
++    auto dispatch_rpb = [&](auto rpb_tag) {
++        constexpr int rows_per_block = decltype(rpb_tag)::value;
++        const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
++        const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
++        const dim3 block_dims(warp_size, ncols_dst);
++        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
++
++        if (has_fusion) {
++            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
++                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                stride_row_x, stride_col_y, stride_col_dst,
++                stride_channel_x, stride_channel_y, stride_channel_dst,
++                ncols_dst, ids_stride);
++        } else {
++            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
++                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
++                stride_row_x, stride_col_y, stride_col_dst,
++                stride_channel_x, stride_channel_y, stride_channel_dst,
++                ncols_dst, ids_stride);
++        }
++    };
++
++    if (rpb == 8) {
++        dispatch_rpb(std::integral_constant<int, 8>{});
++    } else if (rpb == 4) {
++        dispatch_rpb(std::integral_constant<int, 4>{});
+     } else {
+-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
+-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+-            stride_row_x, stride_col_y, stride_col_dst,
+-            stride_channel_x, stride_channel_y, stride_channel_dst,
+-            ncols_dst, ids_stride);
++        dispatch_rpb(std::integral_constant<int, 2>{});
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index 6893668..c96fefe 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -865,6 +865,31 @@ static __global__ void k_hc_scale_silu_f32(
+     }
+ }
+ 
++static __global__ void k_hc_scale_silu_f32_vec4(
++        const float4 * __restrict__ src,
++        float4       * __restrict__ scale_dst,
++        float4       * __restrict__ silu_dst,
++        float s,
++        int64_t n_tot4,
++        int64_t n_lo4) {
++    const int64_t col4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t row  = (int64_t) blockIdx.y;
++    if (col4 >= n_tot4) {
++        return;
++    }
++    const int64_t idx4 = row * n_tot4 + col4;
++    const float4 sv = src[idx4];
++    const float4 v = make_float4(sv.x * s, sv.y * s, sv.z * s, sv.w * s);
++    scale_dst[idx4] = v;
++    if (col4 < n_lo4) {
++        silu_dst[row * n_lo4 + col4] = make_float4(
++                v.x / (1.0f + __expf(-v.x)),
++                v.y / (1.0f + __expf(-v.y)),
++                v.z / (1.0f + __expf(-v.z)),
++                v.w / (1.0f + __expf(-v.w)));
++    }
++}
++
+ void ggml_cuda_op_hc_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * view_node, ggml_tensor * silu_node) {
+     const ggml_tensor * src = scale_node->src[0];
+     GGML_ASSERT(src->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
+@@ -874,6 +899,19 @@ void ggml_cuda_op_hc_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * s
+     const int64_t n_tot = scale_node->ne[0];
+     const int64_t n_lo  = view_node->ne[0];
+     const int64_t nt    = scale_node->ne[1];
++    if ((n_tot % 4 == 0) && (n_lo % 4 == 0) && (nt <= 65535) &&
++            (((uintptr_t) src->data & 15) == 0) &&
++            (((uintptr_t) scale_node->data & 15) == 0) &&
++            (((uintptr_t) silu_node->data & 15) == 0)) {
++        const int64_t n_tot4 = n_tot >> 2;
++        const int64_t n_lo4  = n_lo >> 2;
++        const dim3 grid((unsigned int) ((n_tot4 + 255) / 256), (unsigned int) nt, 1);
++        k_hc_scale_silu_f32_vec4<<<grid, 256, 0, ctx.stream()>>>(
++                (const float4 *) src->data, (float4 *) scale_node->data, (float4 *) silu_node->data,
++                s, n_tot4, n_lo4);
++        return;
++    }
++
+     const int64_t total = n_tot * nt;
+     const int blocks    = (int) ((total + 255) / 256);
+ 
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f6c40c2..f3bd444 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3564,6 +3564,23 @@ public:
+         return size_read;
+     }
+ 
++    int file_fd() const override {
++        return file ? file->file_id() : -1;
++    }
++
++    int64_t file_tell() const override {
++        return file ? (int64_t) file->tell() : -1;
++    }
++
++    bool file_skip(size_t size) override {
++        if (!file) {
++            return false;
++        }
++        file->seek(size, SEEK_CUR);
++        size_read += size;
++        return true;
++    }
++
+ private:
+     llama_file * file;
+     size_t size_read = 0;
+diff --git a/src/llama-io.h b/src/llama-io.h
+index 0aca733..78416e7 100644
+--- a/src/llama-io.h
++++ b/src/llama-io.h
+@@ -34,5 +34,10 @@ public:
+     // bytes read so far
+     virtual size_t n_bytes() = 0;
+ 
++    // optional underlying file descriptor / offset / skip hooks for zero-copy mmap state backing
++    virtual int     file_fd()   const { return -1; }
++    virtual int64_t file_tell() const { return -1; }
++    virtual bool    file_skip(size_t /*size*/) { return false; }
++
+     void read_string(std::string & str);
+ };
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index f2292fc..5bd4d73 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -14,6 +14,9 @@
+ #include <map>
+ #include <stdexcept>
+ #include <unordered_map>
++#if defined(__linux__)
++#include <fcntl.h>
++#endif
+ 
+ static bool ggml_is_power_of_2(int n) {
+     return (n & (n - 1)) == 0;
+@@ -3128,24 +3131,85 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+         uint64_t k_size_row_ref;
+         io.read(&k_size_row_ref, sizeof(k_size_row_ref));
+         const size_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
+-        if (k_size_row != k_size_row_ref) {
++        const size_t compact_half_row = compact_idx ? ggml_row_size(k->type, hparams.indexer_head_size) : 0;
++        const bool compact_pooled_only = compact_idx && (k_size_row_ref == compact_half_row) && (k_size_row == 2 * compact_half_row);
++        if (!compact_pooled_only && k_size_row != k_size_row_ref) {
+             LLAMA_LOG_ERROR("%s: mismatched key row size (%zu != %zu, layer %d)\n", __func__, k_size_row, (size_t) k_size_row_ref, il);
+             return false;
+         }
+ 
+         if (qsa_cold) {
+             const int32_t ikv = map_layer_ids.at(il);
+-            std::vector<uint8_t> chunk(4096 * k_size_row);
++            bool attached = false;
++            if (qsa_cold->mmap_state_enabled() && io.file_fd() >= 0 && runs.size() == 1 && runs[0].from == 0 && runs[0].to >= 4) {
++                const uint32_t n_full = (runs[0].to / 4u) * 4u;
++                const int64_t  off    = io.file_tell();
++                if (off >= 0 && qsa_cold->attach_mmap_state((uint32_t) ikv, false, io.file_fd(), (uint64_t) off, 0, n_full) &&
++                        io.file_skip((size_t) n_full * k_size_row)) {
++                    const uint32_t rem = runs[0].to - n_full;
++                    if (rem > 0) {
++                        std::vector<uint8_t> tail(rem * k_size_row);
++                        io.read(tail.data(), tail.size());
++                        qsa_cold->write_cell_range((uint32_t) ikv, false, n_full, runs[0].to, tail.data());
++                    }
++                    attached = true;
++                }
++            }
++            if (!attached) {
++                std::vector<uint8_t> chunk(4096 * k_size_row);
++                for (const auto & r : runs) {
++                    for (uint32_t c = r.from; c < r.to; c += 4096) {
++                        const uint32_t n = std::min<uint32_t>(4096, r.to - c);
++                        io.read(chunk.data(), (size_t) n * k_size_row);
++                        qsa_cold->write_cell_range((uint32_t) ikv, false, c, c + n, chunk.data());
++                    }
++                }
++            }
++        } else if (compact_idx && compact_pooled_only) {
++            // Compact pooled-only indexer state (Patch 0037): stores (n_cells / 4) pooled rows + COMPACT_RAW_RING raw rows.
++            // Cuts 33.55M indexer disk footprint 8x (45.6 GiB -> 10.63 GiB) and accelerates load 4x!
++            const size_t half_row = compact_half_row;
++#if defined(__linux__)
++            const int fadv_fd = io.file_fd();
++            int64_t fadv_last = fadv_fd >= 0 ? io.file_tell() : -1;
++#endif
++            std::vector<uint8_t> pool_chunk(16384 * half_row);
+             for (const auto & r : runs) {
+-                for (uint32_t c = r.from; c < r.to; c += 4096) {
+-                    const uint32_t n = std::min<uint32_t>(4096, r.to - c);
+-                    io.read(chunk.data(), (size_t) n * k_size_row);
+-                    qsa_cold->write_cell_range((uint32_t) ikv, false, c, c + n, chunk.data());
++                const uint32_t p_start = r.from / 4u;
++                const uint32_t p_end   = r.to   / 4u;
++                for (uint32_t p0 = p_start; p0 < p_end; p0 += 16384u) {
++                    const uint32_t np = std::min<uint32_t>(16384u, p_end - p0);
++                    io.read(pool_chunk.data(), (size_t) np * half_row);
++                    ggml_backend_tensor_set(k, pool_chunk.data(), (size_t) p0 * half_row, (size_t) np * half_row);
++#if defined(__linux__)
++                    if (fadv_fd >= 0 && fadv_last >= 0) {
++                        const int64_t cur_pos = io.file_tell();
++                        if (cur_pos - fadv_last >= (64LL << 20)) {
++                            posix_fadvise(fadv_fd, fadv_last, cur_pos - fadv_last, POSIX_FADV_DONTNEED);
++                            fadv_last = cur_pos;
++                        }
++                    }
++#endif
+                 }
+             }
++            std::vector<uint8_t> raw_ring(COMPACT_RAW_RING * half_row, 0);
++            io.read(raw_ring.data(), raw_ring.size());
++            ggml_backend_tensor_set(layer.k_raw_ring, raw_ring.data(), 0, raw_ring.size());
++#if defined(__linux__)
++            if (fadv_fd >= 0 && fadv_last >= 0) {
++                const int64_t cur_pos = io.file_tell();
++                if (cur_pos > fadv_last) {
++                    posix_fadvise(fadv_fd, fadv_last, cur_pos - fadv_last, POSIX_FADV_DONTNEED);
++                }
++            }
++#endif
+         } else if (compact_idx) {
+             const size_t half_row = ggml_row_size(k->type, hparams.indexer_head_size);
+             GGML_ASSERT(k_size_row == 2 * half_row);
++#if defined(__linux__)
++            const int fadv_fd = io.file_fd();
++            int64_t fadv_last = fadv_fd >= 0 ? io.file_tell() : -1;
++#endif
+             std::vector<uint8_t> raw_ring(COMPACT_RAW_RING * half_row, 0);
+             std::vector<uint8_t> chunk(4096 * k_size_row);
+             std::vector<uint8_t> pool_chunk(1025 * half_row);
+@@ -3172,9 +3236,26 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+                     if (p_count > 0) {
+                         ggml_backend_tensor_set(k, pool_chunk.data(), (size_t) p_first * half_row, (size_t) p_count * half_row);
+                     }
++#if defined(__linux__)
++                    if (fadv_fd >= 0 && fadv_last >= 0) {
++                        const int64_t cur_pos = io.file_tell();
++                        if (cur_pos - fadv_last >= (64LL << 20)) {
++                            posix_fadvise(fadv_fd, fadv_last, cur_pos - fadv_last, POSIX_FADV_DONTNEED);
++                            fadv_last = cur_pos;
++                        }
++                    }
++#endif
+                 }
+             }
+             ggml_backend_tensor_set(layer.k_raw_ring, raw_ring.data(), 0, raw_ring.size());
++#if defined(__linux__)
++            if (fadv_fd >= 0 && fadv_last >= 0) {
++                const int64_t cur_pos = io.file_tell();
++                if (cur_pos > fadv_last) {
++                    posix_fadvise(fadv_fd, fadv_last, cur_pos - fadv_last, POSIX_FADV_DONTNEED);
++                }
++            }
++#endif
+         } else {
+             for (const auto & r : runs) {
+                 io.read_tensor(k, (size_t) r.from * k_size_row, (size_t) (r.to - r.from) * k_size_row);
+@@ -3213,12 +3294,29 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
+ 
+             if (qsa_cold) {
+                 const int32_t ikv = map_layer_ids.at(il);
+-                std::vector<uint8_t> chunk(4096 * v_size_row);
+-                for (const auto & r : runs) {
+-                    for (uint32_t c = r.from; c < r.to; c += 4096) {
+-                        const uint32_t n = std::min<uint32_t>(4096, r.to - c);
+-                        io.read(chunk.data(), (size_t) n * v_size_row);
+-                        qsa_cold->write_cell_range((uint32_t) ikv, true, c, c + n, chunk.data());
++                bool attached = false;
++                if (qsa_cold->mmap_state_enabled() && io.file_fd() >= 0 && runs.size() == 1 && runs[0].from == 0 && runs[0].to >= 4) {
++                    const uint32_t n_full = (runs[0].to / 4u) * 4u;
++                    const int64_t  off    = io.file_tell();
++                    if (off >= 0 && qsa_cold->attach_mmap_state((uint32_t) ikv, true, io.file_fd(), (uint64_t) off, 0, n_full) &&
++                            io.file_skip((size_t) n_full * v_size_row)) {
++                        const uint32_t rem = runs[0].to - n_full;
++                        if (rem > 0) {
++                            std::vector<uint8_t> tail(rem * v_size_row);
++                            io.read(tail.data(), tail.size());
++                            qsa_cold->write_cell_range((uint32_t) ikv, true, n_full, runs[0].to, tail.data());
++                        }
++                        attached = true;
++                    }
++                }
++                if (!attached) {
++                    std::vector<uint8_t> chunk(4096 * v_size_row);
++                    for (const auto & r : runs) {
++                        for (uint32_t c = r.from; c < r.to; c += 4096) {
++                            const uint32_t n = std::min<uint32_t>(4096, r.to - c);
++                            io.read(chunk.data(), (size_t) n * v_size_row);
++                            qsa_cold->write_cell_range((uint32_t) ikv, true, c, c + n, chunk.data());
++                        }
+                     }
+                 }
+             } else {
+diff --git a/src/llama-qsa-cold.cpp b/src/llama-qsa-cold.cpp
+index 7347d1b..b296d2b 100644
+--- a/src/llama-qsa-cold.cpp
++++ b/src/llama-qsa-cold.cpp
+@@ -15,6 +15,7 @@
+ #if defined(__APPLE__) || defined(__linux__)
+ #include <fcntl.h>
+ #include <sys/mman.h>
++#include <sys/stat.h>
+ #include <unistd.h>
+ #endif
+ #if defined(__APPLE__)
+@@ -391,34 +392,49 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
+         throw std::runtime_error("llama_qsa_cold_kv: NVMe cold dir not supported on this OS");
+ #endif
+     } else {
+-        const size_t per_layer_kv = (size_t) n_cold_blocks * block_ram_bytes;
+-        for (uint32_t i = 0; i < n_layers; ++i) {
+ #if defined(__APPLE__) || defined(__linux__)
+-            void * pkv = mmap(nullptr, per_layer_kv, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+-            if (pkv == MAP_FAILED) {
+-                throw std::runtime_error("llama_qsa_cold_kv: mmap(MAP_ANON) failed");
++        const char * env_mmap_state = getenv("LLAMA_QSA_COLD_MMAP_STATE");
++        mmap_state_mode = env_mmap_state != nullptr && atoi(env_mmap_state) != 0;
++#endif
++        if (mmap_state_mode) {
++            for (uint32_t i = 0; i < n_layers; ++i) {
++                layers[i].overlay_idx.assign(n_cold_blocks, -1);
++                layers[i].overlay_buf.reserve(1024 * block_ram_bytes);
++                layers[i].overlay_count = 0;
+             }
++            LLAMA_LOG_INFO("%s: Zero-copy Read-Only mmap State cold store initialized (Patch 0037): %u layers, %u cold cells (0 GiB upfront anon RAM, 0 B SSD writes), GPU slab = %u cells (%.2f MiB)\n",
++                    __func__, n_layers, kv_size, slab_size,
++                    (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0));
++        } else {
++            const size_t per_layer_kv = (size_t) n_cold_blocks * block_ram_bytes;
++            for (uint32_t i = 0; i < n_layers; ++i) {
++#if defined(__APPLE__) || defined(__linux__)
++                void * pkv = mmap(nullptr, per_layer_kv, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++                if (pkv == MAP_FAILED) {
++                    throw std::runtime_error("llama_qsa_cold_kv: mmap(MAP_ANON) failed");
++                }
+ #if defined(__linux__) && defined(MADV_HUGEPAGE)
+-            static const bool use_thp = []() {
+-                const char * e = getenv("LLAMA_QSA_COLD_THP");
+-                return e != nullptr && atoi(e) != 0;
+-            }();
+-            if (use_thp) {
+-                madvise(pkv, per_layer_kv, MADV_HUGEPAGE);
+-            }
++                static const bool use_thp = []() {
++                    const char * e = getenv("LLAMA_QSA_COLD_THP");
++                    return e != nullptr && atoi(e) != 0;
++                }();
++                if (use_thp) {
++                    madvise(pkv, per_layer_kv, MADV_HUGEPAGE);
++                }
+ #endif
+-            layers[i].ram_kv       = (uint8_t *) pkv;
+-            layers[i].ram_kv_bytes = per_layer_kv;
++                layers[i].ram_kv       = (uint8_t *) pkv;
++                layers[i].ram_kv_bytes = per_layer_kv;
+ #else
+-            layers[i].ram_kv       = (uint8_t *) calloc(1, per_layer_kv);
+-            layers[i].ram_kv_bytes = per_layer_kv;
++                layers[i].ram_kv       = (uint8_t *) calloc(1, per_layer_kv);
++                layers[i].ram_kv_bytes = per_layer_kv;
+ #endif
++            }
++            LLAMA_LOG_INFO("%s: Tier B Pageable Host RAM cold store initialized (interleaved KV): %u layers, %u cold cells (%.2f GiB virtual), GPU slab = %u cells (%.2f MiB)\n",
++                    __func__, n_layers, kv_size,
++                    (double) n_layers * (double) per_layer_kv / (1024.0 * 1024.0 * 1024.0),
++                    slab_size,
++                    (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0));
+         }
+-        LLAMA_LOG_INFO("%s: Tier B Pageable Host RAM cold store initialized (interleaved KV): %u layers, %u cold cells (%.2f GiB virtual), GPU slab = %u cells (%.2f MiB)\n",
+-                __func__, n_layers, kv_size,
+-                (double) n_layers * (double) per_layer_kv / (1024.0 * 1024.0 * 1024.0),
+-                slab_size,
+-                (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0));
+     }
+ 
+     for (uint32_t i = 0; i < n_layers; ++i) {
+@@ -553,6 +569,17 @@ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
+         }
+     }
+     fds.clear();
++#if defined(__APPLE__) || defined(__linux__)
++    if (state_mmap_ptr) {
++        munmap(state_mmap_ptr, state_mmap_size);
++        state_mmap_ptr  = nullptr;
++        state_mmap_size = 0;
++    }
++    if (state_mmap_fd >= 0) {
++        close(state_mmap_fd);
++        state_mmap_fd = -1;
++    }
++#endif
+     for (auto & ls : layers) {
+ #if defined(__APPLE__) || defined(__linux__)
+         if (ls.ram_kv) {
+@@ -613,6 +640,14 @@ void llama_qsa_cold_kv::clear() {
+         ls.free_cursor = 0;
+         ls.pin_gen     = 1;
+         ls.seen_gen    = 1;
++        if (mmap_state_mode) {
++            ls.mmap_k_base   = nullptr;
++            ls.mmap_v_base   = nullptr;
++            ls.mmap_blocks   = 0;
++            std::fill(ls.overlay_idx.begin(), ls.overlay_idx.end(), -1);
++            ls.overlay_buf.clear();
++            ls.overlay_count = 0;
++        }
+         if (n_ram_blocks > 0) {
+             std::fill(ls.ram_block_to_slot.begin(), ls.ram_block_to_slot.end(), -1);
+             std::fill(ls.ram_slot_to_block.begin(), ls.ram_slot_to_block.end(), -1);
+@@ -652,6 +687,126 @@ static bool pwrite_all(int fd, const uint8_t * buf, size_t len, off_t off) {
+     return true;
+ }
+ 
++bool llama_qsa_cold_kv::attach_mmap_state(uint32_t ikv, bool is_v, int fd, uint64_t file_off, uint32_t cell_from, uint32_t cell_to) {
++#if defined(__APPLE__) || defined(__linux__)
++    if (!mmap_state_mode || !fds.empty() || ikv >= n_layers || fd < 0 || cell_from != 0 || cell_to > kv_size) {
++        return false;
++    }
++    const uint32_t full_blocks = cell_to / BLOCK_CELLS;
++    if (full_blocks == 0) {
++        return false;
++    }
++    const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
++    const uint64_t need_end = file_off + (uint64_t) full_blocks * (uint64_t) BLOCK_CELLS * (uint64_t) row_bytes;
++
++    if (!state_mmap_ptr) {
++        struct stat st {};
++        if (fstat(fd, &st) != 0 || st.st_size <= 0 || (uint64_t) st.st_size < need_end) {
++            return false;
++        }
++        const int dfd = dup(fd);
++        if (dfd < 0) {
++            return false;
++        }
++        void * p = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, dfd, 0);
++        if (p == MAP_FAILED) {
++            close(dfd);
++            return false;
++        }
++        madvise(p, (size_t) st.st_size, MADV_RANDOM);
++        state_mmap_fd   = dfd;
++        state_mmap_ptr  = (uint8_t *) p;
++        state_mmap_size = (size_t) st.st_size;
++        LLAMA_LOG_INFO("%s: attached read-only zero-copy mmap state (%.2f GiB, 0 B SSD writes, MADV_RANDOM)\n",
++                __func__, (double) state_mmap_size / (1024.0 * 1024.0 * 1024.0));
++    } else if (need_end > (uint64_t) state_mmap_size) {
++        return false;
++    }
++
++    auto & ls = layers[ikv];
++    if (is_v) {
++        ls.mmap_v_base = state_mmap_ptr + file_off;
++    } else {
++        ls.mmap_k_base = state_mmap_ptr + file_off;
++    }
++    if (ls.mmap_blocks == 0 || full_blocks < ls.mmap_blocks) {
++        ls.mmap_blocks = full_blocks;
++    }
++    for (uint32_t b = 0; b < full_blocks; ++b) {
++        ls.blocks[b].cold_valid = 1;
++        ls.overlay_idx[b] = -1;
++        const int32_t s = ls.blocks[b].slot;
++        if (s >= 0) {
++            ls.blocks[b].slot = -1;
++            ls.slots[s].block = -1;
++            ls.slots[s].flags = 0;
++        }
++    }
++    return true;
++#else
++    GGML_UNUSED_VARS(ikv, is_v, fd, file_off, cell_from, cell_to);
++    return false;
++#endif
++}
++
++uint8_t * llama_qsa_cold_kv::ensure_overlay_block(layer_state & ls, int32_t block_id) {
++    int32_t oidx = ls.overlay_idx[block_id];
++    if (oidx >= 0) {
++        return ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
++    }
++    oidx = (int32_t) ls.overlay_count++;
++    ls.overlay_idx[block_id] = oidx;
++    const size_t new_size = (size_t) ls.overlay_count * block_ram_bytes;
++    if (ls.overlay_buf.capacity() < new_size) {
++        ls.overlay_buf.reserve(std::max(new_size, ls.overlay_buf.capacity() * 2));
++    }
++    ls.overlay_buf.resize(new_size);
++    uint8_t * dst = ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
++    if ((uint32_t) block_id < ls.mmap_blocks && ls.mmap_k_base && ls.mmap_v_base) {
++        memcpy(dst,                 ls.mmap_k_base + (size_t) block_id * block_k_bytes, block_k_bytes);
++        memcpy(dst + block_k_bytes, ls.mmap_v_base + (size_t) block_id * block_v_bytes, block_v_bytes);
++    } else {
++        memset(dst, 0, block_ram_bytes);
++    }
++    return dst;
++}
++
++void llama_qsa_cold_kv::copy_block_from_cold(const layer_state & ls, int32_t block_id, uint8_t * dst_kv) const {
++    if (!mmap_state_mode) {
++        memcpy(dst_kv, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
++        return;
++    }
++    const int32_t oidx = ls.overlay_idx[block_id];
++    if (oidx >= 0) {
++        memcpy(dst_kv, ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes, block_ram_bytes);
++    } else if ((uint32_t) block_id < ls.mmap_blocks && ls.mmap_k_base && ls.mmap_v_base) {
++        memcpy(dst_kv,                 ls.mmap_k_base + (size_t) block_id * block_k_bytes, block_k_bytes);
++        memcpy(dst_kv + block_k_bytes, ls.mmap_v_base + (size_t) block_id * block_v_bytes, block_v_bytes);
++    } else {
++        memset(dst_kv, 0, block_ram_bytes);
++    }
++}
++
++void llama_qsa_cold_kv::prefetch_cold_block(const layer_state & ls, int32_t block_id) const {
++    if (!mmap_state_mode) {
++        const uint8_t * pf = ls.ram_kv + (size_t) block_id * block_ram_bytes;
++        __builtin_prefetch(pf, 0, 0);
++        __builtin_prefetch(pf + 1024, 0, 0);
++        __builtin_prefetch(pf + 2048, 0, 0);
++        __builtin_prefetch(pf + 3072, 0, 0);
++        return;
++    }
++    const int32_t oidx = ls.overlay_idx[block_id];
++    if (oidx >= 0) {
++        const uint8_t * pf = ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
++        __builtin_prefetch(pf, 0, 0);
++        __builtin_prefetch(pf + 1024, 0, 0);
++    } else if ((uint32_t) block_id < ls.mmap_blocks && ls.mmap_k_base && ls.mmap_v_base) {
++        __builtin_prefetch(ls.mmap_k_base + (size_t) block_id * block_k_bytes, 0, 0);
++        __builtin_prefetch(ls.mmap_v_base + (size_t) block_id * block_v_bytes, 0, 0);
++    }
++}
++
+ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, uint8_t * dst) {
+     wait_async();
+     GGML_ASSERT(ikv < n_layers && cell_from <= cell_to && cell_to <= kv_size);
+@@ -731,6 +886,17 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
+                 const uint8_t * blk = shard_bufs[sh] + (size_t) local_idx * block_disk_stride;
+                 const uint8_t * src = blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes;
+                 memcpy(out, src, row_bytes);
++            } else if (mmap_state_mode) {
++                const int32_t oidx = ls.overlay_idx[b];
++                if (oidx >= 0) {
++                    const uint8_t * blk = ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
++                    memcpy(out, blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes, row_bytes);
++                } else if ((uint32_t) b < ls.mmap_blocks && (is_v ? ls.mmap_v_base : ls.mmap_k_base)) {
++                    const uint8_t * base = is_v ? ls.mmap_v_base : ls.mmap_k_base;
++                    memcpy(out, base + (size_t) c * row_bytes, row_bytes);
++                } else {
++                    memset(out, 0, row_bytes);
++                }
+             } else {
+                 const uint8_t * blk = ls.ram_kv + (size_t) b * block_ram_bytes;
+                 memcpy(out, blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes, row_bytes);
+@@ -755,14 +921,25 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
+     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
+ 
+     if (fds.empty()) {
+-        // Tier B Host RAM (interleaved K+V per block): parallel write across worker pool + keep resident slab coherent
++        // Tier B Host RAM (interleaved K+V per block) or zero-copy mmap state overlay
+         const uint32_t b0 = cell_from / BLOCK_CELLS;
+         const uint32_t b1 = (cell_to + BLOCK_CELLS - 1) / BLOCK_CELLS;
+         const size_t n_blk = (size_t) (b1 - b0);
+         const size_t kv_off = is_v ? block_k_bytes : 0;
+         const size_t blk_len = is_v ? block_v_bytes : block_k_bytes;
+         const bool aligned_full = (cell_from % BLOCK_CELLS == 0) && (cell_to % BLOCK_CELLS == 0);
+-        if (aligned_full) {
++        if (mmap_state_mode) {
++            for (uint32_t b = b0; b < b1; ++b) {
++                uint8_t * blk = ensure_overlay_block(ls, (int32_t) b) + kv_off;
++                for (uint32_t r = 0; r < BLOCK_CELLS; ++r) {
++                    const uint32_t c = b * BLOCK_CELLS + r;
++                    if (c >= cell_from && c < cell_to) {
++                        memcpy(blk + (size_t) r * row_bytes,
++                               src + (size_t) (c - cell_from) * row_bytes, row_bytes);
++                    }
++                }
++            }
++        } else if (aligned_full) {
+             // Sequential single-thread block copy: llama-kv-cache feeds 4096-cell (2.2 MiB) chunks,
+             // so avoiding 8-thread condvar wakeups & MADV_HUGEPAGE mmap_lock contention is 10x faster.
+             for (size_t i = 0; i < n_blk; ++i) {
+@@ -787,7 +964,9 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
+             const int32_t s = ls.blocks[b].slot;
+             if (s >= 0) {
+                 const size_t off = (size_t) s * blk_len;
+-                const uint8_t * blk_src = ls.ram_kv + (size_t) b * block_ram_bytes + kv_off;
++                const uint8_t * blk_src = mmap_state_mode
++                    ? (ls.overlay_buf.data() + (size_t) ls.overlay_idx[b] * block_ram_bytes + kv_off)
++                    : (ls.ram_kv + (size_t) b * block_ram_bytes + kv_off);
+                 if (!is_v) {
+                     if (ls.k_base) memcpy(ls.k_base + off, blk_src, blk_len);
+                     else ggml_backend_tensor_set(ls.k_slab, blk_src, off, blk_len);
+@@ -1120,7 +1299,9 @@ void llama_qsa_cold_kv::io_flush_one(uint32_t ikv, int32_t block_id, int32_t slo
+         const ssize_t nw = pwrite(fds[sh], io_buf, block_disk_stride, disk_off);
+         GGML_ASSERT(nw == (ssize_t) block_disk_stride);
+     } else {
+-        uint8_t * dst_kv = ls.ram_kv + (size_t) block_id * block_ram_bytes;
++        uint8_t * dst_kv = mmap_state_mode
++            ? ensure_overlay_block(ls, block_id)
++            : (ls.ram_kv + (size_t) block_id * block_ram_bytes);
+         uint8_t * dst_k  = dst_kv;
+         uint8_t * dst_v  = dst_kv + block_k_bytes;
+         if (ls.k_base && ls.v_base) {
+@@ -1151,6 +1332,15 @@ void llama_qsa_cold_kv::io_fetch_one(uint32_t ikv, int32_t block_id, int32_t slo
+             ggml_backend_tensor_set(ls.k_slab, io_buf,                 k_off, block_k_bytes);
+             ggml_backend_tensor_set(ls.v_slab, io_buf + block_k_bytes, v_off, block_v_bytes);
+         }
++    } else if (mmap_state_mode) {
++        copy_block_from_cold(ls, block_id, io_buf);
++        if (ls.k_base && ls.v_base) {
++            memcpy(ls.k_base + k_off, io_buf,                 block_k_bytes);
++            memcpy(ls.v_base + v_off, io_buf + block_k_bytes, block_v_bytes);
++        } else {
++            ggml_backend_tensor_set(ls.k_slab, io_buf,                 k_off, block_k_bytes);
++            ggml_backend_tensor_set(ls.v_slab, io_buf + block_k_bytes, v_off, block_v_bytes);
++        }
+     } else {
+         const uint8_t * src_kv = ls.ram_kv + (size_t) block_id * block_ram_bytes;
+         const uint8_t * src_k  = src_kv;
+@@ -1293,10 +1483,20 @@ void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair
+         ggml_backend_tensor_get_n(dma_get_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
+ 
+         if (fds.empty()) {
+-            run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+-                const int32_t block_id = jobs[i].first;
+-                memcpy(ls.ram_kv + (size_t) block_id * block_ram_bytes, stage + i * stride, block_ram_bytes);
+-            });
++            if (mmap_state_mode) {
++                for (size_t i = 0; i < n; ++i) {
++                    ensure_overlay_block(ls, jobs[i].first);
++                }
++                run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
++                    const int32_t oidx = ls.overlay_idx[jobs[i].first];
++                    memcpy(ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes, stage + i * stride, block_ram_bytes);
++                });
++            } else {
++                run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
++                    const int32_t block_id = jobs[i].first;
++                    memcpy(ls.ram_kv + (size_t) block_id * block_ram_bytes, stage + i * stride, block_ram_bytes);
++                });
++            }
+         } else {
+             run_io_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+                 const int32_t block_id = jobs[i].first;
+@@ -1335,7 +1535,7 @@ void llama_qsa_cold_kv::io_fetch_batch(uint32_t ikv, const std::vector<int32_t>
+         if (fds.empty()) {
+             run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+                 const int32_t block_id = blocks[i];
+-                memcpy(stage + i * stride, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
++                copy_block_from_cold(ls, block_id, stage + i * stride);
+             });
+         } else {
+             run_io_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+@@ -1781,11 +1981,20 @@ void llama_qsa_cold_kv::step(
+         //    ggml_backend_tensor_set_n call on discrete GPUs (or direct memcpy on Metal Unified Memory)!
+         const size_t n_tok = (size_t) n_tokens;
+         if (n_tok > 0) {
++            if (mmap_state_mode) {
++                // Pre-allocate overlay blocks serially before parallel quant_one (lock-free, zero races)
++                for (size_t t = 0; t < n_tok; ++t) {
++                    const int32_t b = (int32_t) (idxs_ptr[t] >> 2);
++                    ensure_overlay_block(ls, b);
++                }
++            }
+             auto quant_one = [&](size_t t) {
+                 const int64_t cell = idxs_ptr[t];
+                 const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
+                 const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
+-                uint8_t * blk      = ls.ram_kv + (size_t) b * block_ram_bytes;
++                uint8_t * blk      = mmap_state_mode
++                    ? (ls.overlay_buf.data() + (size_t) ls.overlay_idx[b] * block_ram_bytes)
++                    : (ls.ram_kv + (size_t) b * block_ram_bytes);
+                 const float * pk_f32 = (const float *) ((const uint8_t *) k_cur->data + t * k_cur->nb[2]);
+                 const float * pv_f32 = (const float *) ((const uint8_t *) v_cur->data + t * v_cur->nb[2]);
+                 convert_f32_row(type_k, pk_f32, blk + (size_t) r * k_row_bytes,                 n_embd_k_gqa);
+@@ -1860,17 +2069,28 @@ void llama_qsa_cold_kv::step(
+                     for (size_t i = i0; i < i1; ++i) {
+                         if (i + 4 < i1) {
+                             const int32_t pb = (i + 4 < n_miss_blk) ? ls.miss_blocks[i + 4] : write_new_blocks[i + 4 - n_miss_blk];
+-                            const uint8_t * pf = ls.ram_kv + (size_t) pb * block_ram_bytes;
+-                            __builtin_prefetch(pf, 0, 0);
+-                            __builtin_prefetch(pf + 1024, 0, 0);
+-                            __builtin_prefetch(pf + 2048, 0, 0);
+-                            __builtin_prefetch(pf + 3072, 0, 0);
++                            prefetch_cold_block(ls, pb);
+                         }
+                         const int32_t b = (i < n_miss_blk) ? ls.miss_blocks[i] : write_new_blocks[i - n_miss_blk];
+                         const int32_t s = (i < n_miss_blk) ? ls.miss_slots[i]  : write_new_slots[i - n_miss_blk];
+-                        const uint8_t * src_kv = ls.ram_kv + (size_t) b * block_ram_bytes;
+-                        memcpy(ls.k_base + (size_t) s * block_k_bytes, src_kv,                 block_k_bytes);
+-                        memcpy(ls.v_base + (size_t) s * block_v_bytes, src_kv + block_k_bytes, block_v_bytes);
++                        if (mmap_state_mode) {
++                            const int32_t oidx = ls.overlay_idx[b];
++                            if (oidx >= 0) {
++                                const uint8_t * src_kv = ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
++                                memcpy(ls.k_base + (size_t) s * block_k_bytes, src_kv,                 block_k_bytes);
++                                memcpy(ls.v_base + (size_t) s * block_v_bytes, src_kv + block_k_bytes, block_v_bytes);
++                            } else if ((uint32_t) b < ls.mmap_blocks && ls.mmap_k_base && ls.mmap_v_base) {
++                                memcpy(ls.k_base + (size_t) s * block_k_bytes, ls.mmap_k_base + (size_t) b * block_k_bytes, block_k_bytes);
++                                memcpy(ls.v_base + (size_t) s * block_v_bytes, ls.mmap_v_base + (size_t) b * block_v_bytes, block_v_bytes);
++                            } else {
++                                memset(ls.k_base + (size_t) s * block_k_bytes, 0, block_k_bytes);
++                                memset(ls.v_base + (size_t) s * block_v_bytes, 0, block_v_bytes);
++                            }
++                        } else {
++                            const uint8_t * src_kv = ls.ram_kv + (size_t) b * block_ram_bytes;
++                            memcpy(ls.k_base + (size_t) s * block_k_bytes, src_kv,                 block_k_bytes);
++                            memcpy(ls.v_base + (size_t) s * block_v_bytes, src_kv + block_k_bytes, block_v_bytes);
++                        }
+                     }
+                 };
+                 if (n_chunks == 1) {
+@@ -1887,7 +2107,9 @@ void llama_qsa_cold_kv::step(
+                 const int32_t r    = (int32_t) (cell & 3);
+                 const int32_t s    = bmeta[b].slot;
+                 const int64_t slab_cell = ((int64_t) s << 2) + r;
+-                const uint8_t * blk = ls.ram_kv + (size_t) b * block_ram_bytes;
++                const uint8_t * blk = mmap_state_mode
++                    ? (ls.overlay_buf.data() + (size_t) ls.overlay_idx[b] * block_ram_bytes)
++                    : (ls.ram_kv + (size_t) b * block_ram_bytes);
+                 memcpy(ls.k_base + (size_t) slab_cell * k_row_bytes, blk + (size_t) r * k_row_bytes,                 k_row_bytes);
+                 memcpy(ls.v_base + (size_t) slab_cell * v_row_bytes, blk + block_k_bytes + (size_t) r * v_row_bytes, v_row_bytes);
+             }
+@@ -1926,14 +2148,10 @@ void llama_qsa_cold_kv::step(
+                             if (li + 4 < i1) {
+                                 const size_t gj = b0 + li + 4;
+                                 const int32_t pb = (gj < n_miss_blk) ? ls.miss_blocks[gj] : write_new_blocks[gj - n_miss_blk];
+-                                const uint8_t * pf = ls.ram_kv + (size_t) pb * block_ram_bytes;
+-                                __builtin_prefetch(pf, 0, 0);
+-                                __builtin_prefetch(pf + 1024, 0, 0);
+-                                __builtin_prefetch(pf + 2048, 0, 0);
+-                                __builtin_prefetch(pf + 3072, 0, 0);
++                                prefetch_cold_block(ls, pb);
+                             }
+                             const int32_t b = (gi < n_miss_blk) ? ls.miss_blocks[gi] : write_new_blocks[gi - n_miss_blk];
+-                            memcpy(stage + li * block_ram_bytes, ls.ram_kv + (size_t) b * block_ram_bytes, block_ram_bytes);
++                            copy_block_from_cold(ls, b, stage + li * block_ram_bytes);
+                         }
+                     };
+                     if (n_chunks == 1) {
+@@ -1970,7 +2188,9 @@ void llama_qsa_cold_kv::step(
+                     const int32_t r    = (int32_t) (cell & 3);
+                     const int32_t s    = bmeta[b].slot;
+                     const int64_t slab_cell = ((int64_t) s << 2) + r;
+-                    const uint8_t * blk     = ls.ram_kv + (size_t) b * block_ram_bytes;
++                    const uint8_t * blk     = mmap_state_mode
++                        ? (ls.overlay_buf.data() + (size_t) ls.overlay_idx[b] * block_ram_bytes)
++                        : (ls.ram_kv + (size_t) b * block_ram_bytes);
+                     const size_t base_off   = off_dir + j * row_pair;
+ 
+                     memcpy(stage + base_off,               blk + (size_t) r * k_row_bytes,                 k_row_bytes);
+@@ -2020,14 +2240,10 @@ void llama_qsa_cold_kv::step(
+                     const size_t i1 = std::min(n_miss, i0 + chunk_sz);
+                     for (size_t i = i0; i < i1; ++i) {
+                         if (i + 4 < i1) {
+-                            const uint8_t * pf = ls.ram_kv + (size_t) ls.miss_blocks[i + 4] * block_ram_bytes;
+-                            __builtin_prefetch(pf, 0, 0);
+-                            __builtin_prefetch(pf + 1024, 0, 0);
+-                            __builtin_prefetch(pf + 2048, 0, 0);
+-                            __builtin_prefetch(pf + 3072, 0, 0);
++                            prefetch_cold_block(ls, ls.miss_blocks[i + 4]);
+                         }
+                         const int32_t block_id = ls.miss_blocks[i];
+-                        memcpy(miss_stage + i * block_ram_bytes, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
++                        copy_block_from_cold(ls, block_id, miss_stage + i * block_ram_bytes);
+                     }
+                 };
+                 if (n_chunks == 1) {
+@@ -2768,7 +2984,7 @@ void llama_qsa_cold_kv::log_stats() const {
+     const double ram_pct = total_lookups > 0 ? 100.0 * (double) stat_ram_hits / (double) total_lookups : 0.0;
+     const double pf_pct  = stat_prefetch_issued > 0 ? 100.0 * (double) stat_prefetch_hits / (double) stat_prefetch_issued : 0.0;
+     fprintf(stderr, "[qsa-cold] %s (slab=%u, ram=%u blk/L, shards=%u, stride=%zuB, pf=%u, io=%zu): steps=%llu, gpu_hits=%llu (%.1f%%), ram_hits=%llu (%.1f%%), nvme=%llu, flushes=%llu, pf=%llu/%llu (%.1f%%, wait=%.2f ms/10L), avg=%.1f us/L (%.2f ms/10L)\n",
+-            !fds.empty() ? "3-Tier GPU+RAM+NVMe" : "Host RAM",
++            !fds.empty() ? "3-Tier GPU+RAM+NVMe" : (mmap_state_mode ? "Zero-Copy mmap State" : "Host RAM"),
+             slab_size,
+             n_ram_blocks,
+             !fds.empty() ? n_shards : 0u,
+diff --git a/src/llama-qsa-cold.h b/src/llama-qsa-cold.h
+index 7f5cc80..60f8c7b 100644
+--- a/src/llama-qsa-cold.h
++++ b/src/llama-qsa-cold.h
+@@ -67,6 +67,11 @@ public:
+     void read_cell_range (uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, uint8_t * dst);
+     void write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, const uint8_t * src);
+ 
++    // Zero-copy read-only mmap state-file cold KV backing (LLAMA_QSA_COLD_MMAP_STATE=1, Patch 0037):
++    // Eliminates upfront 150+ GiB MAP_ANON RAM allocation & 10+ min fread() copy; 0 B SSD writes.
++    bool mmap_state_enabled() const { return mmap_state_mode; }
++    bool attach_mmap_state(uint32_t ikv, bool is_v, int fd, uint64_t file_off, uint32_t cell_from, uint32_t cell_to);
++
+     uint32_t get_slab_size() const { return slab_size; }
+     uint32_t get_kv_size()   const { return kv_size;   }
+     bool     is_nvme_backed() const { return !fds.empty(); }
+@@ -190,6 +195,14 @@ private:
+         uint8_t * ram_kv = nullptr;
+         size_t    ram_kv_bytes = 0;
+ 
++        // Zero-copy read-only mmap state backing + compact RAM write-overlay (LLAMA_QSA_COLD_MMAP_STATE=1, Patch 0037)
++        const uint8_t *      mmap_k_base = nullptr;
++        const uint8_t *      mmap_v_base = nullptr;
++        uint32_t             mmap_blocks = 0;
++        std::vector<int32_t> overlay_idx;   // [n_cold_blocks], -1 if backed by mmap_k/v_base
++        std::vector<uint8_t> overlay_buf;   // append-only interleaved K+V blocks for newly written tokens
++        uint32_t             overlay_count = 0;
++
+         inline void    clock_touch(int32_t s);
+         inline int32_t clock_pick_victim(uint16_t cur_pin_gen);
+         void ram_lru_touch(int32_t r);
+@@ -260,6 +273,16 @@ private:
+     std::vector<int>    fds;
+     std::string         nvme_dir;
+ 
++    // Zero-copy read-only mmap state-file backing (Patch 0037)
++    bool      mmap_state_mode = false;
++    int       state_mmap_fd   = -1;
++    uint8_t * state_mmap_ptr  = nullptr;
++    size_t    state_mmap_size = 0;
++
++    uint8_t * ensure_overlay_block(layer_state & ls, int32_t block_id);
++    void      copy_block_from_cold(const layer_state & ls, int32_t block_id, uint8_t * dst_kv) const;
++    void      prefetch_cold_block (const layer_state & ls, int32_t block_id) const;
++
+     std::vector<layer_state> layers;
+     std::vector<step_userdata> userdatas;
+ 
+-- 
+2.45.2
+

@@ -529,3 +529,32 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **Confabulation-Promotion Ladder (Fable Audit Synthesis):** Across `0035 → 0036v3 → 0036v3b`, improving retrieval pushed gap-filling strictly upward in abstraction: **value** (`BLUE-ORION-7741`) → **suffix/label** (`ROOK-2214-ALPHA` / `Directive 7B`) → **relational schema** (phantom `HERON-0455-ALPHA` splitting one supersession chain into two parallel codes even after both exact source claims were retrieved verbatim!), with `-ALPHA` emerging as a recurring generator-prior fingerprint.
   - **`nsys` Roofline Profile (`A100-80GB`, `n_max=7`, `prof_a100_80gb_n7.log`):** Top GPU hotspots for future `Patch 0037` are `mul_mat_vec_q_moe<Q4_K>` (`17.4%`) and `mul_mat_q_few<Q8_0>` (`10.3%`).
 - **Archives:** All Stage 1–5B A100-40GB & A100-80GB logs, streams, and `nsys` summaries archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/` (`a100-80gb-stage1`..`stage5b-finale`).
+
+---
+
+### E026: Patch 0037 — Zero-Copy Read-Only `mmap` State Cold KV (`28.31M` `27×` & `33.55M` `32×` NATIVE!!), `8×` Compact Pooled-Idx State, `float4` Hyper-Connections & A100 MoE `rpb=4`/`mmq_few` Tuning (`NVIDIA A100-SXM4-80GB`)
+- **Date:** `2026-12-15`
+- **Status:** **KEEP (WORLD RECORD: LIVE `33,551,936` TOKENS — `32×` NATIVE 1M CONTEXT — `5/5 (100%!)` PERFECT HIT SWEEP AT `52.39 t/s` STEADY / `65.53 t/s` PEAK, `83.15 s` LOAD, `2.9 GiB / 167 GiB` RAM, `0 B` SSD WRITES!!)**
+- **Commit & Patch:** `llama.cpp` `m3pro-hyperopt` @ `145fd7d` (`9 files changed, 722 insertions(+), 95 deletions(-)`), exported to `patches/0037-zero-copy-mmap-cold-kv-compact-idx-vec4-hc-moe-tuning.patch`; `scripts/tile_state.py --compact-idx`.
+- **Unit Verification (`100%` PASS):** `CUDA0` (`A100-80GB`): `DSV4_HC_PRE`, `DSV4_HC_POST`, `MUL_MAT_ID`, `TOP_K` 100% PASS; `MTL0` (`M3 Pro`): `24/24` `DSV4_HC` PASS, 0 compiler warnings.
+- **4-Prong Engineering Breakdown (`Patch 0037`):**
+  1. **Zero-Copy Read-Only `mmap` State-Backed Cold KV (`LLAMA_QSA_COLD_MMAP_STATE=1` — `llama-io.h`, `llama-context.cpp`, `llama-kv-cache.cpp`, `llama-qsa-cold.h/.cpp`):** Skips upfront `152–180 GiB` `MAP_ANON` allocation and `11 min` `fread()` loop; `state_read_data` attaches the state file read-only (`PROT_READ, MAP_SHARED, MADV_RANDOM`) and `fseek()`s straight past cold KV (`0 B` SSD writes; new decode tokens land in a compact per-layer RAM overlay; `posix_fadvise(POSIX_FADV_DONTNEED)` prevents indexer page-cache bloat). Shatters the `167 GiB` DDR4 OOM ceiling cleanly!
+  2. **`8×` Compact Pooled-Only Indexer State Format (`llama-kv-cache.cpp` + `scripts/tile_state.py --compact-idx`):** Backward-compatible `k_size_row_ref == half_row` reader storing only `(n_cells / 4)` pooled indexer K rows + `4096` raw ring rows (`45.6 → 10.63 GiB` at `33.55M`), shrinking a **`33.55M` (`32×` native)** state file to **`187.30 GiB`** on disk and cutting load time **`7.9×`** (`655s @ 25M → 83.15s @ 33.55M`!).
+  3. **Vectorized `float4` 2D-Grid Hyper-Connections (`dsv4-hc.cu` + `unary.cu`):** 128-bit `LDG.E.128`/`STG.E.128` + `__expf()` + zero 64-bit `%`/`/` across `dsv4_hc_pre`, `dsv4_hc_post` (loads `x` once across all `hc` streams), and `k_hc_scale_silu_f32`.
+  4. **A100-80GB MoE `Q4_K` & `Q8_0` Tuning (`mmvq.cu` + `mmq-few.cu`):** Register-safe compile-time unrolled `rows_per_block=2|4|8` in `mul_mat_vec_q_moe` (`GGML_CUDA_MMVQ_MOE_RPB`) + `GGML_CUDA_MMQ_FEW_ID_MIN` / `GGML_CUDA_MMVQ_MMID_MAX` / `GGML_CUDA_MMQ_FEW_Q8_MIN` A/B controls.
+- **Measured Stage 6 Results (`NVIDIA A100-SXM4-80GB` · `167 GiB` DDR4 · `0 B` SSD Wear · `DFlash2 n_max=7`):**
+  - **4K `n_max=7` 8-Way Kernel A/B Sweep (`W3_STRICT=1`, `W5=768`):**
+    | Config (`Patch 0037`) | `STEADY` (`W2–W5`) | `p50 ms` | `p95 ms` | Notes |
+    |---|---:|---:|---:|---|
+    | `base0037` (`vec4` HC + SiLU) | `219.44 t/s` | `17.82 ms` | `22.53 ms` | `W1 EXACT HIT` |
+    | `moe_rpb4` alone | `212.54 t/s` | `18.44 ms` | `22.65 ms` | `rpb=4` hurts `K=512` `ffn_down` |
+    | `mmq_few_id6` (`MMQ_FEW_ID_MIN=6`) | `224.50 t/s` | `17.57 ms` | `18.83 ms` | Expert-grouped INT8 MMA on `MUL_MAT_ID` |
+    | **`rpb4_mmqfew6` (`RPB=4` + `ID_MIN=6`)** | **`225.14 t/s` (+2.6%)** | **`17.50 ms`** | **`18.73 ms` (`-3.80 ms`!)** | **WINNER!** `mul_mat_vec_q_moe<rpb=4,fused=1>` **`57.6 → 39.56 µs` (`1.46×`!)** + `mmq_few` `30.6 µs` med! |
+    | `mmq_moe_j8` / `q8_mmvq` | `171.22` / `163.24 t/s` | `18.19` / `19.54 ms` | `19.38` / `20.84 ms` | Rejected (slower + lower accept) |
+  - **Ultra-Long Context World Records (`LLAMA_QSA_COLD_MMAP_STATE=1`, `GGML_CUDA_TOP_K_EXPAND=12`, `LLAMA_QSA_SHARED_IDX=1`, `rpb4_mmqfew6`, `2M` HBM Slab, `0 B` SSD Writes):**
+    | Context Depth (`YaRN` · `Q4_0/Q4_0`) | State File (`Load`) | `ALL` (`W1–W5`) | **`STEADY` (`W2–W5`)** | **Peak Workload** | **`p50 ms/step`** | **Slab Hit / Host RAM Used** | **Hits (`W1`–`W5`)** |
+    |---|---|---:|---:|---:|---:|---|---|
+    | **LIVE `28.31M` (`28,312,642` · `27×` native!)** | `191.29 GiB` (`192.72 s`) | `53.61 t/s` | **`56.43 t/s`** | **`69.93 t/s` (W4!)** (`60.49` W2) | **`48.45 ms`** | **`91.5%` slab · `2.6 GiB` used!** | **`5/5` (100%!) EXACT HIT** |
+    | **LIVE `33.55M` (`33,551,936` · `32×` NATIVE!!)** | `187.30 GiB` `--compact-idx` (**`83.15 s`!**) | `48.76 t/s` | **`52.39 t/s`** | **`65.53 t/s` (W4!)** (`65.17` W2!) | **`54.09 ms`** | **`89.9%` slab · `2.9 GiB` used!** | **`5/5` (100%!) EXACT HIT** |
+  - **Next-Patch `nsys` Insight (`prof_p0037_a100_80gb_n7.log`):** `GGML_CUDA_MMQ_FEW_ID_MIN=6` stole unfused `gate`/`up` calls (`2 × 32 µs = 64 µs`) ahead of `fusion.cu`'s fused `mul_mat_vec_q_moe<rpb=4, fused=1>` (`39.56 µs`). Restricting `mmq_few` to non-fused `MUL_MAT_ID` (`ffn_down`) while keeping fused `gate+up` in `rpb=4` saves another **`~1.0 ms/step`** (`Patch 0038` candidate!).
+- **Archives:** All Stage 6 logs, streams, and `nsys` profile archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/a100-80gb-stage6-patch0037/`.
