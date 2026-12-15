@@ -954,3 +954,37 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`LLAMA_DFLASH2_SUFFIX=8` (`n_max=15`, `0K`):** `W2 = 359.13 t/s` (`62.8%` accept, `6.10` tok/step), `p50 = 12.79 ms`, but lazy capture of `T=9..15` graph slots pushed `W2 p95 = 34.53 ms` (`mean = 16.97 ms`); quantizing suffix outputs to fixed `T=16` (1 slot) is the clean next step.
   - **Fixed-`[2×8=16]` Dual-Seq Tree-Verified `DFlash2` (`LLAMA_DFLASH2_TREE=1` in `scripts/bench_longctx_dflash2.cpp`):** Reused the already-computed `DFlash2` `top_k × top_k` conditional lattice (0 µs extra drafter time!) to verify primary chain A + highest-EV Branch B natively through all 30 GDN recurrent layers via `O(1)` `llama_memory_seq_cp`. **Algorithmic breakthrough confirmed:** `0K` acceptance jumped **`29.0% → 62.4%`** (`419 → 244` steps = **`1.72×` fewer steps**, `W3` `22.1% → 72.9%`, `W5` `18.2% → 49.1%`, **`35` Branch-B rescues / `+92` bonus toks** on `0K`; **`50` rescues / `+113` bonus toks** on `4K`). **Hardware/engine bottleneck identified honestly:** `mmq-few.cu` (`has_ids=1` requires `ncg=1, ncols<=8`) + `llama_memory_hybrid` `n_seqs=2` split caused `p50 = 33.87 ms` (`2.69×` `12.59 ms` → `158.96 t/s`), and `n_parallel=2` disabled `compact_idx` (`4K` state load mismatch). Enabling native `ncg=2` (`ncols=16`) `mul_mat_q_few<Q4_K, has_ids=1>` + single-ubatch `n_seqs=2` CUDA Graph reuse unlocks `~420–480+ t/s` steady.
 - **Archives & Patch:** All logs (`p0055_twohop`, `p0057_bd3` incl. `prof_p0057_4k.sqlite`, `p0058_bd3`, `p0059_tree`) archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/operation_bleed_dry_3/`; patch exported as `patches/0058-cuda-bleed-dry-iii-smem-radix-splitk-inject-slots.patch` (`31fb69c`).
+
+---
+
+### E044 — Operation Metal Bleed-Dry III (`Patch 0059`, `e3ce840`): 5 Apple9 Metal Targets + `5.12 GiB` `compact_idx` Reserve Fix → Live `8.39M` (`8×` Native!) `21.32 t/s` Lossless / `26.75 t/s` Shared on 36 GB MacBook Pro!
+- **Date:** 2026-12-15 (`Apple M3 Pro`, `36 GB` UMA, `18`-core Apple9 Metal 3 GPU, `24 MB` SLC, `150 GB/s` LPDDR5, `llama.cpp` `e3ce840`)
+- **Goal:** Attack all 5 remaining Apple9 Metal bottlenecks without accuracy loss or further weight quantization (full `248,320` vocab), harvest sibling Wave 9 (`31fb69c`) `LLAMA_DFLASH_INJECT_SLOTS=1`, and take `Patch 0057 + 0059` live to **`8,388,641` tokens (`8×` native `1M`!)** on a 36 GB laptop.
+- **Per-Target Verification & Honest Kill Ledger:**
+  1. **Target #1 — Hyper-Connections Bandwidth Fix (`mul_mv_mma.metal`, `ggml-metal-device.cpp`, `ggml-metal-ops.cpp`):**
+     - Output-tiled `NSG = 4` `kernel_mul_mv_mma_{bf16,q8_0}_dsv4_hc_pre_gated` + software-pipelined `bfloat4x4`/`Q8_0` across `s=0..3` + `NSG = 4` `BF16` / `NSG = 16` `Q8_0` occupancy split on `hc_scale_silu`.
+     - **Result (`18/18` `MTL0` `DSV4_HC_PRE` PASS):** `BF16 hc_scale_silu` `1.78 → 1.62 ms` (`-0.16 ms`), `Q8_0 hc_scale_silu` `1.04 → 0.97 ms` (`-0.07 ms`), `Q8_0 hc_attn_up` `0.98 → 0.90–0.92 ms` → combined 4× HC **`5.43 → 5.03–5.19 ms` (`-0.24..-0.40 ms/step`)**.
+  2. **Target #2 — Bit-Plane V3 Drafter `hi4` MMA (Promoted DEFAULT ON) + Coalesced `float4` `TOP_K` (`misc.metal`, `argsort.metal`, `ggml-metal-ops.cpp`):**
+     - Software-pipelined `kernel_bp_stage1_mma_hi4_fast` cuts Drafter `output.weight [2048, 248320] × 7` from **`2.98 → 2.20–2.25 ms` (`130 GB/s = 97%` LPDDR5 peak!)** and total Drafter **`5.45 → 4.58–4.65 ms`** while Target still verifies 100% exact 2-stage Bit-Plane V2.
+     - **3-Prompt Diverse Validation (`dt=3.0`, Full `248,320` Vocab, `100%` Bit-Exact SHA-256):**
+       - `P1` (C++20 Code, `2531a0fabe4e`): `51.84 → 59.48 t/s` (**`+14.7%`**)
+       - `P2` (NVMe Prose, `fadab5a4cba1`): `43.05 → 48.01 t/s` (**`+11.5%`**)
+       - `P3` (DeltaNet Math): `48.87 → 59.51 t/s` (**`+21.8%`**)
+       - **3-Prompt Mean:** **`47.92 → 55.66 t/s` (`+16.2%`!)**; alternating 4-run `E041` A/B (`4/4` exact SHA `b5d8ca5350c5`): `-106 ms` (`-1.56 ms/step` drafter wall overhead).
+     - `kernel_top_k_part1_f32_i32` upgraded to 128-bit `float4` + `simd_any(kmax >= thresh_k)` fast-skip (`534/534` `MTL0` `TOP_K` PASS).
+     - *Honest Revert:* Double-buffering Target `kernel_bp_stage1_mma_q8_0` regressed `2.37 → 2.60 ms` via occupancy pressure → reverted immediately.
+  3. **Target #3 — `F32` Shared-Expert Gate `kernel_mul_mv_f32_n1_vec4` (`mul_mv.metal`, `ggml-metal-device.cpp`, `ggml-metal-ops.cpp`):**
+     - `T` TGs × `128` threads with `float4` coalesced loads cuts `40× ffn_gate_inp_shexp [2048, 1]` from **`0.23 → 0.16 ms` (`5.7 → 4.1 µs/L`, `-30.4%`!)** (`338/338` `MTL0` `MUL_MAT(type_a=f32)` PASS).
+     - *Honest Revert:* Scalar `float4` `kernel_mul_mv_f32_vec4_fast` regressed `ffn_gate_inp [2048, 256]` (`0.88 → 1.47 ms`) vs Apple9 `simdgroup_float8x8` MMA → reverted; `nsg=8` MMA ties `0.88 ms` at half smem.
+  4. **Target #4 — `GATED_DELTA_NET` (`1.27 ms`) & `GET_ROWS` Roofline Audit:** `120 MB` state R+W has a `0.90 ms` LPDDR5 floor (`~80%` practical BW already achieved); `float4` regressed in `E040`; `GET_ROWS` (`3.3–5.2 µs`) is at Metal launch floor → honestly left untouched.
+  5. **Target #5 — Wave 9 `LLAMA_DFLASH_INJECT_SLOTS=1` + `5.12 GiB` `compact_idx` Reserve Fix (`src/llama-memory-hybrid-idx.cpp`, `scripts/run_qwen4_m3pro.sh`) + Live `8.39M` (`8×` Native!) World Record on 36 GB MacBook Pro:**
+     - **Root-Cause Catch:** First live `8.39M` attempt stalled because `llama_memory_hybrid_idx::init_full()` reserved `st.n_new = st.n_pool_real` (`2,099,200` pools!), causing `MTL0 compute buffer = 5,247.50 MiB` (`5.12 GiB`!) and pushing `Alloc system memory` to `36.31 GiB > 27.00 GiB` macOS `IOGPU` wired cap! Capping `st.n_new` in `is_compact_idx()` mode to `COMPACT_RAW_RING / kpool = 1,024` slashed per-slot compute buffer **`78.4×` (`5,247.50 → 66.90 MiB`)**, bringing total `8.39M` GPU working set to `~22.15 GiB` (`~5 GiB` below the `27 GiB` cliff!).
+
+| Live `8,388,641`-Token (`8×` Native!) Arm (`36 GB M3 Pro`, `Q4_0/Q4_0 + Q4_0 K_idx`, `EXPAND=8`, `mmap` `0 B` SSD wear, `n=256`) | Throughput (`t/s`) | `mean_ms` | `p50` | `p95` | Accept | Graph Reuse (`ctx_dft` / `ctx_tgt`) | Needle |
+|---|---:|---:|---:|---:|---|---|---|
+| **ARM A:** Full Lossless + `EXPAND=8` \| `FUSE=0` (Unfused) | `15.98 t/s` | `258.35 ms` | `221.79 ms` | `279.34 ms` | `45.1% (194/430)` | — | **`EXACT HIT`** |
+| **ARM B:** Full Lossless + `EXPAND=8` \| **`FUSE=AUTO` (`0057+0059`)** | **`21.32 t/s` (`+33.4%`!)** | **`193.69 ms` (`-64.66 ms`!)** | **`181.72 ms` (`-40.07 ms`!)** | **`264.10 ms`** | `45.1% (194/430)` (`100%` exact!) | **`94.5%` (`1.87 ms`) / `90.8%` (`66.9 MiB`)** | **`EXACT HIT`** |
+| **ARM S:** `SHARED_IDX=1` + `EXPAND=8` \| **`FUSE=AUTO` (`0057+0059`)** | **`26.75 t/s`** | **`131.12 ms`** | **`121.79 ms`** | **`195.44 ms`** | `36.4% (183/503)` | **`94.7%` (`2.40 ms`) / `90.8%`** | **`EXACT HIT`** |
+
+- **Patch & Launcher:** Exported `patches/0059-Patch-0059-Metal-Bleed-Dry-III-HC-MMA-pipelining-def.patch` (`e3ce840`), updated `scripts/run_qwen4_m3pro.sh` to default-enable `LLAMA_DFLASH_INJECT_SLOTS=1`.
+

@@ -105,7 +105,9 @@ export GGML_METAL_N_CB="${GGML_METAL_N_CB:-2}"
 export LLAMA_DFLASH2_ADAPTIVE="${LLAMA_DFLASH2_ADAPTIVE:-3.0}"
 export LLAMA_DFLASH_DUAL_SCHED="${LLAMA_DFLASH_DUAL_SCHED:-1}"
 export LLAMA_MULTI_SLOT_GRAPH="${LLAMA_MULTI_SLOT_GRAPH:-1}"
+export LLAMA_DFLASH_INJECT_SLOTS="${LLAMA_DFLASH_INJECT_SLOTS:-1}"
 # Note (A100 Kill Ledger / Patch 0048): Keep full 248,320 vocab (VCAP=0) — Qwen4 BPE stores vital code/format tokens >98,304!
+# Note (Patch 0059): GGML_METAL_BITPLANE_DRAFTER_FAST defaults ON when GGML_METAL_BITPLANE_LMHEAD=1 (lossless 1-pass hi4 MMA on Drafter, exact 2-stage on Target).
 if [ "$PROFILE" = "1" ]; then
     export GGML_METAL_PROFILE=1
 fi
