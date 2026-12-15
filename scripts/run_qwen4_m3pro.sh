@@ -36,7 +36,9 @@ Modes (--mode):
   dflash2-max   (default) Patched Metal + Exact Bit-Plane V2 LM Head + Lossless DFlash2 (--spec-draft-n-max 7)
   ar-bitplane   Patched Metal + Exact Bit-Plane V2 LM Head (no speculative decoding)
   ar-exact      Patched Metal with standard full Q8_0 LM Head
-  server        Launch llama-server with DFlash2 (--spec-draft-n-max 7) + Bit-Plane V2 + macOS 14+ residency keep-alive
+  server        Launch llama-server with DFlash2 (--spec-draft-n-max 7, -np 1) + Bit-Plane V2 + residency keep-alive
+  server-multi  Launch llama-server multi-user DFlash2 (-np 4, --spec-draft-n-max 3, T<=16 RT=2; 79.7 t/s agg, 22.3/user)
+  server-batch  Launch llama-server max-throughput AR batching (-np 16 -kvu -ctk q8_0 -ctv q8_0; 134.1 t/s agg, 4.49x AR)
 
 Options:
   --mode <mode>       Execution profile (default: dflash2-max)
@@ -160,6 +162,25 @@ case "$MODE" in
             "${DRAFT_FLAGS[@]}" \
             --port "$PORT" \
             -np "$PARALLEL" \
+            "${EXTRA_ARGS[@]}"
+        ;;
+    server-multi)
+        export GGML_METAL_BITPLANE_LMHEAD="${GGML_METAL_BITPLANE_LMHEAD:-1}"
+        export GGML_METAL_BITPLANE_MARGIN="${MARGIN:-0.0}"
+        exec "$BIN_DIR/llama-server" "${COMMON_FLAGS[@]}" \
+            -md "$DRAFTER" -ngld 99 --spec-draft-n-max 3 \
+            -ctk q8_0 -ctv q8_0 \
+            --port "$PORT" \
+            -np 4 \
+            "${EXTRA_ARGS[@]}"
+        ;;
+    server-batch)
+        export GGML_METAL_BITPLANE_LMHEAD="${GGML_METAL_BITPLANE_LMHEAD:-1}"
+        export GGML_METAL_BITPLANE_MARGIN="${MARGIN:-0.0}"
+        exec "$BIN_DIR/llama-server" "${COMMON_FLAGS[@]}" \
+            -ctk q8_0 -ctv q8_0 -kvu \
+            --port "$PORT" \
+            -np 16 \
             "${EXTRA_ARGS[@]}"
         ;;
     *)
