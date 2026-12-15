@@ -409,3 +409,16 @@ Benchmarking on **100% cold DRAM** (>72 MB ring buffers bypassing the 24 MB SLC,
       4. **Metal `LLAMA_METAL_FIFO_EVENT=1` (Reverted):** Skipping `event_synchronize(ev_layer_inp_written)` + `event_record(ev_layer_inp_read)` on Metal hurt `ctx_dft` by **`+2.4 ms/step`** (`80.51 → 77.39 t/s`, `78.54 → 75.35 t/s` across both idle-GPU pairs) because `ev_layer_inp_read` acts as a prompt `IOGPU` CB flush barrier for `ctx_dft` inject!
       5. **`qwen4exp.cpp` `can_reuse()` Audit:** Verified `kpool_pad=64` (`256`-tok buckets) + `n_pad=256` ALREADY achieves `55–56 / 61 (90–92%)` graph reuse (`3` reallocs) at fixed `n_max=7`; lower reuse under `ADAPTIVE=2.4` (`21/61`) is purely from dynamic `ubatch.n_tokens ∈ [3..8]`.
       6. **`GATED_DELTA_NET` `float4` (`Reverted`):** Neutral/slower (`1.55 → 1.59–2.01 ms`). **`Q8_0` `nsg=16` on `[4096, 2048]` (`Reverted`):** Noise-level (`-0.14 ms`). **`LLAMA_DFLASH2_SUFFIX=8`:** Neutral (`74.66` vs `74.88 t/s`) on novel codegen (matches A100 Kill Ledger).
+
+35. **Round 16 (`Patch 0056`, `00f346d`) — Multi-Slot Small-Batch `ADAPTIVE` Graph Cache (`LLAMA_MULTI_SLOT_GRAPH=1`) + Multi-Prompt `dt=3.0` Calibration (`82.59 t/s` `0K`, `80.6–87.3%` Graph Reuse, `+25.2%` 3-Prompt Mean at Full `248,320` Vocab!):**
+    - **Architecture (`src/llama-context.{h,cpp}`, `common/speculative.cpp`, `scripts/run_qwen4_m3pro.sh`):**
+      - Keeps up to 7 lazily-allocated small-batch `(ggml_backend_sched_ptr, llm_graph_result_ptr)` arenas keyed by `n_tokens ∈ [2..8]` for single-seq speculative verify (`gtype == LLM_GRAPH_TYPE_DEFAULT && n_outputs == n_tokens && n_seqs == 1`).
+      - First distinct small `T` seen stays on the already-reserved primary `sched` (`0` extra compute RAM when fixed `n_max` or AR!), while subsequent dynamic `ADAPTIVE` sizes lazily allocate only `~5.5–6.0 MiB`/slot (`27.41–35.84 MiB` total — NOT `495 MiB`!).
+      - Also fixes pre-existing `~llama_context` destructor buffer-size warning by restoring primary `sched` slot before teardown, adds `LLAMA_GRAPH_BUILD_STATS=1` microsecond profiler, and updates `LLAMA_DFLASH2_ADAPTIVE=1` / `run_qwen4_m3pro.sh` default from `2.4 → 3.0`.
+      - **Bonus for CUDA (A100):** Persistent per-`T` `(sched, gf_res)` arenas also preserve per-`T` CUDA Graph caches across dynamic `ADAPTIVE` decode steps!
+    - **Verified M3 Pro Results (Full `248,320` Vocab, `100.000%` Bit-Exact SHA-256 on ALL 3 Prompts & ALL `dt`):**
+      - **Multi-Slot Graph Cache Impact (`dt=3.0`, `n=256`):**
+        - **`P1` (C++20 Code, `b1d0f970...`):** Rebuilds **`44 → 12` (`-72.7%`)**, reuse **`29.0% → 80.6%`**, CPU build+alloc **`131–185 ms → 47.1–50.5 ms` (`2.8×–3.7×` faster!)**, **`81.83–82.59 t/s`** (`2885.7 ms` target eval, `27.41 MiB` extra)!
+        - **`P2` (Systems Prose, `1f99ac39...`):** Rebuilds **`79 → 13` (`-83.5%`)**, reuse **`22.5% → 87.3%`**, CPU build+alloc **`233.6 ms → 55.4 ms` (`4.22×` faster!)**, **`47.38 → 51.66–53.85 t/s` (`+9.0%–+13.6%`!)** (`35.84 MiB` extra)!
+      - **3-Prompt Diverse `dt` Sweep (`P1` Code + `P2` Prose + `P3` DeltaNet Math, `MULTI_SLOT=1`):**
+        - `dt=0` (`48.70 t/s` mean, `1,999` tgt tok) → `dt=2.4` (`56.60 t/s`, `1,521` tok) → **`dt=3.0` (`60.96 t/s` mean — #1 on ALL 3 prompts: `+25.2%` vs `dt=0`, `+7.7%` vs `dt=2.4`, `1,461` tgt tok!)** → `dt=3.5` (`56.93 t/s`) → `dt=4.0` (`55.86 t/s`).

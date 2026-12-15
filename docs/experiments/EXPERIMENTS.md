@@ -839,3 +839,23 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   2. **Honest Reverts:** `LLAMA_METAL_FIFO_EVENT=1` (`-2.4 ms/step` slower on Metal `ctx_dft` across both idle-GPU pairs: `80.51 → 77.39 t/s`, `78.54 → 75.35 t/s` — `ev_layer_inp_read` acts as a prompt `IOGPU` CB flush!), `split_ballot` `ffn_down_exps` (`pp16: 203.45 → 156.19 t/s`, lost `N_R0_Q4_K_SPLIT=8` 4-row half-warp reuse), `nr0=4` ungrouped `gate_up_swiglu` (`pp8: 133.92 → 125.48 t/s`), `GATED_DELTA_NET` `float4` (`1.55 → 1.59–2.01 ms`), `Q8_0` `[4096,2048]` `nsg=16` (noise `-0.14 ms`), and `LLAMA_DFLASH2_SUFFIX=8` (`74.66` vs `74.88 t/s`).
   3. **`can_reuse()` Audit:** Verified `kpool_pad=64` + `n_pad=256` ALREADY gives `90.2%` (`55/61`) reuse on fixed `n_max=7`.
 - **Patch:** `patches/0055-Patch-0055-Metal-Bleed-Dry-II-Barrier-free-simd_ball.patch` (`420f345`).
+
+---
+
+### E041 — Multi-Slot Small-Batch `ADAPTIVE` Graph Cache & 3-Prompt `dt=3.0` Calibration (`Patch 0056`, `00f346d`): `82.59 t/s` Peak, `80.6–87.3%` Graph Reuse (`-135..-178 ms` CPU Build/Alloc) & `+25.2%` 3-Prompt Mean at Full `248,320` Vocab
+- **Date:** 2026-12-15 (`Apple M3 Pro 36 GB UMA`, `llama.cpp` `m3pro-hyperopt` `00f346d`)
+- **Goal:** Eliminate the `44–79` full 6,884-node CPU graph rebuilds (`131–270 ms`!) caused by dynamic `ubatch.n_tokens ∈ [2..8]` under `LLAMA_DFLASH2_ADAPTIVE`, and calibrate `dt` across diverse Code, Prose, and Math prompts with 100% bit-exact parity.
+- **Implementation (`src/llama-context.{h,cpp}`, `common/speculative.cpp`, `scripts/run_qwen4_m3pro.sh`):**
+  - Added `LLAMA_MULTI_SLOT_GRAPH=1` (default ON): lazily allocates dedicated `~5.5–6.0 MiB` `(sched, gf_res)` slots for each distinct speculative verify batch size `T ∈ [2..8]` (`27.41–35.84 MiB` total across 5–6 slots; first seen `T` stays on primary reserved `sched` = `0` extra RAM when fixed `n_max` or AR!).
+  - Added `LLAMA_GRAPH_BUILD_STATS=1` microsecond profiler, fixed `~llama_context` destructor buffer-size warning when parked on alt/small slots, and bumped `LLAMA_DFLASH2_ADAPTIVE=1` & `run_qwen4_m3pro.sh` default from `2.4 → 3.0`.
+- **Verified Multi-Slot A/B & 3-Prompt Sweep (`n=256`, Full `248,320` Vocab, `100.000%` Bit-Exact SHA-256 on ALL Runs):**
+
+| Prompt / Arm | Config | Builds / Reused | CPU Build+Alloc (`ms`) | Extra RAM | Decode (`t/s`) | SHA-256 Parity |
+|---|---|---|---:|---:|---:|---|
+| **`P1` C++20 Code (`dt=3.0`)** | `MULTI_SLOT=0` | `44` / `18` (`29.0%`) | `131.1–185.3 ms` | `0.00 MiB` | `71.76–80.03 t/s` | `b1d0f970683b` |
+| **`P1` C++20 Code (`dt=3.0`)** | **`MULTI_SLOT=1`** | **`12` / `50` (`80.6%`!)** | **`47.1–59.9 ms` (`-72%`!)** | `27.41 MiB` | **`81.83–82.59 t/s`** | **`b1d0f970683b` EXACT** |
+| **`P2` Systems Prose (`dt=3.0`)** | `MULTI_SLOT=0` | `79` / `23` (`22.5%`) | `233.6 ms` | `0.00 MiB` | `47.38 t/s` | `1f99ac393dbb` |
+| **`P2` Systems Prose (`dt=3.0`)** | **`MULTI_SLOT=1`** | **`13` / `89` (`87.3%`!)** | **`55.4 ms` (`-76%`!)** | `35.84 MiB` | **`51.66–53.85 t/s` (`+9–14%`!)** | **`1f99ac393dbb` EXACT** |
+| **3-Prompt Sweep (`P1+P2+P3`)** | `dt=0` → `2.4` → **`3.0`** → `3.5` → `4.0` | `80–87%` reuse | `~45–55 ms` | `27–36 MiB` | `48.70` → `56.60` → **`60.96`** → `56.93` → `55.86` | **3/3 `100%` EXACT** |
+
+- **Patch:** `patches/0056-Patch-0056-Multi-slot-small-batch-ADAPTIVE-graph-cac.patch` (`00f346d`).
