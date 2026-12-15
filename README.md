@@ -49,7 +49,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | **LIVE 8M (`8,388,126`!) YaRN 3-Tier Boundary (`8×` native!)** | — | `0.99 t/s` (cloud PD-Std IOPS wall) | `256K` HBM + `52G` DDR4 + `85G` NVMe | Zero crash/OOM (`114.6 GB` loaded); pins `6M` as 40GB/83GB RAM ceiling! |
 | **2M–4.19M 100% Unique High-Entropy (`Patch 0035`, 1,688 real files)** | **`~3,115 t/s`** (chunked) | **`192.25` / `208.70 t/s`** (`221.7` peak!) @ `2M` · **`147.81` / `140.72 t/s`** (`210.4` peak!) @ `4.19M` | `512K` HBM + `26.7–53.4G` DDR4 | **`86.7%–87.8%` CLOCK slab hit** — faster than tiled filler, `0 B` SSD! |
 
-### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-80GB` · `2.0 TB/s` HBM2e · `167 GiB` DDR4, `Patches 0001..0040`, `0 B` SSD Wear)
+### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-80GB` · `2.0 TB/s` HBM2e · `167 GiB` DDR4, `Patches 0001..0041`, `0 B` SSD Wear)
 
 | Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Decode Speed (Steady / Peak) | `p50 ms/step` | KV Residency (`0 B` SSD!) | Recall & Honest Audit Verification |
 |---|---|---:|---|---|
@@ -61,12 +61,12 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | **20.97M (`20,971,041`, `20×` native · `Q4_0 K / Q4_0 V`)** | **`51.28` (`70.0` W2)** lossless · **`77.75` (`92.27` W4!!)** shared | `52.91` / **`37.93 ms`** | `2M` HBM + `112.5G` DDR4 (`47.9G` VRAM!) | **`5/5` (100%!) HIT** Shared, **`2.27 ms/10L`** cold DMA, `84.3%` slab! |
 | **LIVE 25.17M (`25,165,345`, `24×` native!! · `Q4_0 K/V`)** | **`44.74` (`59.4` W2)** lossless · **`70.78` (`90.34` W2!! `Patch 0036v3b` `EXPAND=12`!)** shared | `60.32` / **`41.72–42.65 ms`** | `2M` HBM + `135G` DDR4 (`0 B` SSD!) | **`5/5` (100%!) HIT**, **`89.0%` slab**, **`1.60 ms/10L`** cold DMA! Two-hop `23.1M` gap reached **`Partial`** (both `ROOK-2214-DELTA` + `HERON-0455-KILO` verbatim, `-1.14 ms/step` faster than `0035`; `E025`). |
 | **LIVE 28.31M (`28,312,642`, `27×` native!! · `Patch 0037` `mmap`)** | **`56.43` (`69.93` W4!! `60.49` W2)** shared (`n_max=7`, `EXPAND=12`) | **`48.45 ms`** | `2M` HBM + RO `mmap` (`2.6G` RSS, **`0 B` SSD!**) | **`5/5` (100%!) EXACT HIT**, **`91.5%` slab**, `192.7 s` load (`3.4×` faster, shatters `167 GiB` OOM wall; `E026`). |
-| **LIVE 33.55M (`33,551,940`, `32×` NATIVE!! · `Patches 0037+0038` Exact `QD=8` `mmap`)** | **`64.47` (`81.26` W4!! `79.91` W2!)** shared (`n_max=7`, `EXPAND=12`) | **`54.48 ms`** (`p95 61.81`) | `2M` HBM + RO `mmap` (`2.9G` RSS + `134G` OS cache, **`0 B` SSD writes!**) | **`5/5` (100%!) EXACT HIT**, **`3.81 ms/10L`**, **`89.0%` slab**; **Fable `31.1M`-gap Two-Hop: `EXPAND=8` (`F2`), `EXPAND=12` (`B`), & Rank-Tiered `EXPAND=16:8:4` (`F3`, kills `Dr. Sato` bleed!!) ALL `CLEAN PASS` (`0` decoys, `0` phantoms, `Dr. Imura` + `Directive 7A` verbatim!)** (`E027`, `E028`). |
-| **LIVE 33.55M (`33,551,934`, `32×` NATIVE!! · `Patches 0039+0040` `LI_HIER` + `3.5M` Slab!!)** | **`81.10` (`104.30` W4!! `97.38` W2!)** `W1–W5` (`16:2048`) · **`104.86 t/s`** (`8:4096:0.15` Two-Hop!) | **`31.09` (`29.59` W5!!)** (`p95 59.41 / 49.14`) | `3.5M` HBM + `70 MiB/L` coarse + RO `mmap` (**`0 B` SSD!**) | **`5/5` (100%!) EXACT HIT** (`16:2048`), **indexer cut `~33.1 → ~2.0 ms/step`**, cold KV `10.51 ms/10L`; honest boundary: `LI_HIER` hits `5/5` single-hop & recovers both `ROOK+HERON` on line 1 (`T3`/`F6`), while **Exact Indexer + `EXPAND=8/12/16:8:4`** holds `100%` zero-decoy `CLEAN PASS` on adversarial `31.1M` two-hop (`E028`, `E029`). |
+| **LIVE 33.55M (`33,551,934`, `32×` NATIVE!! · `Patch 0041` `100% EXACT` `cp.async.L2::256B` `Q4_0`!!)** | **`96.95` (`107.87` W4!! `100.18` W2!!)** exact shared · **`52.26` (`69.08` W4)** 100% lossless! | **`38.30` (`p95 46.26!!`)** / **`56.16 ms`** | `3.5M` HBM + RO `mmap` (`2.9G` RSS + `134G` OS cache, **`0 B` SSD!**) | **ZERO APPROXIMATION (`100% EXACT`!) — `5/5` EXACT HIT**, **`1.96 / 2.20 ms/10L`** cold KV (**`88.2%` / `95.9%` slab!!**); **Fable `31.1M`-gap Two-Hop: `100% LOSSLESS` + Rank-Tiered `16:8:4` hits ZERO-DECOY, ZERO-PHANTOM `CLEAN PASS` at `44.00 t/s` (`p50=58.12 ms`, `p95=67.84 ms`!!)** (`E030`). |
+| **LIVE 33.55M (`33,551,934`, `32×` NATIVE!! · `Patches 0039+0040` `LI_HIER` Coarse-to-Fine)** | **`81.10` (`104.30` W4!! `97.38` W2!)** `W1–W5` (`16:2048`) · **`104.86 t/s`** (`8:4096:0.15` Two-Hop!) | **`31.09` (`29.59` W5!!)** (`p95 59.41 / 49.14`) | `3.5M` HBM + `70 MiB/L` coarse + RO `mmap` (**`0 B` SSD!**) | **`5/5` (100%!) EXACT HIT** (`16:2048`), indexer `~2.0 ms/step`; `Patch 0041` exact `Q4_0` now beats `LI_HIER` in end-to-end `t/s` (`96.95` vs `81.10`) with zero approximation (`E028–E030`). |
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0040`)
+## Verified Patch Overlay (`patches/0001..0041`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
