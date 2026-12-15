@@ -92,7 +92,7 @@ def scan_target_layout(path):
         tokens_off = 12
         fin.seek(tokens_off + n_tokens * 4)
 
-        def scan_kv(has_v):
+        def scan_kv(has_v, compact_idx_ok=False):
             n_stream, cell_count = struct.unpack("<II", read_exact(fin, 8))
             assert n_stream == 1 and cell_count == n_tokens, f"Mismatch {n_stream}, {cell_count} vs {n_tokens}"
             meta_off = fin.tell()
@@ -106,11 +106,23 @@ def scan_target_layout(path):
 
             v_trans, n_layer, n_rot_k, n_rot_v = struct.unpack("<IIII", read_exact(fin, 16))
             assert v_trans == 0
+            # Detect compact pooled-only indexer K layout (Patch 0037): kr == 136 (half_row), (cell_count/4 + 4096) rows/layer
+            sec_start = fin.tell()
+            compact_mode = False
+            if compact_idx_ok and n_layer > 0:
+                kt0, kr0 = struct.unpack("<iQ", read_exact(fin, 12))
+                fin.seek(sec_start)
+                compact_end = sec_start + n_layer * (12 + ((cell_count // 4) + 4096) * kr0)
+                if compact_end == file_size:
+                    compact_mode = True
             k_layers = []
             for _ in range(n_layer):
                 kt, kr = struct.unpack("<iQ", read_exact(fin, 12))
                 off = fin.tell()
-                fin.seek(off + cell_count * kr)
+                if compact_mode:
+                    fin.seek(off + ((cell_count // 4) + 4096) * kr)
+                else:
+                    fin.seek(off + cell_count * kr)
                 k_layers.append((kt, kr, off))
             v_layers = []
             if has_v:
@@ -119,7 +131,7 @@ def scan_target_layout(path):
                     off = fin.tell()
                     fin.seek(off + cell_count * vr)
                     v_layers.append((vt, vr, off))
-            return {"n_layer": n_layer, "k_layers": k_layers, "v_layers": v_layers}
+            return {"n_layer": n_layer, "k_layers": k_layers, "v_layers": v_layers, "compact_idx": compact_mode}
 
         attn = scan_kv(has_v=True)
         recr_start = fin.tell()
@@ -131,7 +143,7 @@ def scan_target_layout(path):
         idx_rel = probe.find(marker)
         assert idx_rel > 0, f"Cannot locate mem_idx marker in {path}"
         fin.seek(recr_start + 4 + idx_rel)
-        idx = scan_kv(has_v=False)
+        idx = scan_kv(has_v=False, compact_idx_ok=True)
         assert fin.tell() == file_size, f"Target EOF mismatch: {fin.tell()} != {file_size}"
 
     return {
@@ -166,8 +178,16 @@ def apply_splice(target_path, needle_paths, backup_dir):
                 assert (nvt, nvr) == (tvt, tvr), f"attn V layer {li} mismatch: {(nvt,nvr)} vs {(tvt,tvr)}"
                 writes.append((toff + pos * tvr, nvd))
             for li, ((nkt, nkr, nkd), (tkt, tkr, toff)) in enumerate(zip(nd["idx"]["k_layers"], layout["idx"]["k_layers"])):
-                assert (nkt, nkr) == (tkt, tkr), f"idx K layer {li} mismatch: {(nkt,nkr)} vs {(tkt,tkr)}"
-                writes.append((toff + pos * tkr, nkd))
+                if layout["idx"].get("compact_idx", False) and nkt == tkt and nkr == 2 * tkr:
+                    # Extract pooled rows (second half of every c % 4 == 3 row) for --compact-idx targets (Patch 0038)
+                    pooled = bytearray()
+                    for c in range(3, m, 4):
+                        off_c = c * nkr + tkr
+                        pooled.extend(nkd[off_c : off_c + tkr])
+                    writes.append((toff + (pos // 4) * tkr, bytes(pooled)))
+                else:
+                    assert (nkt, nkr) == (tkt, tkr), f"idx K layer {li} mismatch: {(nkt,nkr)} vs {(tkt,tkr)}"
+                    writes.append((toff + pos * tkr, nkd))
 
             # Save original bytes once (never overwrite an existing original backup!)
             bak_path = os.path.join(backup_dir, f"orig_pos_{pos:09d}_len_{m}.bin")

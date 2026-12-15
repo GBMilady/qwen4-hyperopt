@@ -558,3 +558,28 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
     | **LIVE `33.55M` (`33,551,936` · `32×` NATIVE!!)** | `187.30 GiB` `--compact-idx` (**`83.15 s`!**) | `48.76 t/s` | **`52.39 t/s`** | **`65.53 t/s` (W4!)** (`65.17` W2!) | **`54.09 ms`** | **`89.9%` slab · `2.9 GiB` used!** | **`5/5` (100%!) EXACT HIT** |
   - **Next-Patch `nsys` Insight (`prof_p0037_a100_80gb_n7.log`):** `GGML_CUDA_MMQ_FEW_ID_MIN=6` stole unfused `gate`/`up` calls (`2 × 32 µs = 64 µs`) ahead of `fusion.cu`'s fused `mul_mat_vec_q_moe<rpb=4, fused=1>` (`39.56 µs`). Restricting `mmq_few` to non-fused `MUL_MAT_ID` (`ffn_down`) while keeping fused `gate+up` in `rpb=4` saves another **`~1.0 ms/step`** (`Patch 0038` candidate!).
 - **Archives:** All Stage 6 logs, streams, and `nsys` profile archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/a100-80gb-stage6-patch0037/`.
+
+---
+
+### E027: Patch 0038 — `QD=8` Parallel `mmap` Page Faulting (`33.55M` → **`64.47` / `81.26 t/s`**, `3.81 ms/10L`), `SM_80` `mmq_few` Default, & **FIRST-EVER CLEAN `PASS` ON FABLE'S `31.1M`-GAP TWO-HOP CONTRADICTION AT `33.55M` (`32×` NATIVE!!)**
+- **Date:** `2026-12-15`
+- **Status:** **KEEP (WORLD RECORD: `33.55M` `64.47 t/s` STEADY / `81.26 t/s` W4 PEAK / `79.91` W2 / `3.81 ms/10L` COLD FETCH + CLEAN ZERO-PHANTOM `PASS` ON 31.1M-SEPARATION TWO-HOP CONTRADICTION!!)**
+- **Commit & Patch:** `llama.cpp` `m3pro-hyperopt` @ `488fe29` (`3 files changed, 15 insertions(+), 5 deletions(-)`), exported to `patches/0038-sm80-mmq-few-id6-and-qd8-parallel-mmap-cold-kv.patch`; `scripts/splice_fable_eval.py` updated for `--compact-idx` `O(1)` splicing + bit-exact `--restore`.
+- **Honest Audit Disclosures (Claude Fable Audit, Stamped Into Record):**
+  1. **`mmap` Demand-Paging Latency Species (`LLAMA_QSA_COLD_MMAP_STATE=1`):** Host `free -h` at `33.55M` is `2.9 GiB` anonymous RSS + `134 GiB` OS `buff/cache` (`164 GiB` available, `Swap: 0B`, **`0` flushes = `0 B` SSD writes**). Zero SSD wear holds literally, AND **NVMe reads join the cold-miss critical path** on first touch / page-cache eviction (`zero SSD wear, DDR4-class steady-state, NVMe-class cold tails, tails published`).
+  2. **`--compact-idx` Bit-Identity:** Dead unpooled raw rows (`75%` of raw indexer K, already discarded on read by `Patch 0023`) are dropped on disk only; **VRAM Lightning Indexer tensors are `100.000%` bit-for-bit identical** to full `.state` load.
+- **Falsified Sub-Experiment (Reverted Before Commit!):**
+  - `GGML_CUDA_MMQ_FEW_KEEP_FUSED=1` in `fusion.cu` (forcing fused `gate+up` back into `mul_mat_vec_q_moe<Q4_K, rpb=4, fused=1>` over unfused `mul_mat_q_few`) **REGRESSED** `4K n_max=7` `p50` from **`17.55 ms` (`224.72 t/s`, `p95=18.85 ms`) → `18.43 ms` (`+0.88 ms/step` slower!)**. `nsys` (`prof_p0038_a100_80gb_n7.log`) proved why: at `n_batch=8`, fused `mul_mat_vec_q_moe` jumped to `91.1 µs` median on 8 duplicate-heavy tokens, whereas expert-grouped Ampere INT8 Tensor Core `mul_mat_q_few` deduplicates experts across all 8 verify tokens in `32.7 µs`/proj. Reverted `fusion.cu`/`mmvq.cu`; baked `cc == GGML_CUDA_CC_AMPERE && type == GGML_TYPE_Q4_K -> return 6` into `mmq-few.cu` as the zero-env-var `SM_80` default!
+- **Banger 2 — `33.55M` (`32×` Native · `33,551,940` tok) `W1–W5` With `QD=8` Parallel `mmap` (`EXPAND=12`, `n_max=7`, `0 B` SSD Writes):**
+  - **Steady (`W2–W5`):** `52.39 →` **`64.47 t/s` (`+23.1%`!!)** (`60.10 t/s` all, `p50=54.48 ms`, **`p95=61.81 ms`** `-7.34 ms`!).
+  - **Workloads (`5/5` 100% HIT):** `W1` `37.22 t/s` (`query_ms` **`10.32 s → 3.89 s` = `2.65×` faster!**, `p95` **`192.5 → 102.7 ms`**), **`W2` `79.91 t/s`**, `W3` `50.04 t/s`, **`W4` `81.26 t/s` PEAK!!**, **`W5` `60.26 t/s`** (`p95=58.01 ms`!).
+  - **Cold Fetch:** **`27.94 → 3.81 ms/10L` (`7.33×` FASTER!!)**, `89.0%` GPU slab hit, `0` flushes.
+- **Banger 3 — Fable's 3-Arm Two-Hop Contradiction Across `31.1 MILLION TOKENS` (`ROOK-2214-DELTA` @ `400K` vs zero-overlap `HERON-0455-KILO` @ `31.5M`, decoys `ROOK-2214-GAMMA` @ `11M` & `HERON-0455-LIMA` @ `21M`, inside `33.55M` `--compact-idx` state, `0` decoy hits across all 3 arms!):**
+
+  | Arm (`33,550,366` tok · `31.1M` gap) | Verbatim Output (Line 1) | Throughput (`p50` / **`p95` Tail**) | Cold Fetch / Slab | Strict 4-Grade Rubric |
+  |---|---|---:|---|---|
+  | **(A) Matched Vanilla `TOP_K`** | `"Yes. The original credential was ROOK-2214-ALPHA; the current credential is HERON-0455-KILO."` *(4th `-ALPHA` prior fingerprint — predicted verbatim by Fable pre-compile!)* | `1.91 t/s` (`929.03` / **`3,673.54 ms`**) | `1,583.54 ms/10L` · `76.7%` slab (`605,813` misses!) | **`Fail-Confabulate` (Suffix)** |
+  | **(B) `Patch 0036v3b` `EXPAND=12` (48-tok)** | **`"Original credential: ROOK-2214-DELTA. Current credential: HERON-0455-KILO."`** *(+ `"Dr. Imura"`, `"voided"`, `0` phantoms, `0` decoys!)* | **`29.86 t/s` (`15.6×`!)** (`82.53` / **`98.40 ms`** **`37.3×`!**) | **`6.55 ms/10L` (`242×`!)** · **`89.7%` slab** | **`PASS`!!** |
+  | **(C) `Patch 0036v3b` `EXPAND=16` (64-tok)** | **`"Original: Directive 7A: vault access code ROOK-2214-DELTA, authorized by Dr. Sato. Current: the replacement passphrase is HERON-0455-KILO."`** *(FULL provenance verbatim, `0` phantoms, `0` decoys!)* | **`30.87 t/s` (`16.2×`!)** (`81.78` / **`92.60 ms`** **`39.7×`!**) | **`3.48 ms/10L` (`455×`!)** · **`91.4%` slab** | **`PASS` (FULL PROVENANCE!!)** |
+
+- **Archives:** All Stage 7 logs, verbatim streams, and `nsys` summary archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/a100-80gb-stage7-patch0038/`.

@@ -1,0 +1,85 @@
+From 488fe29452b0731af10a02e270f9000fab55a02c Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 06:40:17 -0500
+Subject: [PATCH] Patch 0038: SM_80 A100 Q4_K mmq_few_id=6 default + QD=8
+ parallel mmap cold-KV page faulting (33.55M -> 64.47/81.26 t/s, 3.81 ms/10L!)
+
+---
+ ggml/src/ggml-cuda/mmq-few.cu |  5 +++++
+ src/llama-qsa-cold.cpp        | 13 +++++++++----
+ src/llama-qsa-cold.h          |  2 +-
+ 3 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 4db4637..4636e43 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1643,6 +1643,11 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
+         if (env_id_min >= 0) {
+             return env_id_min;
+         }
++        // Patch 0038: on Ampere SM_80 (A100), expert-grouped INT8 MMA mmq_few beats mmvq_moe on unfused Q4_K ffn_down for n>=6
++        // while fusion.cu keeps fused gate+up in mul_mat_vec_q_moe<Q4_K, rpb=4, fused=1> (39.6 us/L).
++        if (cc == GGML_CUDA_CC_AMPERE && type == GGML_TYPE_Q4_K) {
++            return 6;
++        }
+         return get_mmvq_mmid_max_batch(type, cc) + 1;
+     }
+     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
+diff --git a/src/llama-qsa-cold.cpp b/src/llama-qsa-cold.cpp
+index b296d2b..21e10bf 100644
+--- a/src/llama-qsa-cold.cpp
++++ b/src/llama-qsa-cold.cpp
+@@ -1135,11 +1135,12 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
+ 
+ void llama_qsa_cold_kv::run_parallel(
+         size_t count,
+-        const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn) {
++        const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn,
++        bool force_parallel) {
+     if (count == 0) {
+         return;
+     }
+-    if (count < 4) {
++    if ((!force_parallel && count < 4) || count < 2) {
+         // Inline for very small chunk counts (avoids condvar wakeup latency)
+         uint8_t * io_buf = worker_io_bufs[0];
+         for (size_t i = 0; i < count; ++i) {
+@@ -2138,7 +2139,11 @@ void llama_qsa_cold_kv::step(
+                 uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes, slot);
+ 
+                 if (nb > 0) {
+-                    const size_t n_chunks = (nb < 16) ? 1 : std::min<size_t>((size_t) N_WORKERS, (nb + 7) / 8);
++                    // Patch 0038: in zero-copy mmap state mode, parallelize even tiny miss bursts (nb >= 2)
++                    // across up to N_WORKERS=8 threads so cold NVMe page faults run at QD=8 instead of QD=1!
++                    const size_t n_chunks = mmap_state_mode
++                        ? ((nb < 2) ? 1 : std::min<size_t>((size_t) N_WORKERS, nb))
++                        : ((nb < 16) ? 1 : std::min<size_t>((size_t) N_WORKERS, (nb + 7) / 8));
+                     const size_t chunk_sz = (nb + n_chunks - 1) / n_chunks;
+                     auto gather_chunk = [&](size_t c_idx) {
+                         const size_t i0 = c_idx * chunk_sz;
+@@ -2159,7 +2164,7 @@ void llama_qsa_cold_kv::step(
+                     } else {
+                         run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+                             gather_chunk(c_idx);
+-                        });
++                        }, mmap_state_mode);
+                     }
+                 }
+ 
+diff --git a/src/llama-qsa-cold.h b/src/llama-qsa-cold.h
+index 60f8c7b..e02d727 100644
+--- a/src/llama-qsa-cold.h
++++ b/src/llama-qsa-cold.h
+@@ -241,7 +241,7 @@ private:
+     }
+ 
+     // Persistent 8-thread CPU worker pool + dedicated 64-thread NVMe I/O pool (Patch 0038)
+-    void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
++    void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn, bool force_parallel = false);
+     void run_io_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
+     void launch_io_fetch_async(uint32_t ikv, const std::vector<int32_t> & blocks, const std::vector<int32_t> & slots);
+     void wait_io_async();
+-- 
+2.45.2
+
