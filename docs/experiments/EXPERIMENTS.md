@@ -696,3 +696,18 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`47.09 t/s`** (**`+75.6%` vs `E028` `26.82`!! `+7.0%` vs `P0041` `44.00`!**), **`p50 = 53.46 ms`** (`-4.66 ms`!), **`p95 = 55.43 ms`** (**`-12.41 ms` tighter tail — only `1.97 ms` `p50→p95` spread across `31.1M` tokens!!**), **`3.91 ms/10L`** cold KV!
   - **5-Rung Auditor:** **`CLEAN PASS`** (`4/4` required: `ROOK-2214-DELTA`, `HERON-0455-KILO`, `Directive 7A`, `Dr. Imura`; `0` decoys; `0` phantoms — bit-for-bit identical output to `Patch 0043` `__dp4a`, proving `m16n8k32` `IMMA` fragment/lane math 100% exact!).
 - **Archives:** All Stage 9F logs and verbatim streams archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9f_archive.tar.gz` (extracted in `stage9f/`).
+
+### E034 — Patch 0045: 4-Slot Bit-Exact Intra-Graph `Q8_1` Activation Cache on `mmq-few.cu` + `mmvq.cu` → **15/15 Workloads Strictly Faster, `100%` Bit-Exact (`266.08 t/s` `4K` · `145.84 t/s` `33.55M` Peak `29.83 ms` `p50` · `65.58 / 82.66 t/s` `100% LOSSLESS` `33.55M`!)** (`2026-12-15`)
+- **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`).
+- **Changes (`Patch 0045` — `ggml/src/ggml-cuda/mmq-few.cuh`, `mmq-few.cu`, `mmvq.cu`, `ggml-cuda.cu`):**
+  1. **`mmq-few.cu`:** Added a CUDA-Graph-safe, per-device **4-slot bit-exact intra-graph `Q8_1` activation cache** (`ggml_cuda_mmq_few_q8_1_cache`) on the `!ids` branch (`quantize_mmq_few_q8_1_cuda`, `1,127` launches in `prof_p0041`!), wired directly into `ggml-cuda.cu`'s pointer-overlap invalidation & chunk-boundary reset hooks (`LLAMA_CUDA_Q8_1_CACHE=1` default ON).
+  2. **`mmvq.cu`:** Bumped `ggml_cuda_q8_1_device_cache::N_SLOTS` `2 → 4` (`2 MiB` VRAM total) to prevent LRU thrashing across interleaved `hc_norm` / `mixed` / `shexp` projections.
+- **Unit Tests:** `test-backend-ops test -b CUDA0 -o MUL_MAT_ID` — **`1,518 / 1,518` PASS** (`0` warnings/errors).
+- **Result 1 — `4K n_max=7` Matched A/B (`Cache=1` vs `Cache=0`):**
+  - **`diff` across all `1,586` generated tokens: `100% BIT-EXACT IDENTICAL` (`0` byte diffs)!**
+  - **Every workload `W1–W5` strictly faster:** **`W2 = 266.08 t/s`** (vs `263.75`, NEW ALL-TIME `4K W2` RECORD!), `W5 = 201.12 t/s` (`p95 18.45 → 18.28 ms`), steady `p50 17.63 → 17.51 ms` (`202.03 → 203.39 t/s`).
+- **Result 2 — `33.55M` `SHARED_IDX=1` + Marlin `FP16×2` (`100%` Bit-Exact `5,817 B` stream!):**
+  - **NEW ALL-TIME `33.55M` PEAK: `W4 = 145.84 t/s`** (`+1.41 t/s` vs `P0044` `144.43`!), **NEW ALL-TIME `p50 = 29.83 ms`** (`W2 = 29.36 ms`, `W5 = 29.78 ms`, `p95 = 37.72 ms`), steady `97.16 t/s` (`+0.75 t/s`), cold KV `1.77 ms/10L` (`90.3%` slab), **`5/5` EXACT HIT**!
+- **Result 3 — `33.55M` `100% LOSSLESS IMMA` (`n_batch=8`, `100%` Bit-Exact `5,965 B` stream!):**
+  - **NEW ALL-TIME `100% LOSSLESS` `33.55M` RECORD: `65.58 t/s` steady (`W2 = 82.66 t/s`!! `W4 = 76.39 t/s`!!)**, **`p50 = 51.79 ms` (`W2 p95 = 57.48 ms`!)**, `95.4%` slab (`2.16 ms/10L`), **`5/5` EXACT HIT**!
+- **Archives:** All Stage 9G logs and verbatim streams archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9g_archive.tar.gz` (extracted in `stage9g/`).
