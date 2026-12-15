@@ -604,3 +604,21 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`F7` (`LI_HIER=16:4096:0.15` + `EXPAND=12`):** `Fail-Recency` (`HERON` only, `76.41 t/s`, `p50=31.67 ms`, `p95=61.79 ms`).
 - **Stage 9 Feasibility Probe:** `-ctk/-ctv q2_k` not supported by stock `llama.cpp` FA CLI; `-ctk/-ctv iq4_nl` IS supported.
 - **Archives:** All Stage 8 logs, verbatim streams, and 5-rung auditor output archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage8_archive.tar.gz`.
+
+### E029 — Patch 0040: `qwengine`-Inspired Ampere `L2::256B` `mmq_few` + Coalesced `float4` GDN + `3.5M`-Slab `33.55M` Record (`81.10` Steady / `104.30 t/s` Peak / `29.59 ms` `p50` `5/5` HIT!) + Honest `LI_HIER` vs Exact Two-Hop Boundary (`2026-12-15`)
+- **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`).
+- **Changes (`Patch 0040` — `ggml/src/ggml-cuda/mmq-few.cu`, `ggml/src/ggml-cuda/gated_delta_net.cu`):**
+  1. **`mmq-few.cu`:** On Ampere `SM_80` (`__CUDA_ARCH__ == 800`), switches `cp_async_cg_16<0>` → `cp_async_cg_16<256>` (`cp.async.cg.shared.global.L2::256B`, inspired by `satellitedown/qwengine`).
+  2. **`gated_delta_net.cu`:** Vectorizes `curr_state`, `state`, `keep_rs_t` snapshots, `q_t`, `k_t`, and `g_t` (KDA) loads/stores into coalesced `float4` (`LDG.E.128`/`STG.E.128`) when `rows_per_lane % 4 == 0 && S_v % 4 == 0`, cutting GDN memory instructions `4×` across all 30 GDN layers.
+- **Unit Tests:** `test-backend-ops test -b CUDA0 -o GATED_DELTA_NET -o MUL_MAT_ID` — **`1,518 / 1,518` PASS** (`0` warnings/errors).
+- **Result 1 — `4K n_max=7` Base Decode (`seed_4k_rs_n7.state`, `W5=768`):**
+  - `W2` **`265.41 t/s`** (`p50=17.33 ms`, `p95=18.89 ms`), `W5` `200.59 t/s` (`p50=17.62 ms`, `p95=18.34 ms`), steady `p50 = 17.55 ms` (`p95 = 18.78 ms`, `-0.07 ms` tighter than `E027` `18.85 ms`, confirming A100 HBM2e roofline saturation).
+- **Result 2 — NEW ALL-TIME `33.55M` (`32×` Native!) RECORD (`[3A]`, `3.5M` GPU Slab `LLAMA_QSA_COLD_KV=3670016` ~`69.4 / 80 GiB` + `LI_HIER=16:2048:0.0` + `EXPAND=12`):**
+  - **Steady (`W2–W5`):** **`81.10 t/s`** (`+25.8%` vs `P0038` `64.47`, **`+54.8%` vs `P0037` `52.39`!**), **`ALL (W1–W5)` = `77.16 t/s`**!
+  - **Workloads:** **`W4 = 104.30 t/s`!!** (`p50=30.71 ms`), **`W2 = 97.38 t/s`**, **`W5 = 75.89 t/s` (`p50 = 29.59 ms`!! `p95 = 49.14 ms`!!)**, `W3 = 63.06 t/s`, `W1 = 53.66 t/s` — **`5/5` (100%!) EXACT HIT**, `p50 = 31.09 ms` steady, `p95 = 59.41 ms`, cold KV cut **`2×`** (`20.45 → 10.51 ms/10L`), **`0 B` SSD writes**!
+- **Result 3 — Honest `LI_HIER` vs Exact Boundary on Fable's `31.1M`-Gap Adversarial Two-Hop (`T1..T3`):**
+  - `T1` (`LI_HIER=8:4096:0.15` + `16:8:4`): picked Decoy 1 `ROOK-2214-GAMMA` (`48.72 t/s`, `p50=39.91 ms`).
+  - `T2` (`LI_HIER=8:4096:0.20` + `8`): `Fail-Recency` (`HERON` only, `78.56 t/s`, `p50=29.82 ms`).
+  - `T3` (`LI_HIER=8:8192:0.15` + `16:8:4`): recovered **BOTH `ROOK-2214-DELTA` & `HERON-0455-KILO` verbatim on line 1** (`44.37 t/s`, `p50=39.91 ms`), but bled `Dr. Sato` into its self-generated follow-up quiz (honestly graded `Fail-Confabulate`).
+  - **Honest Spec Sheet Boundary:** Use **Exact Brute-Force Indexer + `EXPAND=8 / 12 / 16:8:4`** for **100% `CLEAN PASS`** on adversarial multi-hop truth (`26.8–29.9 t/s` @ `31.1M` gap, `64.5/81.3 t/s` `5/5` HIT `W1–W5`); use **`LI_HIER=16:2048:0.0` + `3.5M` Slab** for **`81.10 / 104.30 t/s` (`29.59 ms` `p50`) `5/5` HIT** general `33.55M` serving!
+- **Archives:** All Stage 9A logs, verbatim streams, and 5-rung auditor output archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9a_archive.tar.gz`.
