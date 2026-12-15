@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <clocale>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +37,8 @@ struct workload_result {
     int                 n_steps   = 0;
     int                 n_drafted = 0;
     int                 n_accept  = 0;
+    int                 n_tree_hits  = 0;
+    int                 n_tree_bonus = 0;
     double              dec_s     = 0.0;
     std::vector<double> step_ms;
     std::string         generated;
@@ -86,6 +89,13 @@ int main(int argc, char ** argv) {
     const int    w5_toks_override   = (w5_toks_env && atoi(w5_toks_env) > 0) ? atoi(w5_toks_env) : 384;
     const char * stream_env         = getenv("LLAMA_BENCH_STREAM");
     const bool   stream_mode        = stream_env && atoi(stream_env) != 0;
+    const char * tree_env           = getenv("LLAMA_DFLASH2_TREE");
+    const bool   tree_mode          = tree_env && atoi(tree_env) != 0;
+
+    if (tree_mode) {
+        params.n_parallel = 2;
+        params.kv_unified = true;
+    }
 
     const auto output_limits = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
@@ -107,6 +117,9 @@ int main(int argc, char ** argv) {
     if (use_spec) {
         common_params params_dft = common_base_params_to_speculative(params);
         params_dft.warmup = false;
+        if (tree_mode) {
+            params_dft.n_parallel = 1;
+        }
         spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
         params.speculative.draft.ctx_tgt = ctx_tgt;
         params.speculative.draft.ctx_dft = spec_init->context();
@@ -396,7 +409,8 @@ int main(int argc, char ** argv) {
     }
 
     common_sampler_ptr smpl(common_sampler_init(model_tgt, params.sampling));
-    llama_sampler * gpu_greedy_chain = nullptr;
+    llama_sampler * gpu_greedy_chain  = nullptr;
+    llama_sampler * gpu_greedy_chain1 = nullptr;
     {
         const char * gpu_greedy_env = getenv("LLAMA_BENCH_GPU_GREEDY");
         const bool want_gpu_greedy = (gpu_greedy_env == nullptr || atoi(gpu_greedy_env) != 0) &&
@@ -410,7 +424,16 @@ int main(int argc, char ** argv) {
                 llama_sampler_free(gpu_greedy_chain);
                 gpu_greedy_chain = nullptr;
             } else {
-                fprintf(stderr, "[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)\n");
+                if (tree_mode) {
+                    gpu_greedy_chain1 = llama_sampler_chain_init(llama_sampler_chain_default_params());
+                    llama_sampler_chain_add(gpu_greedy_chain1, llama_sampler_init_greedy());
+                    if (!llama_set_sampler(ctx_tgt, 1, gpu_greedy_chain1)) {
+                        llama_sampler_free(gpu_greedy_chain1);
+                        gpu_greedy_chain1 = nullptr;
+                    }
+                }
+                fprintf(stderr, "[bench] GPU backend greedy argmax enabled on ctx_tgt%s (skips 5.8 MB/step logits D2H!)\n",
+                        tree_mode ? " [DUAL-SEQ TREE 2x8=16]" : "");
             }
         }
     }
@@ -666,6 +689,8 @@ int main(int argc, char ** argv) {
         }
 
         llama_tokens draft;
+        llama_seq_id active_seq = 0;
+        llama_seq_id spare_seq  = 1;
         bool has_eos = false;
         const int target_n = wl.n_predict;
         const auto t_dec_start = ggml_time_us();
@@ -675,8 +700,8 @@ int main(int argc, char ** argv) {
             if (spec && draft.empty()) {
                 ckpt.update_pos(
                         prompt_tgt.size(),
-                        llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), seq_id),
-                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), seq_id));
+                        llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), active_seq),
+                        llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), active_seq));
                 if (use_ckpt_dft) {
                     ckpt.update_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
@@ -697,7 +722,7 @@ int main(int argc, char ** argv) {
                 common_speculative_draft(spec);
 
                 if (!draft.empty() && use_ckpt_tgt) {
-                    ckpt.update_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    ckpt.update_tgt(ctx_tgt, active_seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 }
                 if (ctx_dft) {
                     if (use_ckpt_dft) {
@@ -707,10 +732,163 @@ int main(int argc, char ** argv) {
                 }
             }
 
+            // Frontier 3 Part 2: Fixed-[2x8=16] Dual-Seq Tree-Verified DFlash2 (zero extra drafter time, native GDN seq_cp!)
+            if (tree_mode && spec && ctx_dft && gpu_greedy_chain && gpu_greedy_chain1 && draft.size() == 7) {
+                const llama_model * model_dft = llama_get_model(ctx_dft);
+                const float * lattice         = llama_get_embeddings_nextn(ctx_dft);
+                const int32_t top_k           = llama_model_dflash_selector_top_k(model_dft);
+                const int32_t n_embd_dec      = llama_model_n_embd(model_dft);
+
+                // Walk already-computed DFlash2 lattice to pick highest-EV fork slot i* in [1..5] and Branch B!
+                int32_t pred_a = 0;
+                float p_cum = 1.0f;
+                int32_t best_fork = 1;
+                int32_t best_idx2 = 0;
+                float   best_ev   = -1.0f;
+                for (int32_t i = 1; i <= 7; ++i) {
+                    const float * row    = lattice + (size_t) i * n_embd_dec;
+                    const float * scores = row + top_k + (size_t) pred_a * top_k;
+                    int32_t i1 = 0, i2 = (top_k > 1 ? 1 : 0);
+                    if (top_k > 1 && scores[i2] > scores[i1]) std::swap(i1, i2);
+                    for (int32_t k = 2; k < top_k; ++k) {
+                        if (scores[k] > scores[i1]) { i2 = i1; i1 = k; }
+                        else if (scores[k] > scores[i2]) { i2 = k; }
+                    }
+                    float s_max = scores[i1];
+                    float sum_e = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) sum_e += std::exp(scores[k] - s_max);
+                    const float p1 = 1.0f / sum_e;
+                    const float p2 = std::exp(scores[i2] - s_max) / sum_e;
+                    if (i <= 5) {
+                        const float ev = p_cum * p2 * (float) (8 - i);
+                        if (ev > best_ev) {
+                            best_ev   = ev;
+                            best_fork = i;
+                            best_idx2 = i2;
+                        }
+                    }
+                    p_cum *= p1;
+                    pred_a = i1;
+                }
+
+                llama_tokens draft_b(7);
+                for (int32_t j = 0; j < best_fork - 1; ++j) {
+                    draft_b[j] = draft[j];
+                }
+                int32_t pred_b = best_idx2;
+                draft_b[best_fork - 1] = (llama_token) lattice[(size_t) best_fork * n_embd_dec + pred_b];
+                for (int32_t i = best_fork + 1; i <= 7; ++i) {
+                    const float * row    = lattice + (size_t) i * n_embd_dec;
+                    const float * scores = row + top_k + (size_t) pred_b * top_k;
+                    pred_b = (int32_t) std::distance(scores, std::max_element(scores, scores + top_k));
+                    draft_b[i - 1] = (llama_token) row[pred_b];
+                }
+
+                llama_memory_seq_cp(llama_get_memory(ctx_tgt), active_seq, spare_seq, -1, -1);
+
+                const int base_pos = n_past;
+                batch_tgt.clear();
+                batch_tgt.add(id_last, base_pos, active_seq, true);
+                for (int i = 0; i < 7; ++i) {
+                    batch_tgt.add(draft[i], base_pos + 1 + i, active_seq, true);
+                }
+                batch_tgt.add(id_last, base_pos, spare_seq, true);
+                for (int i = 0; i < 7; ++i) {
+                    batch_tgt.add(draft_b[i], base_pos + 1 + i, spare_seq, true);
+                }
+
+                ++wr.n_steps;
+                if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
+                    fprintf(stderr, "[bench] ERROR: target tree decode failed at %s step %d\n", wl.name, wr.n_steps);
+                    return 1;
+                }
+
+                llama_token tok_a[8], tok_b[8];
+                for (int i = 0; i < 8; ++i) {
+                    tok_a[i] = llama_get_sampled_token_ith(ctx_tgt, i);
+                    tok_b[i] = llama_get_sampled_token_ith(ctx_tgt, 8 + i);
+                }
+
+                int n_acc_a = 0;
+                while (n_acc_a < 7 && tok_a[n_acc_a] == draft[n_acc_a]) {
+                    ++n_acc_a;
+                }
+
+                bool use_b = false;
+                int  n_acc_win = n_acc_a;
+                int  win_row0  = 0;
+                llama_tokens ids;
+
+                if (n_acc_a == best_fork - 1 && tok_a[n_acc_a] == draft_b[n_acc_a]) {
+                    int n_acc_b = best_fork;
+                    while (n_acc_b < 7 && tok_b[n_acc_b] == draft_b[n_acc_b]) {
+                        ++n_acc_b;
+                    }
+                    use_b     = true;
+                    n_acc_win = n_acc_b;
+                    win_row0  = 8;
+                    ++wr.n_tree_hits;
+                    wr.n_tree_bonus += (n_acc_b - n_acc_a);
+                    for (int i = 0; i <= n_acc_b; ++i) {
+                        ids.push_back(i < best_fork - 1 ? tok_a[i] : tok_b[i]);
+                    }
+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, -1, -1);
+                    llama_memory_seq_cp(llama_get_memory(ctx_tgt), spare_seq, active_seq, -1, -1);
+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), spare_seq, -1, -1);
+                } else {
+                    for (int i = 0; i <= n_acc_a; ++i) {
+                        ids.push_back(tok_a[i]);
+                    }
+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), spare_seq, -1, -1);
+                }
+
+                // Inject ONLY the winning branch's accepted target feature rows directly into ctx_dft (seq 0)
+                common_batch batch_inj(ctx_dft);
+                for (int i = 0; i <= n_acc_win; ++i) {
+                    const llama_pos p = base_pos + i;
+                    const llama_pos pos_arr[4] = { p, p, p, 0 };
+                    batch_inj.add_embd_row(win_row0 + i, pos_arr, seq_id, false);
+                }
+                if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inj.get()) != 0) {
+                    fprintf(stderr, "[bench] ERROR: ctx_dft tree inject failed\n");
+                    return 1;
+                }
+
+                common_speculative_accept(spec, seq_id, (uint16_t) n_acc_win);
+                n_past        = base_pos + 1 + n_acc_win;
+                wr.n_drafted += 7;
+                wr.n_accept  += n_acc_win;
+                wr.n_predict += (int) ids.size();
+
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    prompt_tgt.push_back(id_last);
+                    id_last = ids[i];
+                    if (llama_vocab_is_eog(vocab, id_last)) {
+                        has_eos = true;
+                        break;
+                    }
+                    std::string piece = common_token_to_piece(ctx_tgt, id_last);
+                    wr.generated += piece;
+                    if (stream_mode) {
+                        fwrite(piece.data(), 1, piece.size(), stdout);
+                        fflush(stdout);
+                    }
+                }
+
+                draft.clear();
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, n_past, -1);
+                wr.step_ms.push_back((ggml_time_us() - t_step0) / 1e3);
+                (void) use_b;
+                if ((target_n >= 0 && wr.n_predict >= target_n) || has_eos) {
+                    break;
+                }
+                continue;
+            }
+
             batch_tgt.clear();
-            batch_tgt.add(id_last, n_past++, seq_id, true);
+            batch_tgt.add(id_last, n_past++, active_seq, true);
             for (size_t i = 0; i < draft.size(); ++i) {
-                batch_tgt.add(draft[i], n_past + (llama_pos) i, seq_id, true);
+                batch_tgt.add(draft[i], n_past + (llama_pos) i, active_seq, true);
             }
             ++wr.n_steps;
             if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get()) != 0) {
@@ -733,8 +911,8 @@ int main(int argc, char ** argv) {
 
             if (use_ckpt_tgt && ids.size() - 1 < n_draft) {
                 draft = std::move(ids);
-                GGML_ASSERT(ckpt.load_tgt(ctx_tgt, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, ckpt.pos_max + 1, -1);
+                GGML_ASSERT(ckpt.load_tgt(ctx_tgt, active_seq, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, ckpt.pos_max + 1, -1);
                 if (ctx_dft) {
                     GGML_ASSERT(ckpt.load_dft(ctx_dft, seq_id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                     llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, ckpt.pos_max + 1, -1);
@@ -769,7 +947,7 @@ int main(int argc, char ** argv) {
             }
 
             draft.clear();
-            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, n_past, -1);
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, n_past, -1);
             if (ctx_dft) {
                 llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, n_past, -1);
             }
@@ -778,6 +956,18 @@ int main(int argc, char ** argv) {
             if ((target_n >= 0 && wr.n_predict >= target_n) || has_eos) {
                 break;
             }
+        }
+
+        // Normalize back to seq_id=0 after tree mode so next workload's prefill & spec stay on seq 0!
+        if (tree_mode && active_seq != seq_id) {
+            llama_memory_seq_cp(llama_get_memory(ctx_tgt), active_seq, seq_id, -1, -1);
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, -1, -1);
+            active_seq = seq_id;
+            spare_seq  = 1;
+        }
+
+        if (tree_mode) {
+            fprintf(stderr, "[TREE] %-20s tree_rescues=%d bonus_toks=+%d\n", wr.name.c_str(), wr.n_tree_hits, wr.n_tree_bonus);
         }
 
         // Flush final non-EOG id_last into KV before starting next multi-turn workload
@@ -885,6 +1075,10 @@ int main(int argc, char ** argv) {
     if (gpu_greedy_chain) {
         llama_set_sampler(ctx_tgt, seq_id, nullptr);
         llama_sampler_free(gpu_greedy_chain);
+    }
+    if (gpu_greedy_chain1) {
+        llama_set_sampler(ctx_tgt, 1, nullptr);
+        llama_sampler_free(gpu_greedy_chain1);
     }
     llama_backend_free();
     return 0;

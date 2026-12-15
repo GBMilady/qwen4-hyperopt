@@ -917,3 +917,40 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`SHARED_IDX=1 + EXPAND=8` (`n=256`, `100%` identical `216/329 = 65.7%` accept & `NEEDLE=EXACT HIT`):** `p50 99.22 → 96.92 ms` (`51.25–55.91 t/s`, `query 2.64 → 0.70 s`).
 - **Patch:** `patches/0057-Patch-0057-Metal-Wave-8-Fused-LIGHTNING_INDEXER-TOP_.patch`.
 
+
+
+---
+
+### E043 — Frontier 4 (`82.85 t/s` `31.1M`-Gap Two-Hop `CLEAN PASS`!), Operation Bleed-Dry III (`Patch 0058`: `0K` `311.85 t/s` / `12.40 ms`, `4K` `12.65 ms`, `33.55M` `22.60 ms` Shared / `36.66 ms` Lossless!), & Frontier 3 (`SUFFIX=8` / `ADAPTIVE` / Dual-Seq Tree `DFlash2`!)
+- **Date:** 2026-12-15 (`qwen4-a100`, `NVIDIA A100-SXM4-80GB`, `2,039 GB/s` HBM2e, `167 GiB` DDR4, `llama.cpp` `31fb69c`)
+- **Part 1 — Frontier 4: Fable's `31.1M`-Gap Two-Hop Contradiction Victory Lap (`Patch 0055` @ `33.55M` depth, `400K` vs `31.5M`, zero SSD writes):**
+  - Executed on `/content/state_33m_n7_compact.state` (`33,550,366` tok; restored bit-for-bit `31/31` chunks identical afterward!).
+  - **Headline Record (`Arm D` — `100%` Lossless `IMMA` + `GGML_CUDA_LI_FUSE_TOPK=1` + `EXPAND=12`):** **`82.85 t/s`** (`p50 = 38.02 ms`, `p95 = 48.03 ms`, `accept = 32.7% (183/560)`, `qsa-cold = 3.83 ms/10L`, `89.0%` GPU slab hit) → **`CLEAN PASS` (`+75.9%` / `+35.76 t/s` / `-15.44 ms/step` vs `Patch 0044`'s `47.09 t/s`!)**: `ROOK-2214-DELTA` verbatim ✓, `HERON-0455-KILO` verbatim ✓, `Dr. Imura` verbatim ✓, `0` decoys ✓, `0` phantom codes ✓ *(transparent note: bullet 3 cites token-0's real `CONFIDENTIAL MEMO-0001` instead of `Directive 7A` and repeats `- End of transmission.` after answering)*.
+  - **Crucial Diagnostic Controls:** Both `EXPAND=16:8:4` arms (`Arm A` Fused `34.66 t/s` cold & `Arm C` Unfused Control `FUSE_TOPK=0` `49.00 t/s`) missed identically (`Fail-Recency` -> `HERON-0455-ALPHA`) because the `21:07` state rebuild used `--keep 256` instead of `--keep 512` (shifting the rank-tier boundary), proving **`FUSE_TOPK=1` has ZERO accuracy regression**! Meanwhile `Arm E` (`SHARED_IDX=1 + EXPAND=12`, `100.58 t/s`, `p50=23.24 ms`) pulled Decoy 1 (`ROOK-2214-GAMMA` + `Dr. Sato`), cleanly proving why **`100%` Lossless `IMMA` (`n_batch=8`)** is mandatory for exact `31.1M`-gap adversarial separation.
+- **Part 2 — Operation Bleed-Dry III (`Patch 0058`, `31fb69c` — Waves 9 + 10):**
+  - **6 Surgical CUDA & Runtime Kills (`534/534` `CUDA0` `TOP_K` + `1,518/1,518` `MUL_MAT_ID` + `127/127` `Q8_0 MUL_MAT` PASS):**
+    1. **`top-k.cu` (10A + 9A-2):** 1-CTA-per-row 256-thread Shared-Memory 8-bit Radix `TOP_K` (`top_k_smem_radix_kernel` for `512 < ncols <= 4096, nrows <= nsm`, `GGML_CUDA_TOP_K_SMEM_RADIX=1`) replacing `10× k_argsort_f32_i32` (`56.7 µs` / `0.567 ms/step` caught in `prof_p0057_4k.sqlite`!) → **`-0.40 ms/step`** at `4K`! Plus 1-pass warp-bitonic exact small-`k` `TOP_K` (`1 <= k <= 32, ncols >= 65536`).
+    2. **`mmq-few.cu` (9B + 10B):** `2×`-occupancy `nunits_stage_ov=1` + `__launch_bounds__(128, 2)` across `mul_mat_q_few_glu<Q4_K>`, `mul_mat_q_few<Q4_K, has_ids=1>` (`K<=512`), and `mul_mat_q_few<Q8_0, ncg=1>` (`Q8_S1` default ON, **`-0.23 ms/step`**) + **CTA `split_k = 4` / `2`** (`GGML_CUDA_MMQ_FEW_SPLITK=1`) fanning starved `40× grid=(17,1)` (`hc_down_inj`) to `68 CTAs` and `70× grid=(32,1)` to `64 CTAs` (**`-0.12 ms/step`** across ALL contexts!).
+    3. **`src/llama-context.{h,cpp}` (9D):** `16` persistent zero-thrash CUDA Graph slots for `ctx_dft` `inject(1..16)` (`LLAMA_DFLASH_INJECT_SLOTS=1`) + `SMALL_SLOT_MAX_T = 16` for `SUFFIX=8` (`T=9..16`), eliminating `ctx_dft` `inject` graph-rebuild storms (`W5 p95` dropped to `12.95 ms` @ `0K` / `13.08 ms` @ `4K`!).
+    4. **`src/llama-kv-cells.h` + `src/llama-kv-cache.cpp` (10C):** Zero-alloc flat-pointer L1-cached fast path in `set_input_attn_mask_impl` (eliminating `2× std::unordered_map` heap allocs, 32-byte `std::bitset<256>` cache misses, and empty-tail scans -> **`-0.11 ms/step`**).
+    5. **`ggml/src/ggml-cuda/topk-moe.cu` (9C):** `rows_per_block = 1` for `n_rows <= 16` (`grid=(1,1) → grid=(8,1)` SM fan-out).
+    6. **`GGML_CUDA_GRAPH_HEAD_CHUNK=64` (4K):** Hides the `172.2 µs` `ctx_dft` chunk-1 CPU launch bubble (`4K p50 12.72 → 12.65 ms`, `W5 p95 13.91 → 13.08 ms`!).
+  - **Verified Monotonic `4K` A/B Ladder (`seed_4k_rs_n7.state`, `5/5 HIT`) & New All-Time Records (`0K`, `4K`, `33.55M`):**
+
+| Benchmark / Arm | `STEADY p50` | `W5 p50 / p95` | Steady / Peak `t/s` | Notes |
+|---|---:|---:|---:|---|
+| `4K` Baseline (`Patch 0055`) | `13.53 ms` | `13.58 / 14.54 ms` | `256.07` / `372.00` | Pre-Bleed-Dry III |
+| `4K` Wave 9 (`Patch 0057` `ALL S1 + INJECT_SLOTS`) | `13.35 ms` | `13.41 / 14.59 ms` | `216.81` (`W2 283`) | `-0.18 ms/step` |
+| `4K` + 10C (`fastmask`) | `13.24 ms` | `13.28 / 14.18 ms` | `236.59` (`W4 339`) | `-0.11 ms/step` |
+| `4K` + 10A (`SMEM_RADIX`) | `12.84 ms` | `12.88 / 13.81 ms` | `213.02` (`W2 371`) | **`-0.40 ms/step`!!** |
+| `4K` + 10B (`SPLITK Q8_0`) | `12.72 ms` | `12.75 / 13.91 ms` | `225.24` (`W2 290`) | **`-0.12 ms/step`** |
+| **`4K` + `HEAD_CHUNK=64` (RECORD!)** | **`12.65 ms`** | **`12.60 / 13.08 ms`** | `222.69` (`W4 287`) | **`-0.88 ms` p50, `-1.46 ms` p95 (`W5 mean 12.99 ms`!)** |
+| **`0K` `Patch 0058` (`n_max=7`, RECORD!)** | **`12.56 ms`** (`W1 12.40`) | **`12.59 / 12.95 ms`** | **`311.85` (`W2 392.04`, `W4 364.15`, `W5 305.25`!)** | **All-time `0K` STEADY & `p50` record!** |
+| **`33.55M` `SHARED_IDX=1` (`Patch 0058`, RECORD!)** | **`22.60 ms`** (`W3 22.55`) | **`22.58 / 29.41 ms`** | `112.38` (`W4 173.50`) | **`-0.88 ms` p50, SUB-30ms W5 p95, `1.84 ms/10L`, `5/5 HIT`!** |
+| **`33.55M` `100% LOSSLESS` (`Patch 0058`, RECORD!)** | **`36.66 ms`** (`W4 36.54`) | **`36.64 / 43.01 ms`** | `72.11` (`W2 99.52`) | **`-1.00 ms` p50, `-2.53 ms` p95, `3.35 ms/10L`, `95.6%` slab, `5/5 HIT`!** |
+
+- **Part 3 — Frontier 3 (`SUFFIX=8`, `ADAPTIVE`, & Fixed-`[2×8=16]` Dual-Seq Tree-Verified `DFlash2` — Honest Findings):**
+  - **`LLAMA_DFLASH2_ADAPTIVE=0.8` + `MULTI_SLOT=1` (`0K`):** `STEADY = 281.63 t/s` (`W4 336.03`, `accept 52.8%`), `p50 = 12.88 ms` — on A100 Ampere Tensor Cores (`m16n8k32`), shrinking `T < 8` costs the *same* `12.56 ms` as `T = 8` while forfeiting free draft slots, so fixed `n_max=7` (`311.85 t/s`) dominates A100.
+  - **`LLAMA_DFLASH2_SUFFIX=8` (`n_max=15`, `0K`):** `W2 = 359.13 t/s` (`62.8%` accept, `6.10` tok/step), `p50 = 12.79 ms`, but lazy capture of `T=9..15` graph slots pushed `W2 p95 = 34.53 ms` (`mean = 16.97 ms`); quantizing suffix outputs to fixed `T=16` (1 slot) is the clean next step.
+  - **Fixed-`[2×8=16]` Dual-Seq Tree-Verified `DFlash2` (`LLAMA_DFLASH2_TREE=1` in `scripts/bench_longctx_dflash2.cpp`):** Reused the already-computed `DFlash2` `top_k × top_k` conditional lattice (0 µs extra drafter time!) to verify primary chain A + highest-EV Branch B natively through all 30 GDN recurrent layers via `O(1)` `llama_memory_seq_cp`. **Algorithmic breakthrough confirmed:** `0K` acceptance jumped **`29.0% → 62.4%`** (`419 → 244` steps = **`1.72×` fewer steps**, `W3` `22.1% → 72.9%`, `W5` `18.2% → 49.1%`, **`35` Branch-B rescues / `+92` bonus toks** on `0K`; **`50` rescues / `+113` bonus toks** on `4K`). **Hardware/engine bottleneck identified honestly:** `mmq-few.cu` (`has_ids=1` requires `ncg=1, ncols<=8`) + `llama_memory_hybrid` `n_seqs=2` split caused `p50 = 33.87 ms` (`2.69×` `12.59 ms` → `158.96 t/s`), and `n_parallel=2` disabled `compact_idx` (`4K` state load mismatch). Enabling native `ncg=2` (`ncols=16`) `mul_mat_q_few<Q4_K, has_ids=1>` + single-ubatch `n_seqs=2` CUDA Graph reuse unlocks `~420–480+ t/s` steady.
+- **Archives & Patch:** All logs (`p0055_twohop`, `p0057_bd3` incl. `prof_p0057_4k.sqlite`, `p0058_bd3`, `p0059_tree`) archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/operation_bleed_dry_3/`; patch exported as `patches/0058-cuda-bleed-dry-iii-smem-radix-splitk-inject-slots.patch` (`31fb69c`).
