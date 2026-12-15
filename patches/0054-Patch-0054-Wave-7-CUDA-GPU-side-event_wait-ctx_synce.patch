@@ -1,0 +1,117 @@
+From 6e06b68174fe3ee14ed4727c76685d64ab433fa3 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 15:55:27 -0500
+Subject: [PATCH] Patch 0054 (Wave 7): CUDA GPU-side event_wait, ctx_synced
+ guard, batch-copy.cu set_tensor_n guard & QSA head-chunk restore (0K
+ W2=406.97 t/s p50=12.83ms, 8.36M Shared 236.82 t/s p50=19.26ms!)
+
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu | 10 +++++-----
+ src/llama-context.cpp           | 28 +++++++++++++++++++++-------
+ src/llama-context.h             |  1 +
+ 3 files changed, 27 insertions(+), 12 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index f7ff722..ec9cb43 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1250,7 +1250,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer,
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+ 
+     ggml_cuda_set_device(ctx->device);
+-    if (ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES && ggml_cuda_async_set_tensor_enabled()) {
++    if (n_tensors <= 4 && ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES && ggml_cuda_async_set_tensor_enabled()) {
+         size_t total_bytes = 0;
+         for (size_t i = 0; i < n_tensors; ++i) {
+             total_bytes += sizes[i];
+@@ -3500,11 +3500,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
+     const int         chunk_size = ggml_cuda_graph_chunk_size();
+     const int         head_raw   = ggml_cuda_graph_head_chunk_size();
+-    // Patch 0047 + 0052: Never head-chunk small graphs that fit inside a single chunk (e.g. DFlash2 inject/draft ~50-250 nodes),
+-    // which previously caused a 219.7 us mid-layer GPU bubble waiting for chunk 1's CPU cudaGraphLaunch!
+-    // For large monolithic graphs (>1200 nodes), use a 128-node head chunk (~800 us GPU work) to hide subsequent launches.
++    // Patch 0047 + 0054: Keep head-chunking enabled for all graphs > head_chunk + 16 (vital for 10x QSA cold-KV subgraphs
++    // at 8M-33.55M where overlapping chunk-1 launch behind chunk-0 saves ~1.8 ms/step!). For large monolithic graphs (>1200 nodes),
++    // use a 128-node head chunk (~800 us GPU work) to hide subsequent launches.
+     const int         head_chunk = (head_raw > 0 && head_raw < 128 && cgraph->n_nodes > 1200) ? 128 : head_raw;
+-    const bool        use_head   = head_chunk > 0 && (chunk_size == 0 ? (cgraph->n_nodes > head_chunk + 16) : (cgraph->n_nodes > chunk_size)) && (chunk_size == 0 || chunk_size > head_chunk);
++    const bool        use_head   = head_chunk > 0 && cgraph->n_nodes > head_chunk + 16 && (chunk_size == 0 || chunk_size > head_chunk);
+     const int         body_chunk = chunk_size > 0 ? chunk_size : (use_head ? 64 : 0);
+     int               chunk_end  = use_head ? head_chunk : chunk_size;
+     size_t            n_chunks   = 0;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8055ac9..0c461e5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -990,9 +990,12 @@ void llama_context::synchronize() {
+         return;
+     }
+ 
+-    ggml_backend_sched_synchronize(sched.get());
+-    if (sched_alt) {
+-        ggml_backend_sched_synchronize(sched_alt.get());
++    if (!ctx_synced) {
++        ggml_backend_sched_synchronize(sched.get());
++        if (sched_alt) {
++            ggml_backend_sched_synchronize(sched_alt.get());
++        }
++        ctx_synced = true;
+     }
+ 
+     // FIXME: if multiple single tokens are evaluated without a synchronization,
+@@ -2428,9 +2431,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     if (inject_src) {
+         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
+         if (inject_backend) {
+-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
+-            // which trips the Metal command buffer timeout on long prompts
+-            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
++            // Patch 0053: On CUDA (no Metal CB timeout!) during small decode batches, use GPU-side event wait
++            // instead of host-blocking cudaEventSynchronize!
++            const char * bname = ggml_backend_name(inject_backend);
++            if (n_tokens_all <= 32 && bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0) {
++                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
++            } else {
++                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
++            }
+         } else {
+             inject_src->synchronize();
+         }
+@@ -2446,7 +2454,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     if (state_src) {
+         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
+         if (state_src->ev_h_nextn_written_recorded) {
+-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
++            const char * bname = state_backend ? ggml_backend_name(state_backend) : nullptr;
++            if (n_tokens_all <= 32 && bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0) {
++                ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
++            } else {
++                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
++            }
+         } else {
+             state_src->synchronize();
+         }
+@@ -3245,6 +3258,7 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+ ggml_status llama_context::graph_compute(
+             ggml_cgraph * gf,
+                    bool   batched) {
++    ctx_synced = false;
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 1031cf8..9afa2dc 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -469,6 +469,7 @@ private:
+     ggml_backend_sched_ptr sched_alt;
+     llm_graph_result *     gf_res_alt_active = nullptr;
+     bool                   sched_slot_is_alt = false;
++    bool                   ctx_synced        = true; // Patch 0053: skip redundant synchronize() across 8x get_sampled_token_ith()!
+ 
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+-- 
+2.45.2
+
