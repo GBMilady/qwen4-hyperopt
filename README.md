@@ -49,14 +49,14 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | **LIVE 8M (`8,388,126`!) YaRN 3-Tier Boundary (`8×` native!)** | — | `0.99 t/s` (cloud PD-Std IOPS wall) | `256K` HBM + `52G` DDR4 + `85G` NVMe | Zero crash/OOM (`114.6 GB` loaded); pins `6M` as 40GB/83GB RAM ceiling! |
 | **2M–4.19M 100% Unique High-Entropy (`Patch 0035`, 1,688 real files)** | **`~3,115 t/s`** (chunked) | **`192.25` / `208.70 t/s`** (`221.7` peak!) @ `2M` · **`147.81` / `140.72 t/s`** (`210.4` peak!) @ `4.19M` | `512K` HBM + `26.7–53.4G` DDR4 | **`86.7%–87.8%` CLOCK slab hit** — faster than tiled filler, `0 B` SSD! |
 
-### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-80GB` · `2.0 TB/s` HBM2e · `167 GiB` DDR4, `Patches 0001..0045`, `0 B` SSD Wear)
+### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-80GB` · `2.0 TB/s` HBM2e · `167 GiB` DDR4, `Patches 0001..0046`, `0 B` SSD Wear)
 
 | Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Decode Speed (Steady / Peak) | `p50 ms/step` | KV Residency (`0 B` SSD!) | Recall & Honest Audit Verification |
 |---|---|---:|---|---|
 | **2.10M 100% Native HBM2e (`n_max=5` / `n_max=7` `W5=768`)** | **`169.62` (`242.69` W4!)** `n5` · **`186.14 t/s` (`+21.2%`, `213.8` W2 / `180.4` W5!)** `n7` | `18.04` / `20.21 ms` | **100% HBM2e** (zero splits!) | **`5/5` (100%!) HIT** (`W3_STRICT`), full `block_size=8` win! |
 | **6.29M (`6,290,977`, `6×` native)** | **`116.06` (`146.2` W4)** lossless · **`120.64` (`166.1` W2)** shared | `26.47` / `24.14 ms` | `2M` HBM + `63.8G` DDR4 | **`10/10` (100%!) HIT**, `3.79 / 2.65 ms/10L` cold DMA |
 | **8.39M (`8,388,129`, `8×` native)** | **`113.95` (`152.6` W4)** lossless · **`109.54` (`147.0` W4)** shared | `28.87` / `26.01 ms` | `2M` HBM + `85.1G` DDR4 | **`W1 EXACT HIT`**, `4.21 / 2.83 ms/10L` cold DMA |
-| **8.36M `100% UNIQUE` Real Codebase (`1,942` files, `0%` tiled! · `Patch 0045`)** | **`117.15` (`134.61` peak)** `100%` lossless `IMMA` · **`145.56` (`186.69` peak!!)** shared `FP16×2` | **`27.73`** / **`22.14 ms`** (`p95 37.8 / 33.3`) | `3.5M` HBM + `56.5G` DDR4 (**`0` NVMe!**) | Prefilled **`5,469 t/s`**; **`84.3%` GPU slab** on unique code; verbatim `8.31M` (`ORION`), `4.18M` (`VALKYRIE`), `501K` (`HERON` @ `78.45 t/s`!) recall; Stage 10B pins high-entropy zero-overlap two-hop boundary (`E035–E036`). |
+| **8.36M `100% UNIQUE` Real Codebase (`1,942` files, `0%` tiled! · `Patches 0045–0046`)** | **`117.15` (`134.61` peak)** `100%` lossless `IMMA` · **`145.56` (`186.69` peak!!)** shared `FP16×2` · **`83.96–92.51 t/s`** @ `2×` `k=1024` (`4,096` KV rows!) | **`27.73`** / **`22.14 ms`** (`p95 37.8 / 33.3`) | `3.5M` HBM + `56.5G` DDR4 (**`0` NVMe!**) | Prefilled **`5,469 t/s`**; **`84.3%` GPU slab** on unique code; verbatim `8.31M` (`ORION`), `4.18M` (`VALKYRIE`), `501K` (`HERON`) recall; Stage 10B+10C (`6`-arm sweep to `k=2048` / `S=32` / `CoT`) pins high-entropy indexer-SNR & softmax-dilution wall (`E035–E037`). |
 | **12.58M (`12,582,433`, `12×` native)** | **`89.22` (`107.9` W4)** lossless · **`104.50` (`138.4` W2)** shared | `35.81` / `30.83 ms` | `1.5M` HBM + `127.5G` DDR4 | **`W1 EXACT HIT`**, `4.59 / 3.49 ms/10L` cold DMA |
 | **16.78M (`16,776,737`, `16×` native · `Q8_0 K / Q4_0 V`)** | **`72.39` (`94.7` W2)** lossless · **`76.79` (`111.84` W2!!)** shared | `41.13` / `34.13 ms` | `2M` HBM + `130G` DDR4 | **`10/10` (100%!) HIT** (`Q4_0/Q4_0` ablation also `5/5` HIT!) |
 | **20.97M (`20,971,041`, `20×` native · `Q4_0 K / Q4_0 V`)** | **`51.28` (`70.0` W2)** lossless · **`77.75` (`92.27` W4!!)** shared | `52.91` / **`37.93 ms`** | `2M` HBM + `112.5G` DDR4 (`47.9G` VRAM!) | **`5/5` (100%!) HIT** Shared, **`2.27 ms/10L`** cold DMA, `84.3%` slab! |
@@ -67,7 +67,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0045`)
+## Verified Patch Overlay (`patches/0001..0046`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
@@ -116,6 +116,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0043` | **Opt-In `__dp4a` `Q4_0 × Q8_1` Zero-Shuffle Indexer (`GGML_CUDA_LI_DP4A=1`) + Per-`nrows` `TOP_K` `fast_cap` (`256K` `b1` / `16K` `b>1`)** | **A100-80GB (`534/534` `CUDA0` PASS):** Sub-30ms at `33.55M` (`p50=29.93 ms`, `W2=28.88 ms`, `p95=37.19 ms`, **`W4=125.93 t/s`**, `1.81 ms/10L` `90.1%` slab, `5/5` HIT); `100% LOSSLESS` `59.62` steady (`74.38` W4) & Fable `31.1M` Two-Hop `CLEAN PASS` (`0` decoys/phantoms) (`E032`). |
 | `0044` | **`624 TOPS` Ampere `IMMA` (`m16n8k32`) `Q4_0` `100% LOSSLESS` Indexer + Marlin `LOP3` `FP16×2` (`78 TFLOPS`) `b1` Indexer + Parallel `TOP_K` (`int4` `512`-th `select_wide` + 32-lane warp `window_expand`)** | **A100-80GB (`534/534` `CUDA0` PASS, ZERO `LI_HIER`!):** **`33.55M` PEAK `W4 = 144.43 t/s` (`p50=30.03 ms`, `90.3%` slab, `5/5` HIT!!)**; **`100% LOSSLESS` `65.44 t/s` (`W2 = 82.26`!! `p50=51.87 ms`, `95.4%` slab, `5/5` HIT!!)**; **Fable `31.1M` Two-Hop `CLEAN PASS` RECORD `47.09 t/s` (`p50=53.46 ms`, `p95=55.43 ms`!! `0` decoys, `0` phantoms!)** (`E033`). |
 | `0045` | **4-Slot Bit-Exact Intra-Graph `Q8_1` Activation Cache on `mmq-few.cu` + `mmvq.cu` (`1,518/1,518` `CUDA0` PASS, CUDA-Graph Safe)** | **A100-80GB (`15/15` workloads strictly faster, `100%` bit-exact!):** **`4K W2 = 266.08 t/s`** (`p50 17.63→17.51 ms`, `0` char diffs across `1,586` tok); **`33.55M` ALL-TIME PEAK `W4 = 145.84 t/s` & `p50 = 29.83 ms` (`W2=29.36 ms`, `p95=37.72 ms`)**; **`100% LOSSLESS` `33.55M` RECORD `65.58 t/s` steady (`W2 = 82.66 t/s`!! `p50=51.79 ms`, `5/5` HIT)** (`E034`). |
+| `0046` | **Opt-In Dynamic `LLAMA_QSA_TOP_K_BLOCKS` (`2×–4×` QSA Budget, Zero State Layout Change) + Composable `STRATIFIED+EXPAND` `TOP_K` (`qwen4exp.cpp` + `top-k.cu`)** | **A100-80GB (`534/534` `CUDA0 TOP_K` PASS):** Runs `2×` QSA budget (`k=1024` = `4,096` KV rows) at **`83.96–92.51 t/s`** (`p50=35 ms`) & `4×` (`8,192` KV rows) at **`48.37 t/s`** on `8.36M` unique code; falsifies pure slot-count crowding in high-entropy unique code, discovering OOD softmax dilution at `4×` `k` & domain-shifted `admin / SecurePass123!` confabulation fingerprint (`E037`). |
 
 ---
 
