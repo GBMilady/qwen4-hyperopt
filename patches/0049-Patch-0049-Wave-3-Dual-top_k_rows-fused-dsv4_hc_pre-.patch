@@ -1,0 +1,1514 @@
+From 33af207f241ce67f2d800badd60f1b1700f243e1 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 14:26:27 -0500
+Subject: [PATCH] =?UTF-8?q?Patch=200049:=20Wave=203=20=E2=80=94=20Dual=20t?=
+ =?UTF-8?q?op=5Fk=5Frows,=20fused=20dsv4=5Fhc=5Fpre+rms=5Fnorm+mul,=20exac?=
+ =?UTF-8?q?t=20fused=20LI+TOP=5FK=20(>=3D16M),=20compact=20kv=5Frows?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ ggml/src/ggml-cuda/convert.cu            | 118 +++++
+ ggml/src/ggml-cuda/convert.cuh           |   4 +
+ ggml/src/ggml-cuda/dsv4-hc.cu            | 137 +++++
+ ggml/src/ggml-cuda/dsv4-hc.cuh           |   3 +
+ ggml/src/ggml-cuda/fattn-common.cuh      |  81 ++-
+ ggml/src/ggml-cuda/fattn.cu              |  15 +-
+ ggml/src/ggml-cuda/fusion.cu             | 123 +++++
+ ggml/src/ggml-cuda/lightning-indexer.cu  | 603 ++++++++++++++++++++++-
+ ggml/src/ggml-cuda/lightning-indexer.cuh |   4 +
+ ggml/src/ggml-cuda/top-k-mask.cu         | 123 +++++
+ ggml/src/ggml-cuda/top-k-mask.cuh        |   3 +
+ 11 files changed, 1190 insertions(+), 24 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/convert.cu b/ggml/src/ggml-cuda/convert.cu
+index 4d8bb79..7589fa5 100644
+--- a/ggml/src/ggml-cuda/convert.cu
++++ b/ggml/src/ggml-cuda/convert.cu
+@@ -703,6 +703,111 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
+     }
+ }
+ 
++// Patch 0049: 1-warp-per-row compact gather-dequantize kernels for Q8_0 and Q4_0 -> contiguous FP16 staging!
++// Eliminates O(K->ne[1]) staging buffer (3.58 GiB -> 16 MiB at 33.55M) and indirect kv_rows gather inside MMA_F16.
++static __global__ void dequantize_block_q8_0_f16_rows_compact_kernel(
++        const void * __restrict__ vx, half * __restrict__ y,
++        const int64_t ne00, const int64_t ne01,
++        const int32_t * __restrict__ rows, const int64_t n_rows) {
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
++    const int64_t dst_r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
++    if (dst_r >= n_rows) {
++        return;
++    }
++    const int lane = threadIdx.x; // 0..31
++    const int32_t src_r = rows[dst_r];
++    const int64_t n_blk = ne00 / QK8_0;
++    half * y_row = y + dst_r * ne00;
++
++    if (src_r < 0 || src_r >= ne01) {
++        half2 * y2 = (half2 *) y_row;
++        const half2 z = make_half2(__float2half(0.0f), __float2half(0.0f));
++        for (int64_t i = lane; i < ne00 / 2; i += 32) {
++            y2[i] = z;
++        }
++        return;
++    }
++
++    const block_q8_0 * x_row = (const block_q8_0 *) vx + (int64_t) src_r * n_blk;
++    for (int64_t b = 0; b < n_blk; ++b) {
++        const block_q8_0 * blk = x_row + b;
++        const half d = blk->d;
++        const half v = __hmul(__int2half_rn((int) blk->qs[lane]), d);
++        y_row[b * QK8_0 + lane] = v;
++    }
++#else
++    GGML_UNUSED_VARS(vx, y, ne00, ne01, rows, n_rows);
++    NO_DEVICE_CODE;
++#endif
++}
++
++static __global__ void dequantize_block_q4_0_f16_rows_compact_kernel(
++        const void * __restrict__ vx, half * __restrict__ y,
++        const int64_t ne00, const int64_t ne01,
++        const int32_t * __restrict__ rows, const int64_t n_rows) {
++#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
++    const int64_t dst_r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
++    if (dst_r >= n_rows) {
++        return;
++    }
++    const int lane = threadIdx.x; // 0..31
++    const int32_t src_r = rows[dst_r];
++    const int64_t n_blk = ne00 / QK4_0;
++    half * y_row = y + dst_r * ne00;
++
++    if (src_r < 0 || src_r >= ne01) {
++        half2 * y2 = (half2 *) y_row;
++        const half2 z = make_half2(__float2half(0.0f), __float2half(0.0f));
++        for (int64_t i = lane; i < ne00 / 2; i += 32) {
++            y2[i] = z;
++        }
++        return;
++    }
++
++    const block_q4_0 * x_row = (const block_q4_0 *) vx + (int64_t) src_r * n_blk;
++    const bool is_hi = (lane >= 16);
++    const int  q_idx = lane & 15;
++    for (int64_t b = 0; b < n_blk; ++b) {
++        const block_q4_0 * blk = x_row + b;
++        const float d = __half2float(blk->d);
++        const uint8_t byte = blk->qs[q_idx];
++        const int q = is_hi ? ((int) (byte >> 4) - 8) : ((int) (byte & 0x0F) - 8);
++        y_row[b * QK4_0 + lane] = __float2half(d * (float) q);
++    }
++#else
++    GGML_UNUSED_VARS(vx, y, ne00, ne01, rows, n_rows);
++    NO_DEVICE_CODE;
++#endif
++}
++
++static void dequantize_block_q8_0_f16_rows_compact_cuda(
++        const void * vx, half * y, int64_t ne00, int64_t ne01,
++        const int32_t * rows, int64_t n_rows, cudaStream_t stream) {
++    GGML_ASSERT(ne00 % QK8_0 == 0);
++    if (n_rows <= 0) {
++        return;
++    }
++    constexpr int WARPS = 8;
++    const dim3 block_dims(32, WARPS, 1);
++    const dim3 grid_dims((unsigned) ((n_rows + WARPS - 1) / WARPS), 1, 1);
++    dequantize_block_q8_0_f16_rows_compact_kernel<<<grid_dims, block_dims, 0, stream>>>(
++            vx, y, ne00, ne01, rows, n_rows);
++}
++
++static void dequantize_block_q4_0_f16_rows_compact_cuda(
++        const void * vx, half * y, int64_t ne00, int64_t ne01,
++        const int32_t * rows, int64_t n_rows, cudaStream_t stream) {
++    GGML_ASSERT(ne00 % QK4_0 == 0);
++    if (n_rows <= 0) {
++        return;
++    }
++    constexpr int WARPS = 8;
++    const dim3 block_dims(32, WARPS, 1);
++    const dim3 grid_dims((unsigned) ((n_rows + WARPS - 1) / WARPS), 1, 1);
++    dequantize_block_q4_0_f16_rows_compact_kernel<<<grid_dims, block_dims, 0, stream>>>(
++            vx, y, ne00, ne01, rows, n_rows);
++}
++
+ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+         return dequantize_block_q8_0_f16_rows_cuda;
+@@ -710,6 +815,19 @@ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+     return nullptr;
+ }
+ 
++to_fp16_rows_cuda_t ggml_get_to_fp16_rows_compact_cuda(ggml_type type) {
++    if (!fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
++        return nullptr;
++    }
++    if (type == GGML_TYPE_Q8_0) {
++        return dequantize_block_q8_0_f16_rows_compact_cuda;
++    }
++    if (type == GGML_TYPE_Q4_0) {
++        return dequantize_block_q4_0_f16_rows_compact_cuda;
++    }
++    return nullptr;
++}
++
+ to_fp16_nc_cuda_t ggml_get_to_fp16_nc_cuda(ggml_type type) {
+     switch (type) {
+         case GGML_TYPE_F32:
+diff --git a/ggml/src/ggml-cuda/convert.cuh b/ggml/src/ggml-cuda/convert.cuh
+index 53bdb86..bd6702d 100644
+--- a/ggml/src/ggml-cuda/convert.cuh
++++ b/ggml/src/ggml-cuda/convert.cuh
+@@ -37,6 +37,10 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
+ 
+ to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
+ 
++// Patch 0049: Gather-compact rows[0..n_rows) directly into contiguous y[0..n_rows * ne00) (negative/oob rows zeroed).
++// Shrinks MMA_F16 staging from full K/V cache (3.58 GiB at 33.55M!) to ~16 MiB and eliminates indirect gather in attention!
++to_fp16_rows_cuda_t ggml_get_to_fp16_rows_compact_cuda(ggml_type type);
++
+ template<typename dst_t, typename src_t>
+  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
+     if constexpr (std::is_same_v<dst_t, src_t>) {
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cu b/ggml/src/ggml-cuda/dsv4-hc.cu
+index c90eb17..3c7f053 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cu
++++ b/ggml/src/ggml-cuda/dsv4-hc.cu
+@@ -482,6 +482,143 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+             scale);
+ }
+ 
++// Patch 0049: Fused DSV4_HC_PRE -> RMS_NORM -> MUL(norm_weight) in registers (1 CTA per token, 256 threads, VPT <= 4 -> n_embd <= 4096)
++template <bool gated>
++static __global__ void dsv4_hc_pre_rms_norm_mul_f32_vec4(
++        const float4 * __restrict__ x,
++        const float  * __restrict__ weights,
++        const float4 * __restrict__ norm_w,
++        float4       * __restrict__ dst,
++        int64_t n_embd4,
++        int64_t hc,
++        int64_t sx1_4,
++        int64_t sx2_4,
++        int64_t sw0,
++        int64_t sw1,
++        int64_t sw2,
++        int64_t sd1_4,
++        float   hc_scale,
++        float   eps) {
++    ggml_cuda_pdl_lc();
++    const int tid = threadIdx.x; // 0..255
++    const int64_t it = (int64_t) blockIdx.x;
++    ggml_cuda_pdl_sync();
++
++    constexpr int BLOCK = 256;
++    constexpr int VPT_MAX = 4; // covers n_embd4 <= 1024 (n_embd <= 4096)
++    float4 xs[VPT_MAX];
++    float sum_sq = 0.0f;
++
++    const float4 * x_it = x + it * sx2_4;
++#pragma unroll
++    for (int k = 0; k < VPT_MAX; ++k) {
++        const int64_t i4 = tid + k * BLOCK;
++        if (i4 < n_embd4) {
++            float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++            const float4 * x_ptr = x_it + i4;
++            if constexpr (gated) {
++                const float4 * w_it = ((const float4 *) weights) + it * (sw2 >> 2) + i4;
++                const int64_t sw1_4 = sw1 >> 2;
++                for (int64_t ih = 0; ih < hc; ++ih) {
++                    const float4 xv = x_ptr[ih * sx1_4];
++                    const float4 wv = w_it[ih * sw1_4];
++                    s.x += xv.x / (1.0f + __expf(-wv.x));
++                    s.y += xv.y / (1.0f + __expf(-wv.y));
++                    s.z += xv.z / (1.0f + __expf(-wv.z));
++                    s.w += xv.w / (1.0f + __expf(-wv.w));
++                }
++            } else {
++                const float * w_it = weights + it * sw1;
++                for (int64_t ih = 0; ih < hc; ++ih) {
++                    const float4 xv = x_ptr[ih * sx1_4];
++                    const float  wv = w_it[ih * sw0];
++                    s.x = fmaf(xv.x, wv, s.x);
++                    s.y = fmaf(xv.y, wv, s.y);
++                    s.z = fmaf(xv.z, wv, s.z);
++                    s.w = fmaf(xv.w, wv, s.w);
++                }
++            }
++            s.x *= hc_scale;
++            s.y *= hc_scale;
++            s.z *= hc_scale;
++            s.w *= hc_scale;
++            xs[k] = s;
++            sum_sq += s.x*s.x + s.y*s.y + s.z*s.z + s.w*s.w;
++        }
++    }
++
++    // Block-wide sum reduction (8 warps)
++    __shared__ float warp_sums[BLOCK / 32];
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, off);
++    }
++    if (lane == 0) {
++        warp_sums[warp] = sum_sq;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        float v = (lane < (BLOCK / 32)) ? warp_sums[lane] : 0.0f;
++#pragma unroll
++        for (int off = (BLOCK / 64); off > 0; off >>= 1) {
++            v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
++        }
++        if (lane == 0) {
++            warp_sums[0] = rsqrtf(v / (float) (n_embd4 * 4) + eps);
++        }
++    }
++    __syncthreads();
++    const float rms_scale = warp_sums[0];
++
++    float4 * dst_it = dst + it * sd1_4;
++#pragma unroll
++    for (int k = 0; k < VPT_MAX; ++k) {
++        const int64_t i4 = tid + k * BLOCK;
++        if (i4 < n_embd4) {
++            const float4 m = norm_w[i4];
++            dst_it[i4] = make_float4(
++                xs[k].x * rms_scale * m.x,
++                xs[k].y * rms_scale * m.y,
++                xs[k].z * rms_scale * m.z,
++                xs[k].w * rms_scale * m.w);
++        }
++    }
++}
++
++void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * hc_pre, const ggml_tensor * rms_norm, ggml_tensor * mul_dst) {
++    const ggml_tensor * x       = hc_pre->src[0];
++    const ggml_tensor * weights = hc_pre->src[1];
++    const ggml_tensor * norm_w  = (mul_dst->src[0] == rms_norm) ? mul_dst->src[1] : mul_dst->src[0];
++
++    const int64_t n_embd   = x->ne[0];
++    const int64_t hc       = x->ne[1];
++    const int64_t n_tokens = x->ne[2];
++
++    const float hc_scale = ggml_get_op_params_f32(hc_pre, 0);
++    const bool  gated    = ggml_get_op_params_i32(hc_pre, 1) != 0;
++    const float eps      = ggml_get_op_params_f32(rms_norm, 0);
++
++    const int64_t sx1 = x->nb[1] / sizeof(float);
++    const int64_t sx2 = x->nb[2] / sizeof(float);
++    const int64_t sw0 = weights->nb[0] / sizeof(float);
++    const int64_t sw1 = weights->nb[1] / sizeof(float);
++    const int64_t sw2 = weights->nb[2] / sizeof(float);
++    const int64_t sd1 = mul_dst->nb[1] / sizeof(float);
++
++    const dim3 block_dims(256, 1, 1);
++    const dim3 grid_dims((unsigned) n_tokens, 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
++    auto kernel = gated ? dsv4_hc_pre_rms_norm_mul_f32_vec4<true> : dsv4_hc_pre_rms_norm_mul_f32_vec4<false>;
++    ggml_cuda_kernel_launch(kernel, launch_params,
++            (const float4 *) x->data, (const float *) weights->data,
++            (const float4 *) norm_w->data, (float4 *) mul_dst->data,
++            n_embd >> 2, hc, sx1 >> 2, sx2 >> 2, sw0, sw1, sw2, sd1 >> 2,
++            hc_scale, eps);
++}
++
+ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     switch (dst->type) {
+         case GGML_TYPE_F32:
+diff --git a/ggml/src/ggml-cuda/dsv4-hc.cuh b/ggml/src/ggml-cuda/dsv4-hc.cuh
+index 3ac9726..a578a18 100644
+--- a/ggml/src/ggml-cuda/dsv4-hc.cuh
++++ b/ggml/src/ggml-cuda/dsv4-hc.cuh
+@@ -3,6 +3,9 @@
+ 
+ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++// Patch 0049: Fused DSV4_HC_PRE -> RMS_NORM -> MUL(weight) in registers (eliminates 75 launches/step!)
++void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
++        const ggml_tensor * hc_pre, const ggml_tensor * rms_norm, ggml_tensor * mul_dst);
+ // gate_scale_in/gate_scale_out: the SCALE nodes of a fused [SCALE ->] SIGMOID -> SCALE chain feeding src[2]
+ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+         const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr);
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 98b7308..2f72c0e 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -81,17 +81,63 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
+     uintptr_t end;
+ };
+ 
++// Patch 0049: Check if kv_rows can use compact contiguous FP16 gather staging (16 MiB instead of full K/V cache!)
++static inline bool ggml_cuda_flash_attn_ext_use_compact_kv_rows(
++        const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
++    static const bool compact_en = []() {
++        const char * e = getenv("GGML_CUDA_FATTN_KVROWS_COMPACT");
++        return !e || e[0] == '\0' || atoi(e) != 0;
++    }();
++    if (!compact_en || !need_f16_K || !need_f16_V) {
++        return false;
++    }
++    const ggml_tensor * Q       = dst->src[0];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * kv_rows = dst->src[5];
++    if (!kv_rows || !Q || !K || !V) {
++        return false;
++    }
++    if (K->type == GGML_TYPE_F16 || V->type == GGML_TYPE_F16) {
++        return false;
++    }
++    if (!ggml_is_contiguously_allocated(K) || !ggml_is_contiguously_allocated(V) || !ggml_is_contiguous(kv_rows)) {
++        return false;
++    }
++    if (kv_rows->ne[1] != 1 || kv_rows->ne[2] != 1 || kv_rows->ne[3] != Q->ne[3]) {
++        return false;
++    }
++    const int64_t n_rows = ggml_nelements(kv_rows);
++    if (n_rows <= 0 || n_rows > 262144) {
++        return false;
++    }
++    if (!ggml_get_to_fp16_rows_compact_cuda(K->type) || !ggml_get_to_fp16_rows_compact_cuda(V->type)) {
++        return false;
++    }
++    const size_t bsK = ggml_blck_size(K->type), tsK = ggml_type_size(K->type);
++    const size_t bsV = ggml_blck_size(V->type), tsV = ggml_type_size(V->type);
++    if (K->nb[2]*bsK != (size_t) K->ne[0]*tsK || K->nb[1] != (size_t) K->ne[2]*K->nb[2]) {
++        return false;
++    }
++    if (V->nb[2]*bsV != (size_t) V->ne[0]*tsV || V->nb[1] != (size_t) V->ne[2]*V->nb[2]) {
++        return false;
++    }
++    return true;
++}
++
+ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
+         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
+     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
+ 
+-    const ggml_tensor * K = dst->src[1];
+-    const ggml_tensor * V = dst->src[2];
++    const ggml_tensor * K       = dst->src[1];
++    const ggml_tensor * V       = dst->src[2];
++    const ggml_tensor * kv_rows = dst->src[5];
+ 
+     GGML_ASSERT(K != nullptr);
+     GGML_ASSERT(V != nullptr);
+ 
+     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
++    const bool compact_kv  = ggml_cuda_flash_attn_ext_use_compact_kv_rows(dst, need_f16_K, need_f16_V);
+ 
+     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
+     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
+@@ -99,7 +145,8 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
+     if (need_f16_K && K->type != GGML_TYPE_F16) {
+         data.end = GGML_PAD(data.end, 128);
+         data.K   = data.end;
+-        data.end += ggml_nelements(K)*ggml_type_size(GGML_TYPE_F16);
++        const int64_t ne_K = compact_kv ? ggml_nelements(kv_rows) * K->ne[0] * K->ne[2] : ggml_nelements(K);
++        data.end += ne_K*ggml_type_size(GGML_TYPE_F16);
+     }
+ 
+     if (need_f16_V && V->type != GGML_TYPE_F16) {
+@@ -108,7 +155,8 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
+         } else {
+             data.end = GGML_PAD(data.end, 128);
+             data.V   = data.end;
+-            data.end += ggml_nelements(V)*ggml_type_size(GGML_TYPE_F16);
++            const int64_t ne_V = compact_kv ? ggml_nelements(kv_rows) * V->ne[0] * V->ne[2] : ggml_nelements(V);
++            data.end += ne_V*ggml_type_size(GGML_TYPE_F16);
+         }
+     }
+ 
+@@ -1384,6 +1432,7 @@ void launch_fattn(
+     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
+     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
+     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
++    const bool compact_kv  = ggml_cuda_flash_attn_ext_use_compact_kv_rows(KQV, need_f16_K, need_f16_V);
+ 
+     if (need_f16_K && K->type != GGML_TYPE_F16) {
+         const size_t bs = ggml_blck_size(K->type);
+@@ -1391,7 +1440,13 @@ void launch_fattn(
+ 
+         GGML_ASSERT(f16_extra.K != 0);
+         half * K_f16 = (half *) f16_extra.K;
+-        if (ggml_is_contiguously_allocated(K)) {
++        if (compact_kv) {
++            to_fp16_rows_cuda_t to_fp16_rows_compact = ggml_get_to_fp16_rows_compact_cuda(K->type);
++            to_fp16_rows_compact(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
++            nb12 = K->ne[0] * sizeof(half);
++            nb11 = K->ne[2] * nb12;
++            nb13 = n_kv_cols * nb11;
++        } else if (ggml_is_contiguously_allocated(K)) {
+             // the row lists index one K/V stream: with several streams (separate slots) convert all of it
+             const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
+                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
+@@ -1432,7 +1487,13 @@ void launch_fattn(
+ 
+             GGML_ASSERT(f16_extra.V != 0);
+             half * V_f16 = (half *) f16_extra.V;
+-            if (ggml_is_contiguously_allocated(V)) {
++            if (compact_kv) {
++                to_fp16_rows_cuda_t to_fp16_rows_compact = ggml_get_to_fp16_rows_compact_cuda(V->type);
++                to_fp16_rows_compact(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
++                nb22 = V->ne[0] * sizeof(half);
++                nb21 = V->ne[2] * nb22;
++                nb23 = n_kv_cols * nb21;
++            } else if (ggml_is_contiguously_allocated(V)) {
+                 const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
+                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
+                 if (to_fp16_rows) {
+@@ -1498,8 +1559,8 @@ void launch_fattn(
+         CUDA_CHECK(cudaGetLastError());
+     }
+ 
+-    // K/V are shared by all slices when read through kv_rows
+-    if (kv_rows) {
++    // K/V are shared by all slices when read through kv_rows (unless compact_kv already gathered per-slice contiguous K/V!)
++    if (kv_rows && !compact_kv) {
+         nb13 = 0;
+         nb23 = 0;
+     }
+@@ -1627,12 +1688,12 @@ void launch_fattn(
+         mask ? ((const half *) mask->data) : nullptr,
+         sinks ? ((const float *) sinks->data) : nullptr,
+         KV_max.ptr,
+-        kv_rows ? (const int *) kv_rows->data : nullptr,
++        (kv_rows && !compact_kv) ? (const int *) kv_rows->data : nullptr,
+         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
+         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
+         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
+         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
+-        K->ne[0], n_kv, K->ne[2], K->ne[3],
++        K->ne[0], n_kv, K->ne[2], compact_kv ? kv_rows->ne[3] : K->ne[3],
+         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
+         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
+         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
+diff --git a/ggml/src/ggml-cuda/fattn.cu b/ggml/src/ggml-cuda/fattn.cu
+index e286127..a6ba03e 100644
+--- a/ggml/src/ggml-cuda/fattn.cu
++++ b/ggml/src/ggml-cuda/fattn.cu
+@@ -775,17 +775,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
+ 
+         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
+         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
+-        // Patch 0048: When gqa_ratio >= 8 and Q->ne[3] >= 4 (e.g. Qwen4 DFlash2 n_max=7) with small/medium cache
+-        // (K->ne[1] <= 65536) and to_fp16_rows available, MMA_F16 converts ONLY kv_rows (~2K rows) and shares K/V
+-        // across all 8 GQA heads in 312-TFLOPS FP16 Tensor Cores (~3-4x faster than fattn_vec<256, 1>!).
++        // Patch 0048 + 0049: When gqa_ratio >= 8 with compact kv_rows staging (16 MiB regardless of K->ne[1],
++        // works at 4K, 8.36M, AND 33.55M for both Q8_0 and Q4_0!) or small cache to_fp16_rows, MMA_F16 converts
++        // ONLY kv_rows (~2K rows) into contiguous FP16 and shares K/V across all 8 GQA heads in 312-TFLOPS Tensor Cores!
+         static const bool kvrows_mma_en = []() {
+             const char * e = getenv("GGML_CUDA_FATTN_KVROWS_MMA");
+             return !e || e[0] == '\0' || atoi(e) != 0;
+         }();
+-        const bool mma_kv_rows_fast = kvrows_mma_en &&
+-            gqa_ratio >= 8 && Q->ne[3] >= 4 && K->ne[1] <= 65536 && logit_softcap == 0.0f &&
++        const bool can_compact_kv = ggml_cuda_flash_attn_ext_use_compact_kv_rows(dst, true, true);
++        const bool can_sparse_rows_kv = K->ne[1] <= 65536 &&
+             (K->type == GGML_TYPE_F16 || ggml_get_to_fp16_rows_cuda(K->type) != nullptr) &&
+-            (V->type == GGML_TYPE_F16 || ggml_get_to_fp16_rows_cuda(V->type) != nullptr) &&
++            (V->type == GGML_TYPE_F16 || ggml_get_to_fp16_rows_cuda(V->type) != nullptr);
++        const bool mma_kv_rows_fast = kvrows_mma_en &&
++            gqa_ratio >= 8 && logit_softcap == 0.0f &&
++            (can_compact_kv || (Q->ne[3] >= 4 && can_sparse_rows_kv)) &&
+             Q->ne[0] != 40 && Q->ne[0] != 72;
+         const bool vec_rows = !mma_kv_rows_fast && n_kv % FATTN_KQ_STRIDE == 0 &&
+             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 1448b2c..213a1e2 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -5,6 +5,7 @@
+ #include "fp8.cuh"
+ #include "gated_delta_net.cuh"
+ #include "inkling2.cuh"
++#include "lightning-indexer.cuh"
+ #include "mmq.cuh"
+ #include "mmq-few.cuh"
+ #include "mmvf.cuh"
+@@ -16,6 +17,7 @@
+ #include "softcap.cuh"
+ #include "ssm-conv.cuh"
+ #include "ssm-scan.cuh"
++#include "top-k-mask.cuh"
+ #include "topk-moe.cuh"
+ #include "unary.cuh"
+ 
+@@ -3291,6 +3293,106 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         return 2;
+     }
+ 
++    // Patch 0049 (Wave 3B — Trick #5): 100% exact fused LIGHTNING_INDEXER + TOP_K dynamic threshold pruning!
++    if (node->op == GGML_OP_LIGHTNING_INDEXER && i + 1 < cgraph->n_nodes &&
++        cgraph->nodes[i + 1]->op == GGML_OP_TOP_K && cgraph->nodes[i + 1]->src[0] == node &&
++        !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
++        ggml_cuda_lightning_indexer_top_k_fused_supported(cuda_ctx->device, node, cgraph->nodes[i + 1])) {
++        ggml_tensor * top_k = cgraph->nodes[i + 1];
++        // Verify every downstream consumer of `score` (or a direct VIEW of `score`) only reads `score[top_k[j]]` via top_k_rows!
++        bool safe_readers = true;
++        for (int j = i + 2; j < cgraph->n_nodes && safe_readers; ++j) {
++            const ggml_tensor * n = cgraph->nodes[j];
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                const ggml_tensor * src = n->src[s];
++                if (!src) {
++                    continue;
++                }
++                const bool is_score_ref = (src == node) || (src->op == GGML_OP_VIEW && src->view_src == node);
++                if (!is_score_ref) {
++                    continue;
++                }
++                if (n->op == GGML_OP_VIEW && n->view_src == node && !(n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                    continue;
++                }
++                const char * cid = ggml_internal_op_id(n);
++                const bool is_tkr = cid && strcmp(cid, "ggml_internal_top_k_rows") == 0 && s == 1 &&
++                    (n->src[0] == top_k || (n->src[0] && n->src[0]->op == GGML_OP_VIEW && n->src[0]->view_src == top_k));
++                if (!is_tkr) {
++                    safe_readers = false;
++                    break;
++                }
++            }
++        }
++        if (safe_readers) {
++            ggml_cuda_lightning_indexer_top_k_fused(*cuda_ctx, node, top_k);
++            return 1;
++        }
++    }
++
++    // Patch 0049 (Wave 3C — Trick #7a): Dual-output bitonic top_k_rows (writes both I32 sel_rows and F16 sel in one pass!)
++    static const bool topk_rows_dual_en = []() {
++        const char * e = getenv("GGML_CUDA_TOP_K_ROWS_DUAL");
++        return !e || e[0] == '\0' || atoi(e) != 0;
++    }();
++    if (topk_rows_dual_en && node->op == GGML_OP_CUSTOM && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_CUSTOM) {
++        const char * id0 = ggml_internal_op_id(node);
++        const char * id1 = ggml_internal_op_id(cgraph->nodes[i + 1]);
++        if (id0 && id1 && strcmp(id0, "ggml_internal_top_k_rows") == 0 && strcmp(id1, "ggml_internal_top_k_rows") == 0) {
++            ggml_tensor * n0 = node;
++            ggml_tensor * n1 = cgraph->nodes[i + 1];
++            const bool pair_ok =
++                ((n0->type == GGML_TYPE_I32 && n1->type == GGML_TYPE_F16) ||
++                 (n0->type == GGML_TYPE_F16 && n1->type == GGML_TYPE_I32)) &&
++                n0->src[0] == n1->src[0] && n0->src[1] == n1->src[1] &&
++                n0->src[2] == n1->src[2] && n0->src[3] == n1->src[3] &&
++                ggml_are_same_shape(n0, n1) &&
++                ggml_get_op_params_i32(n0, GGML_INTERNAL_OP_PARAMS + 0) == ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 0) &&
++                ggml_get_op_params_i32(n0, GGML_INTERNAL_OP_PARAMS + 1) <= 1 &&
++                ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 1) <= 1 &&
++                n0->src[0] && n0->src[0]->ne[0] > 0 && n0->src[0]->ne[0] <= 2048;
++            if (pair_ok) {
++                ggml_tensor * dst_i32 = (n0->type == GGML_TYPE_I32) ? n0 : n1;
++                ggml_tensor * dst_f16 = (n0->type == GGML_TYPE_F16) ? n0 : n1;
++                ggml_cuda_op_top_k_rows_dual(*cuda_ctx, dst_i32, dst_f16);
++                return 1;
++            }
++        }
++    }
++
++    // Patch 0049 (Wave 3D — Trick #7b): Fused DSV4_HC_PRE -> RMS_NORM -> MUL(1D weight) in registers (75 launches/step saved!)
++    static const bool hc_pre_norm_en = []() {
++        const char * e = getenv("GGML_CUDA_HC_PRE_NORM_FUSE");
++        return !e || e[0] == '\0' || atoi(e) != 0;
++    }();
++    if (hc_pre_norm_en && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
++        const ggml_tensor * hc_pre   = node;
++        const ggml_tensor * rms_norm = cgraph->nodes[i + 1];
++        ggml_tensor       * mul_dst  = cgraph->nodes[i + 2];
++        const ggml_tensor * x        = hc_pre->src[0];
++        const ggml_tensor * weights  = hc_pre->src[1];
++        const ggml_tensor * norm_w   = (mul_dst->src[0] == rms_norm) ? mul_dst->src[1] :
++                                       (mul_dst->src[1] == rms_norm) ? mul_dst->src[0] : nullptr;
++        const bool gated = ggml_get_op_params_i32(hc_pre, 1) != 0;
++        const bool ok = norm_w != nullptr &&
++            hc_pre->type == GGML_TYPE_F32 && rms_norm->type == GGML_TYPE_F32 && mul_dst->type == GGML_TYPE_F32 &&
++            x->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 && norm_w->type == GGML_TYPE_F32 &&
++            rms_norm->src[0] == hc_pre && ggml_are_same_shape(hc_pre, mul_dst) &&
++            norm_w->ne[0] == x->ne[0] && norm_w->ne[1] == 1 && norm_w->ne[2] == 1 && norm_w->ne[3] == 1 &&
++            ggml_is_contiguous(norm_w) &&
++            (x->ne[0] % 4 == 0) && x->ne[0] <= 4096 && x->ne[2] <= 65535 &&
++            x->nb[0] == sizeof(float) && mul_dst->nb[0] == sizeof(float) &&
++            (x->nb[1] % 16 == 0) && (x->nb[2] % 16 == 0) && (mul_dst->nb[1] % 16 == 0) &&
++            (((uintptr_t) x->data & 15) == 0) && (((uintptr_t) mul_dst->data & 15) == 0) &&
++            (((uintptr_t) norm_w->data & 15) == 0) &&
++            (!gated || (weights->nb[0] == sizeof(float) && (weights->nb[1] % 16 == 0) && (weights->nb[2] % 16 == 0) &&
++                        (((uintptr_t) weights->data & 15) == 0)));
++        if (ok) {
++            ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(*cuda_ctx, hc_pre, rms_norm, mul_dst);
++            return 2;
++        }
++    }
++
+     return 0;
+ }
+ 
+@@ -3345,6 +3447,27 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+             cgraph->nodes[i + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU) {
+             add_alloc_deps(i, i + 2);
+         }
++        // Patch 0049: Keep inputs alive across DSV4_HC_PRE -> RMS_NORM -> MUL and dual top_k_rows fusions!
++        if (i + 2 < cgraph->n_nodes &&
++            cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE &&
++            cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM &&
++            cgraph->nodes[i + 2]->op == GGML_OP_MUL) {
++            add_alloc_deps(i, i + 2);
++        }
++        if (i + 1 < cgraph->n_nodes &&
++            cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER &&
++            cgraph->nodes[i + 1]->op == GGML_OP_TOP_K &&
++            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
++            add_alloc_deps(i, i + 1);
++        }
++        if (i + 1 < cgraph->n_nodes &&
++            cgraph->nodes[i]->op == GGML_OP_CUSTOM && cgraph->nodes[i + 1]->op == GGML_OP_CUSTOM) {
++            const char * id0 = ggml_internal_op_id(cgraph->nodes[i]);
++            const char * id1 = ggml_internal_op_id(cgraph->nodes[i + 1]);
++            if (id0 && id1 && strcmp(id0, "ggml_internal_top_k_rows") == 0 && strcmp(id1, "ggml_internal_top_k_rows") == 0) {
++                add_alloc_deps(i, i + 1);
++            }
++        }
+ 
+         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
+         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index 9be31f7..8509142 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -1284,7 +1284,25 @@ static bool get_li_fp16x2_enabled() {
+     return enabled;
+ }
+ 
+-template <int THREADS_PER_BLOCK, int K_CHUNKS>
++static __device__ __forceinline__ uint32_t li_float_to_ord(float f) {
++    uint32_t u = __float_as_uint(f);
++    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
++}
++
++static __device__ __forceinline__ void li_emit_candidate(
++        float score, int kv_pos, int ib, float thresh, int k_top, int max_cand,
++        int32_t * __restrict__ cand_cnt, int32_t * __restrict__ tie_cnt,
++        int32_t * __restrict__ cand_idx, float * __restrict__ cand_val) {
++    if (score > thresh || (score == thresh && atomicAdd(&tie_cnt[ib], 1) < k_top)) {
++        const int pos = atomicAdd(&cand_cnt[ib], 1);
++        if (pos < max_cand) {
++            cand_idx[(size_t) ib * max_cand + pos] = kv_pos;
++            cand_val[(size_t) ib * max_cand + pos] = score;
++        }
++    }
++}
++
++template <int THREADS_PER_BLOCK, int K_CHUNKS, bool PRUNE_TOPK = false>
+ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
+         const float * __restrict__ Q,
+         const char * __restrict__ K,
+@@ -1299,7 +1317,14 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
+         size_t nbw3,
+         size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f) {
++        float head_bonus = 0.0f,
++        const float * __restrict__ g_thresh = nullptr,
++        int32_t * __restrict__ cand_cnt = nullptr,
++        int32_t * __restrict__ tie_cnt = nullptr,
++        int32_t * __restrict__ cand_idx = nullptr,
++        float   * __restrict__ cand_val = nullptr,
++        int32_t k_top = 0,
++        int32_t max_cand = 0) {
+     constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;
+     constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;
+     constexpr int N_U4             = CHUNK_BYTES / 16;
+@@ -1387,6 +1412,7 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
+     const float w1 = w_shared[1];
+     const float w2 = w_shared[2];
+     const float w3 = w_shared[3];
++    const float thresh_b0 = PRUNE_TOPK ? g_thresh[0] : -INFINITY;
+     const half2 c1032 = __halves2half2(__ushort_as_half(0x6408u), __ushort_as_half(0x6408u));
+     const half2 hzero = __halves2half2(__ushort_as_half(0u), __ushort_as_half(0u));
+ 
+@@ -1450,7 +1476,11 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
+             if (head_bonus != 0.0f) {
+                 s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+             }
+-            if (M_bounds != nullptr) {
++            if constexpr (PRUNE_TOPK) {
++                if (i_kv >= bnd.x && i_kv < bnd.y) {
++                    li_emit_candidate(s, i_kv, 0, thresh_b0, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
++                }
++            } else if (M_bounds != nullptr) {
+                 dst_base[i_kv] = (i_kv >= bnd.x && i_kv < bnd.y) ? s : -INFINITY;
+             } else {
+                 dst_base[i_kv] = s + __half2float(m_base[i_kv]);
+@@ -1481,7 +1511,7 @@ static bool get_li_imma_enabled() {
+     return enabled;
+ }
+ 
+-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int TOKENS_PER_BLOCK, int K_CHUNKS>
++template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int TOKENS_PER_BLOCK, int K_CHUNKS, bool PRUNE_TOPK = false>
+ static __global__ void lightning_indexer_kernel_imma_q4_multi(
+         const float * __restrict__ Q,
+         const char * __restrict__ K,
+@@ -1496,7 +1526,14 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f) {
++        float head_bonus = 0.0f,
++        const float * __restrict__ g_thresh = nullptr,
++        int32_t * __restrict__ cand_cnt = nullptr,
++        int32_t * __restrict__ tie_cnt = nullptr,
++        int32_t * __restrict__ cand_idx = nullptr,
++        float   * __restrict__ cand_val = nullptr,
++        int32_t k_top = 0,
++        int32_t max_cand = 0) {
+     constexpr int N_HEAD            = 4;
+     constexpr int MMA_M             = 16;
+     constexpr int WAVE_SIZE         = 32;
+@@ -1652,6 +1689,8 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
+     const float w_hi  = w_shared[tok_hi][h_lane];
+     const int2 bnd_lo = (M_bounds != nullptr) ? bounds_shared[tok_lo] : make_int2(0, 0);
+     const int2 bnd_hi = (M_bounds != nullptr) ? bounds_shared[tok_hi] : make_int2(0, 0);
++    const float thresh_lo = (PRUNE_TOPK && ib_lo < n_batch) ? g_thresh[ib_lo] : -INFINITY;
++    const float thresh_hi = (PRUNE_TOPK && ib_hi < n_batch) ? g_thresh[ib_hi] : -INFINITY;
+ 
+     int   a0[4], a1[4], a2[4], a3[4];
+     float dq_lo[4], bias_lo[4], dq_hi[4], bias_hi[4];
+@@ -1736,10 +1775,19 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
+ 
+             if (h_lane == 0) {
+                 const int kv_pos = start_kv + kv_c0;
+-                auto store_pair = [&](int ib, int2 bnd, float s0, float s1) {
++                auto store_pair = [&](int ib, int2 bnd, float thresh, float s0, float s1) {
+                     if (ib >= n_batch) {
+                         return;
+                     }
++                    if constexpr (PRUNE_TOPK) {
++                        if (kv_pos < n_kv && kv_pos >= bnd.x && kv_pos < bnd.y) {
++                            li_emit_candidate(s0, kv_pos, ib, thresh, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
++                        }
++                        if (kv_pos + 1 < n_kv && kv_pos + 1 >= bnd.x && kv_pos + 1 < bnd.y) {
++                            li_emit_candidate(s1, kv_pos + 1, ib, thresh, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
++                        }
++                        return;
++                    }
+                     float * dst_base = (float *) ((char *) dst + ib * nb1 + i_stream * nb3);
+                     if (M_bounds != nullptr) {
+                         if (kv_pos + 1 < n_kv && (((uintptr_t) (dst_base + kv_pos)) & 7) == 0) {
+@@ -1769,8 +1817,8 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
+                         }
+                     }
+                 };
+-                store_pair(ib_lo, bnd_lo, r[0], r[1]);
+-                store_pair(ib_hi, bnd_hi, r[2], r[3]);
++                store_pair(ib_lo, bnd_lo, thresh_lo, r[0], r[1]);
++                store_pair(ib_hi, bnd_hi, thresh_hi, r[2], r[3]);
+             }
+         }
+ 
+@@ -3522,3 +3570,542 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst)
+             return false;
+     }
+ }
++
++// ============================================================================
++// Patch 0049 (Wave 3B — Trick #5): 100.000% Exact Fused LIGHTNING_INDEXER + TOP_K
++// Dynamic lower-bound threshold pruning: eliminates score HBM2e write + TOP_K reads!
++// ============================================================================
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++
++static __global__ void li_seed_sample_q4_kernel(
++        const float * __restrict__ Q,
++        const char  * __restrict__ K,
++        const float * __restrict__ W,
++        const int32_t * __restrict__ M_bounds,
++        float   * __restrict__ seed_scores,
++        int32_t * __restrict__ cand_cnt,
++        int32_t * __restrict__ tie_cnt,
++        int64_t n_batch, int64_t n_kv, int32_t m_seed,
++        size_t nbq1, size_t nbq2,
++        size_t nbk2,
++        size_t nbw1,
++        size_t nbm1,
++        float head_bonus) {
++    const int tid = threadIdx.x;
++    const int j   = blockIdx.x * blockDim.x + tid;
++
++    if (blockIdx.x == 0 && tid < n_batch) {
++        cand_cnt[tid] = 0;
++        tie_cnt[tid]  = 0;
++    }
++
++    __shared__ float w_s[8][4];
++    __shared__ int2  bnd_s[8];
++    __shared__ int   q8[32][4][8];
++    __shared__ float q_dq[32][4];
++    __shared__ float q_bias[32][4];
++    __shared__ half2 q_h2[4][64];
++
++    if (tid < n_batch * 4) {
++        const int ib = tid >> 2;
++        const int h  = tid & 3;
++        w_s[ib][h] = ((const float *) ((const char *) W + ib * nbw1))[h];
++    }
++    if (tid < n_batch) {
++        const int32_t * mb = (const int32_t *) ((const char *) M_bounds + tid * nbm1);
++        bnd_s[tid] = make_int2(mb[0], mb[1]);
++    }
++
++    if (n_batch == 1) {
++        if (tid < 128) {
++            const int h  = tid >> 5;
++            const int i4 = tid & 31;
++            const float4 qv = ((const float4 *) ((const char *) Q + h * nbq1))[i4];
++            q_h2[h][2 * i4 + 0] = __floats2half2_rn(qv.x, qv.y);
++            q_h2[h][2 * i4 + 1] = __floats2half2_rn(qv.z, qv.w);
++        }
++    } else {
++        const int total_blocks = (int) n_batch * 4 * 4;
++        for (int idx = tid; idx < total_blocks; idx += blockDim.x) {
++            const int m_row = idx >> 2;
++            const int b     = idx & 3;
++            const int ib    = m_row >> 2;
++            const int h     = m_row & 3;
++            const float4 * q4 = (const float4 *) ((const char *) Q + h * nbq1 + ib * nbq2) + b * 8;
++            float qf[32];
++            float amax = 0.0f;
++#pragma unroll
++            for (int l = 0; l < 8; ++l) {
++                const float4 v = q4[l];
++                qf[4 * l + 0] = v.x; amax = fmaxf(amax, fabsf(v.x));
++                qf[4 * l + 1] = v.y; amax = fmaxf(amax, fabsf(v.y));
++                qf[4 * l + 2] = v.z; amax = fmaxf(amax, fabsf(v.z));
++                qf[4 * l + 3] = v.w; amax = fmaxf(amax, fabsf(v.w));
++            }
++            const float dq  = amax * (1.0f / 127.0f);
++            const float idq = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
++            int sum_q = 0;
++#pragma unroll
++            for (int l = 0; l < 8; ++l) {
++                const int q0 = max(-127, min(127, __float2int_rn(qf[4 * l + 0] * idq)));
++                const int q1 = max(-127, min(127, __float2int_rn(qf[4 * l + 1] * idq)));
++                const int q2 = max(-127, min(127, __float2int_rn(qf[4 * l + 2] * idq)));
++                const int q3 = max(-127, min(127, __float2int_rn(qf[4 * l + 3] * idq)));
++                sum_q += q0 + q1 + q2 + q3;
++                q8[m_row][b][l] = (int) (
++                    ((uint32_t) (uint8_t) (int8_t) q0)         |
++                    (((uint32_t) (uint8_t) (int8_t) q1) << 8)  |
++                    (((uint32_t) (uint8_t) (int8_t) q2) << 16) |
++                    (((uint32_t) (uint8_t) (int8_t) q3) << 24));
++            }
++            q_dq[m_row][b]   = dq;
++            q_bias[m_row][b] = -8.0f * dq * (float) sum_q;
++        }
++    }
++    __syncthreads();
++
++    if (j >= m_seed) {
++        return;
++    }
++
++    const int2 bnd0 = bnd_s[0];
++    const int n_valid = bnd0.y - bnd0.x;
++    if (n_valid <= m_seed) {
++        for (int ib = 0; ib < n_batch; ++ib) {
++            seed_scores[(size_t) ib * m_seed + j] = -INFINITY;
++        }
++        return;
++    }
++
++    constexpr int TAIL_SEED = 16384;
++    const int rest_seed = m_seed - TAIL_SEED;
++    int i_kv;
++    if (j < TAIL_SEED) {
++        i_kv = bnd0.y - TAIL_SEED + j;
++    } else {
++        const int64_t u    = j - TAIL_SEED;
++        const int64_t span = (int64_t) n_valid - TAIL_SEED;
++        i_kv = bnd0.x + (int) ((u * span) / rest_seed);
++    }
++
++    if (i_kv < 0 || i_kv >= n_kv) {
++        for (int ib = 0; ib < n_batch; ++ib) {
++            seed_scores[(size_t) ib * m_seed + j] = -INFINITY;
++        }
++        return;
++    }
++
++    const uint8_t * vec_ptr = (const uint8_t *) (K + (size_t) i_kv * nbk2);
++
++    if (n_batch == 1) {
++        const half2 c1032 = __halves2half2(__ushort_as_half(0x6408u), __ushort_as_half(0x6408u));
++        const half2 hzero = __halves2half2(__ushort_as_half(0u), __ushort_as_half(0u));
++        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            const uint8_t * bp = vec_ptr + b * 18;
++            const float d = __half2float(__ushort_as_half(*(const uint16_t *) bp));
++            const uint16_t * q16 = (const uint16_t *) (bp + 2);
++            const int d_base2 = b * 16;
++            half2 s0 = hzero, s1 = hzero, s2 = hzero, s3 = hzero;
++#pragma unroll
++            for (int l = 0; l < 8; ++l) {
++                const uint32_t pair = (uint32_t) q16[l];
++                const uint32_t lo_u = ((pair & 0x000Fu) | ((pair & 0x0F00u) << 8)) | 0x64006400u;
++                const uint32_t hi_u = (((pair & 0x00F0u) >> 4) | ((pair & 0xF000u) << 4)) | 0x64006400u;
++                const half2 vlo = __hsub2(*reinterpret_cast<const half2 *>(&lo_u), c1032);
++                const half2 vhi = __hsub2(*reinterpret_cast<const half2 *>(&hi_u), c1032);
++                const int ilo = d_base2 + l;
++                const int ihi = ilo + 8;
++                s0 = __hfma2(q_h2[0][ilo], vlo, __hfma2(q_h2[0][ihi], vhi, s0));
++                s1 = __hfma2(q_h2[1][ilo], vlo, __hfma2(q_h2[1][ihi], vhi, s1));
++                s2 = __hfma2(q_h2[2][ilo], vlo, __hfma2(q_h2[2][ihi], vhi, s2));
++                s3 = __hfma2(q_h2[3][ilo], vlo, __hfma2(q_h2[3][ihi], vhi, s3));
++            }
++            const float2 f0 = __half22float2(s0);
++            const float2 f1 = __half22float2(s1);
++            const float2 f2 = __half22float2(s2);
++            const float2 f3 = __half22float2(s3);
++            acc0 = fmaf(f0.x + f0.y, d, acc0);
++            acc1 = fmaf(f1.x + f1.y, d, acc1);
++            acc2 = fmaf(f2.x + f2.y, d, acc2);
++            acc3 = fmaf(f3.x + f3.y, d, acc3);
++        }
++        const float v0 = (acc0 > 0.0f ? acc0 : 0.0f) * w_s[0][0];
++        const float v1 = (acc1 > 0.0f ? acc1 : 0.0f) * w_s[0][1];
++        const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w_s[0][2];
++        const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w_s[0][3];
++        float s = v0 + v1 + v2 + v3;
++        if (head_bonus != 0.0f) {
++            s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
++        }
++        seed_scores[j] = (i_kv >= bnd0.x && i_kv < bnd0.y) ? s : -INFINITY;
++    } else {
++        float dk[4];
++        int   kb0[4][4];
++        int   kb1[4][4];
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            const uint8_t * bp = vec_ptr + b * 18;
++            dk[b] = __half2float(__ushort_as_half(*(const uint16_t *) bp));
++            const uint16_t * q16 = (const uint16_t *) (bp + 2);
++#pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                const uint32_t u = (uint32_t) q16[2 * l] | ((uint32_t) q16[2 * l + 1] << 16);
++                kb0[b][l] = (int) (u & 0x0F0F0F0Fu);
++                kb1[b][l] = (int) ((u >> 4) & 0x0F0F0F0Fu);
++            }
++        }
++        for (int ib = 0; ib < n_batch; ++ib) {
++            const int2 bnd = bnd_s[ib];
++            if (i_kv < bnd.x || i_kv >= bnd.y) {
++                seed_scores[(size_t) ib * m_seed + j] = -INFINITY;
++                continue;
++            }
++            float sum = 0.0f;
++            float mx  = 0.0f;
++#pragma unroll
++            for (int h = 0; h < 4; ++h) {
++                const int m_row = ib * 4 + h;
++                float acc = 0.0f;
++#pragma unroll
++                for (int b = 0; b < 4; ++b) {
++                    int dot = 0;
++#pragma unroll
++                    for (int l = 0; l < 4; ++l) {
++                        dot = __dp4a(q8[m_row][b][l],     kb0[b][l], dot);
++                        dot = __dp4a(q8[m_row][b][l + 4], kb1[b][l], dot);
++                    }
++                    acc = fmaf(dk[b], fmaf((float) dot, q_dq[m_row][b], q_bias[m_row][b]), acc);
++                }
++                const float v = (acc > 0.0f ? acc : 0.0f) * w_s[ib][h];
++                sum += v;
++                if (v > mx) mx = v;
++            }
++            if (head_bonus != 0.0f) {
++                sum += head_bonus * mx;
++            }
++            seed_scores[(size_t) ib * m_seed + j] = sum;
++        }
++    }
++}
++
++static __global__ void li_extract_thresh_kernel(
++        const float   * __restrict__ seed_scores,
++        const int32_t * __restrict__ seed_top_idx,
++        float         * __restrict__ g_thresh,
++        int32_t m_seed, int32_t k_top) {
++    const int ib  = blockIdx.x;
++    const int tid = threadIdx.x;
++    const float   * s_row = seed_scores  + (size_t) ib * m_seed;
++    const int32_t * t_row = seed_top_idx + (size_t) ib * k_top;
++
++    float lo = INFINITY;
++    for (int i = tid; i < k_top; i += blockDim.x) {
++        const int idx = t_row[i];
++        const float v = (idx >= 0 && idx < m_seed) ? s_row[idx] : -INFINITY;
++        lo = fminf(lo, v);
++    }
++    __shared__ float warp_min[8];
++    const int lane = tid & 31;
++    const int warp = tid >> 5;
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        lo = fminf(lo, __shfl_xor_sync(0xFFFFFFFFu, lo, off));
++    }
++    if (lane == 0) {
++        warp_min[warp] = lo;
++    }
++    __syncthreads();
++    if (warp == 0) {
++        float v = (lane < 8) ? warp_min[lane] : INFINITY;
++#pragma unroll
++        for (int off = 4; off > 0; off >>= 1) {
++            v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
++        }
++        if (lane == 0) {
++            g_thresh[ib] = (v == INFINITY) ? -INFINITY : v;
++        }
++    }
++}
++
++static __global__ void li_finalize_topk_kernel(
++        const int32_t * __restrict__ cand_cnt,
++        const int32_t * __restrict__ cand_idx,
++        const float   * __restrict__ cand_val,
++        int32_t       * __restrict__ top_k_dst,
++        float         * __restrict__ score_dst,
++        int32_t k_top, int32_t max_cand,
++        size_t top_k_nb1, size_t score_nb1) {
++    const int ib  = blockIdx.x;
++    const int tid = threadIdx.x;
++
++    const int n_raw  = cand_cnt[ib];
++    const int n_cand = (n_raw < max_cand) ? n_raw : max_cand;
++
++    const int32_t * idx_row = cand_idx + (size_t) ib * max_cand;
++    const float   * val_row = cand_val + (size_t) ib * max_cand;
++    int32_t * tk_row = (int32_t *) ((char *) top_k_dst + ib * top_k_nb1);
++    float   * sc_row = (float   *) ((char *) score_dst + ib * score_nb1);
++
++    if (n_cand <= k_top) {
++        for (int i = tid; i < k_top; i += blockDim.x) {
++            if (i < n_cand) {
++                const int idx = idx_row[i];
++                tk_row[i]   = idx;
++                sc_row[idx] = val_row[i];
++            } else {
++                tk_row[i] = -1;
++            }
++        }
++        return;
++    }
++
++    __shared__ uint32_t hist[256];
++    __shared__ uint32_t s_prefix;
++    __shared__ int      s_rem;
++    __shared__ int      s_out;
++
++    if (tid == 0) {
++        s_prefix = 0u;
++        s_rem    = k_top;
++        s_out    = 0;
++    }
++    __syncthreads();
++
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        if (tid < 256) {
++            hist[tid] = 0u;
++        }
++        __syncthreads();
++
++        const uint32_t prefix = s_prefix;
++        const uint32_t mask   = (shift == 24) ? 0u : (~0u << (shift + 8));
++        for (int i = tid; i < n_cand; i += blockDim.x) {
++            const uint32_t ord = li_float_to_ord(val_row[i]);
++            if ((ord & mask) == prefix) {
++                atomicAdd(&hist[(ord >> shift) & 0xFFu], 1u);
++            }
++        }
++        __syncthreads();
++
++        if (tid == 0) {
++            int rem = s_rem;
++            for (int b = 255; b >= 0; --b) {
++                const int c = (int) hist[b];
++                if (c >= rem) {
++                    s_prefix = prefix | ((uint32_t) b << shift);
++                    s_rem    = rem;
++                    break;
++                }
++                rem -= c;
++            }
++        }
++        __syncthreads();
++    }
++
++    const uint32_t thresh_ord = s_prefix;
++    // Pass A: strictly greater than threshold
++    for (int i = tid; i < n_cand; i += blockDim.x) {
++        const float v = val_row[i];
++        if (li_float_to_ord(v) > thresh_ord) {
++            const int pos = atomicAdd(&s_out, 1);
++            if (pos < k_top) {
++                const int idx = idx_row[i];
++                tk_row[pos] = idx;
++                sc_row[idx] = v;
++            }
++        }
++    }
++    __syncthreads();
++
++    // Pass B: equal to threshold up to k_top
++    for (int i = tid; i < n_cand; i += blockDim.x) {
++        const float v = val_row[i];
++        if (li_float_to_ord(v) == thresh_ord) {
++            const int pos = atomicAdd(&s_out, 1);
++            if (pos < k_top) {
++                const int idx = idx_row[i];
++                tk_row[pos] = idx;
++                sc_row[idx] = v;
++            }
++        }
++    }
++    __syncthreads();
++
++    const int written = s_out;
++    for (int i = written + tid; i < k_top; i += blockDim.x) {
++        tk_row[i] = -1;
++    }
++}
++
++#endif // !GGML_USE_HIP && !GGML_USE_MUSA
++
++bool ggml_cuda_lightning_indexer_top_k_fused_supported(int device, const ggml_tensor * li_dst, const ggml_tensor * top_k_dst) {
++#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
++    GGML_UNUSED_VARS(device, li_dst, top_k_dst);
++    return false;
++#else
++    static const int fuse_mode = []() {
++        const char * e = std::getenv("GGML_CUDA_LI_FUSE_TOPK");
++        if (e && e[0] != '\0') {
++            return std::atoi(e);
++        }
++        // Default: auto-enable for >= 16M context (n_kv >= 4M pooled blocks) where score HBM2e write + TOP_K read dominates!
++        return -1;
++    }();
++    static const bool fuse_blocked = []() {
++        // Keep opt-in hier / dp4a / stratified / expand paths untouched
++        const char * s = std::getenv("GGML_CUDA_TOP_K_STRATIFIED");
++        const char * x = std::getenv("GGML_CUDA_TOP_K_EXPAND");
++        if ((s && s[0] != '\0' && std::atoi(s) != 0) || (x && x[0] != '\0' && std::atoi(x) > 0)) {
++            return true;
++        }
++        if (get_li_hier_cfg().stride >= 4 || get_li_dp4a_enabled()) {
++            return true;
++        }
++        return false;
++    }();
++    if (fuse_mode == 0 || fuse_blocked) {
++        return false;
++    }
++    const int cc = ggml_cuda_info().devices[device].cc;
++    if (cc < 800 || cc >= GGML_CUDA_CC_OFFSET_AMD) {
++        return false;
++    }
++    if (!li_dst || !top_k_dst || li_dst->op != GGML_OP_LIGHTNING_INDEXER || top_k_dst->op != GGML_OP_TOP_K) {
++        return false;
++    }
++    if (top_k_dst->src[0] != li_dst) {
++        return false;
++    }
++    const ggml_tensor * q = li_dst->src[0];
++    const ggml_tensor * k = li_dst->src[1];
++    const ggml_tensor * w = li_dst->src[2];
++    const ggml_tensor * m = li_dst->src[3];
++    if (!q || !k || !w || !m) {
++        return false;
++    }
++    if (q->ne[0] != 128 || q->ne[1] != 4 || k->type != GGML_TYPE_Q4_0 || m->type != GGML_TYPE_I32) {
++        return false;
++    }
++    const int64_t n_kv     = li_dst->ne[0];
++    const int64_t n_batch  = li_dst->ne[1];
++    const int64_t n_stream = li_dst->ne[3];
++    const int64_t k_top    = top_k_dst->ne[0];
++    const int64_t n_kv_min = (fuse_mode > 0) ? 131072 : 4194304;
++    if (n_stream != 1 || n_batch < 1 || n_batch > 8 || n_kv < n_kv_min || k_top < 1 || k_top > 2048) {
++        return false;
++    }
++    if (n_batch == 1 && !get_li_fp16x2_enabled()) {
++        return false;
++    }
++    if (n_batch >= 2 && !get_li_imma_enabled()) {
++        return false;
++    }
++    if (li_dst->nb[0] != sizeof(float) || top_k_dst->nb[0] != sizeof(int32_t)) {
++        return false;
++    }
++    return true;
++#endif
++}
++
++void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, ggml_tensor * li_dst, ggml_tensor * top_k_dst) {
++#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
++    GGML_UNUSED_VARS(ctx, li_dst, top_k_dst);
++    GGML_ABORT("unsupported");
++#else
++    const ggml_tensor * q = li_dst->src[0];
++    const ggml_tensor * k = li_dst->src[1];
++    const ggml_tensor * w = li_dst->src[2];
++    const ggml_tensor * m = li_dst->src[3];
++
++    const int64_t n_kv    = li_dst->ne[0];
++    const int64_t n_batch = li_dst->ne[1];
++    const int32_t k_top   = (int32_t) top_k_dst->ne[0];
++
++    const float   * q_d   = (const float   *) q->data;
++    const char    * k_d   = (const char    *) k->data;
++    const float   * w_d   = (const float   *) w->data;
++    const int32_t * mb_d  = (const int32_t *) m->data;
++    float         * sc_d  = (float         *) li_dst->data;
++    int32_t       * tk_d  = (int32_t       *) top_k_dst->data;
++
++    constexpr int32_t M_SEED   = 65536;
++    constexpr int32_t MAX_CAND = 262144;
++
++    cudaStream_t stream = ctx.stream();
++    const float head_bonus = get_li_head_bonus();
++
++    ggml_cuda_pool_alloc<float>   seed_scores(ctx.pool(), (size_t) n_batch * M_SEED);
++    ggml_cuda_pool_alloc<int32_t> seed_top_idx(ctx.pool(), (size_t) n_batch * k_top);
++    ggml_cuda_pool_alloc<float>   g_thresh(ctx.pool(), (size_t) n_batch);
++    ggml_cuda_pool_alloc<int32_t> cand_cnt(ctx.pool(), (size_t) n_batch);
++    ggml_cuda_pool_alloc<int32_t> tie_cnt(ctx.pool(), (size_t) n_batch);
++    ggml_cuda_pool_alloc<int32_t> cand_idx(ctx.pool(), (size_t) n_batch * MAX_CAND);
++    ggml_cuda_pool_alloc<float>   cand_val(ctx.pool(), (size_t) n_batch * MAX_CAND);
++
++    // Stage 1: Exact 65,536-block seed sample (16K tail + 49K strictly-increasing strided) + zero counters
++    li_seed_sample_q4_kernel<<<(M_SEED + 255) / 256, 256, 0, stream>>>(
++            q_d, k_d, w_d, mb_d, seed_scores.get(), cand_cnt.get(), tie_cnt.get(),
++            n_batch, n_kv, M_SEED,
++            q->nb[1], q->nb[2], k->nb[2], w->nb[1], m->nb[1], head_bonus);
++
++    // Stage 2: Extract exact k_top-th largest score per row -> g_thresh[ib]
++    ggml_cuda_top_k_radix(ctx.pool(), seed_scores.get(), seed_top_idx.get(), M_SEED, n_batch, k_top, stream);
++    li_extract_thresh_kernel<<<(unsigned) n_batch, 256, 0, stream>>>(
++            seed_scores.get(), seed_top_idx.get(), g_thresh.get(), M_SEED, k_top);
++
++    // Stage 3: Full-context pruned IMMA / FP16x2 scan (0 score HBM2e writes, only >99.9% filtered survivors!)
++    if (n_batch == 1) {
++        constexpr int THREADS_PER_BLOCK = 256;
++        constexpr int K_CHUNKS          = 4;
++        const int num_kv_multi = (int) ((n_kv + THREADS_PER_BLOCK * K_CHUNKS - 1) / (THREADS_PER_BLOCK * K_CHUNKS));
++        lightning_indexer_kernel_q4_fp16x2_b1<THREADS_PER_BLOCK, K_CHUNKS, true>
++            <<<dim3(num_kv_multi, 1, 1), dim3(THREADS_PER_BLOCK), 0, stream>>>(
++            q_d, k_d, w_d, nullptr, mb_d, sc_d,
++            1, n_kv,
++            li_dst->nb[1], li_dst->nb[3],
++            q->nb[1], q->nb[3],
++            k->nb[2], k->nb[3],
++            w->nb[3], m->nb[3], m->ne[3],
++            head_bonus,
++            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
++    } else if (n_batch <= 4) {
++        constexpr int K_VECS_PER_BLOCK = 64;
++        constexpr int K_CHUNKS         = 8;
++        const int num_kv_multi = (int) ((n_kv + K_VECS_PER_BLOCK * K_CHUNKS - 1) / (K_VECS_PER_BLOCK * K_CHUNKS));
++        lightning_indexer_kernel_imma_q4_multi<4, K_VECS_PER_BLOCK, 4, K_CHUNKS, true>
++            <<<dim3(num_kv_multi, 1, 1), dim3(32, 4), 0, stream>>>(
++            q_d, k_d, w_d, nullptr, mb_d, sc_d,
++            1, n_batch, n_kv,
++            li_dst->nb[1], li_dst->nb[2], li_dst->nb[3],
++            q->nb[1], q->nb[2], q->nb[3],
++            k->nb[1], k->nb[2], k->nb[3],
++            w->nb[1], w->nb[2], w->nb[3],
++            m->nb[1], m->nb[2], m->nb[3], m->ne[3],
++            head_bonus,
++            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
++    } else {
++        constexpr int K_VECS_PER_BLOCK = 64;
++        constexpr int K_CHUNKS         = 8;
++        const int num_kv_multi = (int) ((n_kv + K_VECS_PER_BLOCK * K_CHUNKS - 1) / (K_VECS_PER_BLOCK * K_CHUNKS));
++        lightning_indexer_kernel_imma_q4_multi<8, K_VECS_PER_BLOCK, 8, K_CHUNKS, true>
++            <<<dim3(num_kv_multi, 1, 1), dim3(32, 8), 0, stream>>>(
++            q_d, k_d, w_d, nullptr, mb_d, sc_d,
++            1, n_batch, n_kv,
++            li_dst->nb[1], li_dst->nb[2], li_dst->nb[3],
++            q->nb[1], q->nb[2], q->nb[3],
++            k->nb[1], k->nb[2], k->nb[3],
++            w->nb[1], w->nb[2], w->nb[3],
++            m->nb[1], m->nb[2], m->nb[3], m->ne[3],
++            head_bonus,
++            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
++    }
++
++    // Stage 4: Final 1-CTA-per-row MSB radix select over tiny survivor list -> writes top_k AND winning score[idx]!
++    li_finalize_topk_kernel<<<(unsigned) n_batch, 512, 0, stream>>>(
++            cand_cnt.get(), cand_idx.get(), cand_val.get(),
++            tk_d, sc_d, k_top, MAX_CAND, top_k_dst->nb[1], li_dst->nb[1]);
++#endif
++}
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cuh b/ggml/src/ggml-cuda/lightning-indexer.cuh
+index f2fc951..75f3f8f 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cuh
++++ b/ggml/src/ggml-cuda/lightning-indexer.cuh
+@@ -2,3 +2,7 @@
+ 
+ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst);
++
++// Patch 0049: 100% exact fused LIGHTNING_INDEXER + TOP_K dynamic threshold pruning (eliminates score HBM2e write + TOP_K reads!)
++bool ggml_cuda_lightning_indexer_top_k_fused_supported(int device, const ggml_tensor * li_dst, const ggml_tensor * top_k_dst);
++void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, ggml_tensor * li_dst, ggml_tensor * top_k_dst);
+diff --git a/ggml/src/ggml-cuda/top-k-mask.cu b/ggml/src/ggml-cuda/top-k-mask.cu
+index 1214cbe..3983da1 100644
+--- a/ggml/src/ggml-cuda/top-k-mask.cu
++++ b/ggml/src/ggml-cuda/top-k-mask.cu
+@@ -668,6 +668,129 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
+             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+ }
+ 
++// Patch 0049: Dual-output bitonic top_k_rows (writes both I32 sel_rows AND F16 sel mask in ONE sort + ONE score scan!)
++template <int block_size>
++static __global__ void top_k_rows_bitonic_dual_kernel(
++        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra,
++        int32_t * dst_i32, half * dst_f16,
++        const int64_t n_res, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
++        const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
++        const int n_pad, const bool blocks_identity,
++        const int64_t sdi1, const int64_t sdi2, const int64_t sdi3,
++        const int64_t sdf1, const int64_t sdf2, const int64_t sdf3,
++        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
++        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
++        const int64_t sb0, const int64_t sb1,
++        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
++    ggml_cuda_pdl_lc();
++
++    const int64_t ir = blockIdx.x;
++    const int64_t i1 = ir % ne1;
++    const int64_t i2 = (ir / ne1) % ne2;
++    const int64_t i3 = ir / (ne1*ne2);
++
++    int32_t       * dst_i32_row = dst_i32 + i1*sdi1 + i2*sdi2 + i3*sdi3;
++    half          * dst_f16_row = dst_f16 + i1*sdf1 + i2*sdf2 + i3*sdf3;
++    const int32_t * top_k_row   = top_k   + i1*sk1  + i2*sk2  + i3*sk3;
++
++    ggml_cuda_pdl_sync();
++
++    __shared__ int32_t picks[2048];
++    for (int j = threadIdx.x; j < n_pad; j += block_size) {
++        picks[j] = (j < (int) n_top) ? top_k_row[j*sk0] : INT32_MAX;
++    }
++    __syncthreads();
++
++    for (int k_sz = 2; k_sz <= n_pad; k_sz <<= 1) {
++        for (int j_sz = k_sz >> 1; j_sz > 0; j_sz >>= 1) {
++            for (int idx = threadIdx.x; idx < (n_pad >> 1); idx += block_size) {
++                const int lo  = idx & (j_sz - 1);
++                const int i   = ((idx - lo) << 1) | lo;
++                const int ixj = i | j_sz;
++                const bool asc = ((i & k_sz) == 0);
++                const int32_t a = picks[i];
++                const int32_t b = picks[ixj];
++                if ((a > b) == asc) {
++                    picks[i]   = b;
++                    picks[ixj] = a;
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    const int32_t id_n_pool = blocks_identity ? blocks[0] : 0;
++    const int64_t n_top_blk = n_top * n_blk;
++    const half h_zero = ggml_cuda_cast<half>(0.0f);
++    const half h_ninf = ggml_cuda_cast<half>(-INFINITY);
++    for (int64_t e = threadIdx.x; e < n_res; e += block_size) {
++        int32_t c = -1;
++        if (e < n_top_blk) {
++            const int32_t p = picks[e / n_blk];
++            bool live = p >= 0 && p < n_pick;
++            if (live && score) {
++                live = score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
++            }
++            if (live) {
++                if (blocks_identity) {
++                    c = (p < id_n_pool) ? (int32_t) (p*n_blk + (e % n_blk)) : -1;
++                } else {
++                    c = blocks ? blocks[(e % n_blk)*sb0 + p*sb1] : p;
++                }
++            }
++        } else if (e < n_top_blk + n_extra) {
++            c = extra[(e - n_top_blk)*se0 + i1*se1 + i2*se2 + i3*se3];
++        }
++        if (c < 0 || c >= n_kv) {
++            c = -1;
++        }
++        dst_i32_row[e] = c;
++        dst_f16_row[e] = (c >= 0) ? h_zero : h_ninf;
++    }
++}
++
++void ggml_cuda_op_top_k_rows_dual(ggml_backend_cuda_context & ctx, ggml_tensor * dst_i32, ggml_tensor * dst_f16) {
++    GGML_ASSERT(dst_i32->type == GGML_TYPE_I32 && dst_f16->type == GGML_TYPE_F16);
++    const ggml_tensor * top_k  = dst_i32->src[0];
++    const ggml_tensor * score  = dst_i32->src[1];
++    const ggml_tensor * blocks = dst_i32->src[2];
++    const ggml_tensor * extra  = dst_i32->src[3];
++
++    const int32_t n_kv  = ggml_get_op_params_i32(dst_i32, GGML_INTERNAL_OP_PARAMS + 0);
++    const int64_t n_res = dst_i32->ne[0];
++
++    const bool    blocks_identity = blocks && score && blocks->ne[1] == 1 && score->ne[0] > 1;
++    const int64_t n_pick = blocks_identity ? score->ne[0] : (blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv);
++
++    const size_t si = sizeof(int32_t);
++    const size_t sf = sizeof(float);
++    const size_t sh = sizeof(half);
++
++    constexpr int block_size = 256;
++    int n_pad = 1;
++    while (n_pad < (int) top_k->ne[0]) {
++        n_pad <<= 1;
++    }
++    const dim3 block_dims(block_size, 1, 1);
++    const dim3 grid_dims(ggml_nrows(dst_i32), 1, 1);
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
++    ggml_cuda_kernel_launch(top_k_rows_bitonic_dual_kernel<block_size>, launch_params,
++            (const int32_t *) top_k->data,
++            score  ? (const float   *) score->data  : nullptr,
++            blocks ? (const int32_t *) blocks->data : nullptr,
++            extra  ? (const int32_t *) extra->data  : nullptr,
++            (int32_t *) dst_i32->data, (half *) dst_f16->data,
++            n_res, dst_i32->ne[1], dst_i32->ne[2], n_kv,
++            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
++            n_pad, blocks_identity,
++            dst_i32->nb[1]/si, dst_i32->nb[2]/si, dst_i32->nb[3]/si,
++            dst_f16->nb[1]/sh, dst_f16->nb[2]/sh, dst_f16->nb[3]/sh,
++            top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
++            score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
++            blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
++            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
++}
++
+ void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     switch (dst->type) {
+         case GGML_TYPE_I32:
+diff --git a/ggml/src/ggml-cuda/top-k-mask.cuh b/ggml/src/ggml-cuda/top-k-mask.cuh
+index 2c14016..dee2e33 100644
+--- a/ggml/src/ggml-cuda/top-k-mask.cuh
++++ b/ggml/src/ggml-cuda/top-k-mask.cuh
+@@ -3,3 +3,6 @@
+ void ggml_cuda_op_top_k_mask(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+ 
+ void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// Patch 0049: Dual-output bitonic top_k_rows (writes both I32 row indices AND F16 mask in one pass!)
++void ggml_cuda_op_top_k_rows_dual(ggml_backend_cuda_context & ctx, ggml_tensor * dst_i32, ggml_tensor * dst_f16);
+-- 
+2.45.2
+

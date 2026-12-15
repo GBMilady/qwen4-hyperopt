@@ -761,3 +761,35 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   2. **The High-Entropy Code Two-Hop Wall Is an Indexer-SNR + Training-Budget Law, NOT a `top-k` Slot-Count Bug:** Inside `8.36M` tokens of `100%` unique real C++/CUDA code (`1,942` files), a single 28-token paraphrased needle (`Directive 7A` @ `417K`) loses to real `auth`/`password`/`key` source code even inside a `261K`-token stratum (`S=32`). Worse, pushing `k` to `4×` (`2,048` blocks = `8,192` KV rows in C5) **actively degrades** near-field retrieval (`HERON-0455-KILO` `1/4 → 0/4`) via **out-of-distribution softmax dilution** (Qwen4 was trained at `k=2,048` KV rows). Cracking zero-overlap paraphrased multi-hop inside `8M+` unique real code therefore requires **training-time** multi-head Lightning Indexer diversity / higher-capacity pooled keys (not inference-time `top-k` inflation).
   3. **Domain-Shifted Confabulation Fingerprint (Fable Corollary!):** Whereas low-entropy telemetry (`33.55M`) produced the `-ALPHA` confabulation fingerprint (`BLUE-ORION-7741`, `ROOK-2214-ALPHA`, `HERON-0455-ALPHA`), `100%` unique source code shifted the generator's gap-filling prior straight to **`admin` / `SecurePass123!`** (`SecurePass456!`, `SecurePass!2024`) — the highest-frequency credential placeholder in code repositories — across `4/6` arms!
   4. **Archive:** `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage10c_archive.tar.gz` (extracted in `stage10c/`), `patches/0046-Patch-0046-opt-in-LLAMA_QSA_TOP_K_BLOCKS-2x-4x-budge.patch`.
+
+
+---
+
+### E038 — Operation Bleed-Dry (`Patches 0047–0050`, Waves 1–4): Bleeding Every Last Microsecond on `A100-SXM4-80GB` (`-3.17 ms/step` @ `4K`, Sub-20ms & `276 t/s` Peak @ `8.36M` `100% UNIQUE` Code!)
+- **Date:** 2026-12-15 (`qwen4-a100`, `NVIDIA A100-SXM4-80GB`, `llama.cpp` `9529050 → 6e69f6c`)
+- **Goal:** Profile every kernel, sync point, and graph rebuild in `Qwen4-35B-A3B-Cyber-Q4_K_M + DFlash2 (n_max=7, block_size=8)` via `nsys --cuda-graph-trace=node` and systematically eliminate every non-weight-bandwidth bottleneck without further weight quantization, keeping ONLY verified wins and honestly rejecting/reverting regressions.
+- **4 Verified Waves (`Patches 0047–0050`):**
+  1. **Wave 1 (`Patch 0047`, `9529050` — `4,614/4,614` `CUDA0` PASS):** Ampere `BF16` `m16n8k16` Split-K TC (`mmvf.cu`), multi-CTA `mul_mat_vec_f32_tiny_rows` killing `grid=(1,1,1)` `ffn_gate_inp_shexp` (`2.80 µs` avg), multi-key CUDA Graph hash + `HEAD_CHUNK=128` (`ggml-cuda.cu`), 2-slot `has_ids` `Q8_1+pairs` cache (`mmq-few.cu`), warp-per-block `Q8_0`/`Q4_0` `set_rows` (`set-rows.cu`).
+  2. **Wave 2 (`Patch 0048`, `ecaf7ab` — `4,402/4,402` `CUDA0` PASS):** `312 TFLOPS` `MMA_F16` sparse `kv_rows` FlashAttention (`fattn.cu`, QSA attn `1.12 → 0.451 ms/step` = **`2.5×`**!), fused `mmq_few_glu` `gate+up+SwiGLU` for all `40×` MoE `Q4_K` + `40×` Shared-Expert `Q8_0` (`mmq-few.cu` + `fusion.cu`), `cp.async.cg.L2::256B` `128-bit` double-buffered `BF16` TC Split-K (`1.334 → 0.550 ms/step` = **`2.4×`**!). Live `nsys` active GPU: **`16.50 → 14.00 ms/step` (`-2.50 ms/step`)**.
+  3. **Wave 3 (`Patch 0049`, `33af207` — `LIGHTNING_INDEXER` + `TOP_K` + `DSV4_HC_PRE` `CUDA0` 100% PASS):** Dual-output bitonic `top_k_rows_bitonic_dual_kernel` (`top-k-mask.cu`), fused `dsv4_hc_pre+rms_norm+mul` (`dsv4-hc.cu`), 100.000% exact fused `LIGHTNING_INDEXER + TOP_K` dynamic lower-bound threshold pruning (auto-gated to `>=16M` / `n_kv >= 4M` blocks), compact `kv_rows` FP16 staging (`convert.cu`, `fattn.cu`).
+  4. **Wave 4 (`Patch 0050`, `6e69f6c` — `2,884/2,884` `CUDA0 MUL_MAT` PASS):** Zero-sync `4 MiB` pinned H2D staging ring (`GGML_CUDA_ASYNC_SET_TENSOR=1`, replacing 12+ `cudaStreamSynchronize` calls/step with GPU-side `cudaStreamWaitEvent`), secondary `(sched_alt, gf_res_prev[1])` slot on `ctx_dft` (`LLAMA_DFLASH_DUAL_SCHED=1`, killing the `552 µs/step` `inject ↔ draft` graph rebuild & allocator thrash!), `mmvf_small_rows_bf16 <= 512` (`indexer.q_proj [2048, 512]` → `6.86 µs` on `BF16` TC!), and `sel_rows`/`sel` consecutive expand in `qwen4exp.cpp` unlocking `2,840×` fused `top_k_rows_bitonic_dual_kernel` (`16.26 µs` avg, `0×` unfused left in `prof_p0050_final.sqlite`!).
+- **End-to-End Progression Scoreboard (`A100-SXM4-80GB`, `n_max=7`, `0 B` SSD Wear):**
+
+| Stage | `4K` Steady `p50` (`ms/step`) | `4K` `W2` Peak / `W5 p95` | `8.36M` Unique Lossless (`t/s`, `p50`) | `8.36M` Unique Shared (`t/s`, `p50`) |
+|---|---:|---|---|---|
+| **Baseline (`Patch 0045`)** | `17.58 ms` | `266.08 t/s` / `18.28 ms` | `117.15` (`134.61` pk), `27.73 ms` | `145.56` (`186.69` pk), `22.14 ms` |
+| **Wave 1 (`Patch 0047`)** | `16.80 ms` (`-0.78 ms`) | `300.95 t/s` | — | — |
+| **Wave 2 (`Patch 0048`)** | `16.07 ms` (`-1.51 ms`) | `318.42 t/s` (`248.39` steady) | — | — |
+| **Wave 3 (`Patch 0049`)** | `15.08 ms` (`-2.50 ms`) | — | `166.87` (`230.98` pk), `26.21 ms` | `171.76` (`231.35` pk), `20.47 ms` |
+| **Wave 4 pre-clean (`0050`)** | `14.69 ms` (`-2.89 ms`) | **`341.52 t/s`** / `15.34 ms` | **`169.46` (`236.43` pk)**, `25.92 ms` | **`179.55` (`276.31` pk)**, `20.10 ms` |
+| **Wave 4 FINAL (`Patch 0050`, `6e69f6c`)** | **`14.41 ms` (`-3.17 ms` / `-18.0%`!!)** | **`312.27 t/s` (`W2 p50 14.30 ms`)** / **`15.56 ms`** (`5/5 HIT`) | **`168.67` (`222.97` pk, `N5 p50 25.25 ms`, `p95 26.84 ms`!)**, **`25.97 ms`** | **`170.15` (`266.69` pk)**, **`19.54 ms`** (**`W6 19.12 ms` — SUB-20ms @ 8.36M!! `-2.60 ms`!**) |
+
+- **Honest Rejections & Reverts Ledger (6 Ideas Falsified & Reverted/Gated!):**
+  1. `LLAMA_DFLASH2_SUFFIX=8`: hurt draft acceptance (`35.9% → 28.8%`) — rejected.
+  2. `LLAMA_QSA_SEL_GROUP=8` at `4K`: `+0.07 ms/step` slower due to union bloat + 2× grouped smem sort — rejected.
+  3. `LLAMA_DFLASH_ACTIVE_VOCAB=98304/65536`: Qwen4 BPE places vital code/format tokens above ID `98,304` — reverted `dflash.cpp`.
+  4. `GGML_CUDA_LI_FUSE_TOPK=1` at `8.36M`: `+0.46–0.50 ms/step` slower than Patch 0044 parallel `TOP_K` at `2.09M` blocks — auto-gated to `>=16M` (`n_kv >= 4M` blocks).
+  5. `LLAMA_CUDA_BITPLANE_LMHEAD=1 MAX_TOK=8` (`__dp4a`): `+3.19 ms/step` slower at `n_batch=8` — kept at `MAX_TOK <= 2`.
+  6. `mul_mat_f32_small_rows_vec4` (`mmvf.cu`): averaged `13.0 µs` vs `mul_mat_vec_f`'s `9.83–10.1 µs` (`+0.15–0.18 ms/step` slower) — reverted in `Patch 0050` final (`6e69f6c`), immediately dropping `4K p50` from `14.69 → 14.41 ms` (`W2 = 14.30 ms`)!
+- **Note on Greedy Acceptance Variance:** `mul_mat_bf16_tc_splitk<true>` uses FP32 `atomicAdd` across Split-K blocks (`~1e-7` ULP tie-break variance on rare greedy ties), so kernel progress is anchored on step-time **`p50` / `p95`** (`17.58 → 14.41 ms` at `4K`; `27.73 → 25.97 ms` lossless & `22.14 → 19.54 ms` shared at `8.36M`), while `t/s` ranges reflect live greedy trajectories.
+- **Archives & Patches:** All 43 logs & 3 `nsys` `.sqlite` profiles (`27.02 MiB`) archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/operation_bleed_dry_archive.tar.gz` (extracted in `operation_bleed_dry/`); patches exported as `patches/0047..0050*.patch`.
