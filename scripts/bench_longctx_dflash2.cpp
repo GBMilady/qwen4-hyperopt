@@ -691,6 +691,7 @@ int main(int argc, char ** argv) {
         llama_tokens draft;
         llama_seq_id active_seq = 0;
         llama_seq_id spare_seq  = 1;
+        bool spare_synced = false;
         bool has_eos = false;
         const int target_n = wl.n_predict;
         const auto t_dec_start = ggml_time_us();
@@ -784,17 +785,26 @@ int main(int argc, char ** argv) {
                     draft_b[i - 1] = (llama_token) row[pred_b];
                 }
 
-                llama_memory_seq_cp(llama_get_memory(ctx_tgt), active_seq, spare_seq, -1, -1);
+                if (!spare_synced) {
+                    llama_memory_seq_cp(llama_get_memory(ctx_tgt), active_seq, spare_seq, -1, -1);
+                    spare_synced = true;
+                }
 
                 const int base_pos = n_past;
+                // Always keep seq 0 in rows 0..7 and seq 1 in rows 8..15 so ubatch.seq_id_unq == {0,1} stays invariant
+                // across Branch-B swaps (eliminates CUDA Graph misses whenever Branch B wins!).
+                const int row_a = (active_seq == 0) ? 0 : 8;
+                const int row_b = (active_seq == 0) ? 8 : 0;
+                const llama_tokens & s0_draft = (active_seq == 0) ? draft : draft_b;
+                const llama_tokens & s1_draft = (active_seq == 0) ? draft_b : draft;
                 batch_tgt.clear();
-                batch_tgt.add(id_last, base_pos, active_seq, true);
+                batch_tgt.add(id_last, base_pos, 0, true);
                 for (int i = 0; i < 7; ++i) {
-                    batch_tgt.add(draft[i], base_pos + 1 + i, active_seq, true);
+                    batch_tgt.add(s0_draft[i], base_pos + 1 + i, 0, true);
                 }
-                batch_tgt.add(id_last, base_pos, spare_seq, true);
+                batch_tgt.add(id_last, base_pos, 1, true);
                 for (int i = 0; i < 7; ++i) {
-                    batch_tgt.add(draft_b[i], base_pos + 1 + i, spare_seq, true);
+                    batch_tgt.add(s1_draft[i], base_pos + 1 + i, 1, true);
                 }
 
                 ++wr.n_steps;
@@ -805,8 +815,8 @@ int main(int argc, char ** argv) {
 
                 llama_token tok_a[8], tok_b[8];
                 for (int i = 0; i < 8; ++i) {
-                    tok_a[i] = llama_get_sampled_token_ith(ctx_tgt, i);
-                    tok_b[i] = llama_get_sampled_token_ith(ctx_tgt, 8 + i);
+                    tok_a[i] = llama_get_sampled_token_ith(ctx_tgt, row_a + i);
+                    tok_b[i] = llama_get_sampled_token_ith(ctx_tgt, row_b + i);
                 }
 
                 int n_acc_a = 0;
@@ -816,7 +826,7 @@ int main(int argc, char ** argv) {
 
                 bool use_b = false;
                 int  n_acc_win = n_acc_a;
-                int  win_row0  = 0;
+                int  win_row0  = row_a;
                 llama_tokens ids;
 
                 if (n_acc_a == best_fork - 1 && tok_a[n_acc_a] == draft_b[n_acc_a]) {
@@ -826,20 +836,17 @@ int main(int argc, char ** argv) {
                     }
                     use_b     = true;
                     n_acc_win = n_acc_b;
-                    win_row0  = 8;
+                    win_row0  = row_b;
                     ++wr.n_tree_hits;
                     wr.n_tree_bonus += (n_acc_b - n_acc_a);
                     for (int i = 0; i <= n_acc_b; ++i) {
                         ids.push_back(i < best_fork - 1 ? tok_a[i] : tok_b[i]);
                     }
-                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, -1, -1);
-                    llama_memory_seq_cp(llama_get_memory(ctx_tgt), spare_seq, active_seq, -1, -1);
-                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), spare_seq, -1, -1);
+                    std::swap(active_seq, spare_seq);
                 } else {
                     for (int i = 0; i <= n_acc_a; ++i) {
                         ids.push_back(tok_a[i]);
                     }
-                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), spare_seq, -1, -1);
                 }
 
                 // Inject ONLY the winning branch's accepted target feature rows directly into ctx_dft (seq 0)
@@ -876,13 +883,32 @@ int main(int argc, char ** argv) {
                 }
 
                 draft.clear();
+                // O(8) trim of winning seq + O(8) incremental suffix sync of spare_seq (ZERO full-prefix seq_cp/seq_rm!)
                 llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, n_past, -1);
+                if (base_pos > 0) {
+                    llama_memory_seq_cp(llama_get_memory(ctx_tgt), active_seq, spare_seq, base_pos, -1);
+                } else {
+                    llama_memory_seq_rm(llama_get_memory(ctx_tgt), spare_seq, -1, -1);
+                    spare_synced = false;
+                }
                 wr.step_ms.push_back((ggml_time_us() - t_step0) / 1e3);
                 (void) use_b;
                 if ((target_n >= 0 && wr.n_predict >= target_n) || has_eos) {
                     break;
                 }
                 continue;
+            }
+
+            if (spare_synced) {
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), spare_seq, -1, -1);
+                spare_synced = false;
+            }
+            if (active_seq != seq_id) {
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
+                llama_memory_seq_cp(llama_get_memory(ctx_tgt), active_seq, seq_id, -1, -1);
+                llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, -1, -1);
+                active_seq = seq_id;
+                spare_seq  = 1;
             }
 
             batch_tgt.clear();
@@ -959,7 +985,12 @@ int main(int argc, char ** argv) {
         }
 
         // Normalize back to seq_id=0 after tree mode so next workload's prefill & spec stay on seq 0!
+        if (spare_synced) {
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), spare_seq, -1, -1);
+            spare_synced = false;
+        }
         if (tree_mode && active_seq != seq_id) {
+            llama_memory_seq_rm(llama_get_memory(ctx_tgt), seq_id, -1, -1);
             llama_memory_seq_cp(llama_get_memory(ctx_tgt), active_seq, seq_id, -1, -1);
             llama_memory_seq_rm(llama_get_memory(ctx_tgt), active_seq, -1, -1);
             active_seq = seq_id;

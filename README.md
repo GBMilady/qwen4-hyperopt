@@ -49,11 +49,11 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | **LIVE 8M (`8,388,126`!) YaRN 3-Tier Boundary (`8×` native!)** | — | `0.99 t/s` (cloud PD-Std IOPS wall) | `256K` HBM + `52G` DDR4 + `85G` NVMe | Zero crash/OOM (`114.6 GB` loaded); pins `6M` as 40GB/83GB RAM ceiling! |
 | **2M–4.19M 100% Unique High-Entropy (`Patch 0035`, 1,688 real files)** | **`~3,115 t/s`** (chunked) | **`192.25` / `208.70 t/s`** (`221.7` peak!) @ `2M` · **`147.81` / `140.72 t/s`** (`210.4` peak!) @ `4.19M` | `512K` HBM + `26.7–53.4G` DDR4 | **`86.7%–87.8%` CLOCK slab hit** — faster than tiled filler, `0 B` SSD! |
 
-### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-80GB` · `2.0 TB/s` HBM2e · `167 GiB` DDR4, `Patches 0001..0058`, `0 B` SSD Wear)
+### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-80GB` · `2.0 TB/s` HBM2e · `167 GiB` DDR4, `Patches 0001..0060`, `0 B` SSD Wear)
 
 | Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Decode Speed (Steady / Peak) | `p50 ms/step` | KV Residency (`0 B` SSD!) | Recall & Honest Audit Verification |
 |---|---|---:|---|---|
-| **0K–4K `DFlash2 n_max=7` (`Patches 0047–0058` Operation Bleed-Dry I–III!!)** | **`0K`: `311.85` steady · `W2 = 392.04–406.97 t/s` (`W4 = 364.15–382.79`, `W5 = 305.25`!!)** · **`4K`: `251.56–268.47` steady · `355.43–378.29 t/s` PEAK!!** | **`0K`: `12.40–12.56 ms`** (`W5 p95 12.95 ms`!) · **`4K`: `12.65 ms`** (`W5 p50 12.60 / p95 13.08 ms`, **`-4.97 ms` / `-28.2%`** vs `0045`!) | **100% HBM2e** (16-Slot `ctx_dft` Inject + Flat-Ptr `KQ_mask` + SMEM Radix `TOP_K` + Split-K `Q8_0`) | **`5/5` (100%!) HIT** (`4K`); `534/534` `TOP_K` + `1,518/1,518` `MUL_MAT_ID` + `127/127` `Q8_0 MUL_MAT` `CUDA0` PASS (`E038`, `E040`, `E043`) |
+| **0K–4K `DFlash2 n_max=7` (`Patches 0047–0060` Operation Bleed-Dry I–III + Tree Turbo!!)** | **`0K`: `322.59` steady (`ALL 318.48`) · `W2 = 427.31 t/s`!! (`W4 = 419.06`!! `W5 = 305.25`!)** · **`4K`: `258.27–268.47` steady · `372.27–378.29 t/s` PEAK!!** | **`0K`: `12.40–12.65 ms`** (`W5 p95 12.94 ms`!) · **`4K`: `12.65–12.76 ms`** (`W5 p50 12.60 / p95 13.08 ms`, **`-4.97 ms` / `-28.2%`** vs `0045`!) | **100% HBM2e** (16-Slot `ctx_dft` Inject + Flat-Ptr `KQ_mask` + SMEM Radix `TOP_K` + Split-K `Q8_0` + `ncg=2` Single-CTA BF16 TC) | **`5/5` (100%!) HIT** (`4K`, both linear & opt-in `2×8` tree @ `16.67–17.17 ms` `2.0×` speedup!); `CUDA0` `TOP_K` + `MUL_MAT_ID` + `MUL_MAT` 100% PASS (`E038`, `E040`, `E043`, `E045`) |
 | **2.10M 100% Native HBM2e (`n_max=5` / `n_max=7` `W5=768`)** | **`169.62` (`242.69` W4!)** `n5` · **`186.14 t/s` (`+21.2%`, `213.8` W2 / `180.4` W5!)** `n7` | `18.04` / `20.21 ms` | **100% HBM2e** (zero splits!) | **`5/5` (100%!) HIT** (`W3_STRICT`), full `block_size=8` win! |
 | **6.29M (`6,290,977`, `6×` native)** | **`116.06` (`146.2` W4)** lossless · **`120.64` (`166.1` W2)** shared | `26.47` / `24.14 ms` | `2M` HBM + `63.8G` DDR4 | **`10/10` (100%!) HIT**, `3.79 / 2.65 ms/10L` cold DMA |
 | **8.39M (`8,388,129`, `8×` native)** | **`113.95` (`152.6` W4)** lossless · **`109.54` (`147.0` W4)** shared | `28.87` / `26.01 ms` | `2M` HBM + `85.1G` DDR4 | **`W1 EXACT HIT`**, `4.21 / 2.83 ms/10L` cold DMA |
@@ -68,7 +68,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0058`)
+## Verified Patch Overlay (`patches/0001..0060`)
 
 | # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
 |---|---|---|
@@ -130,6 +130,8 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0056` | **Multi-Slot Small-Batch `ADAPTIVE` Graph Cache (`LLAMA_MULTI_SLOT_GRAPH=1`, `T=2..8`) + `dt=3.0` Default** | **Apple M3 Pro:** `80.6–87.3%` graph reuse under dynamic `DFlash2 ADAPTIVE` (`-72%..-76%` CPU build/alloc), `82.59 t/s` `0K`, `+25.2%` 3-prompt mean, 3/3 SHA-256 bit-exact (`E041`). |
 | `0057` | **Metal Wave 8: Fused `LIGHTNING_INDEXER + TOP_K + EXPAND` (`24 MB` SLC Auto-Threshold) + `2×` TG-Load / `24`-Register Apple9 MMA** | **Apple M3 Pro (`264/264` + `534/534` `MTL0` PASS):** `1.58×–1.62×` faster QSA indexing @ `4.19M–8.39M` (`-12.58..-24.78 ms/step`); live `4.19M` `DFlash2` `25.51 t/s` lossless (`-9.04 ms/step`, `p95 -29.45 ms`) & `51.25–55.91 t/s` shared (`E042`). |
 | `0058` | **Operation Bleed-Dry III (CUDA Waves 9–10): 1-CTA Shared-Mem 8-Bit Radix `TOP_K` (`512 < ncols <= 4096`), 1-Pass Small-`k` `TOP_K`, `2×`-Occupancy `S1` + CTA Split-K `Q8_0` `mmq-few` (`68`/`64` CTAs), `16`-Slot `ctx_dft` `INJECT_SLOTS` (`T=1..16`), Zero-Alloc Flat-Pointer `KQ_mask` & `topk-moe` SM Fan-Out** | **A100-80GB (`534/534` `TOP_K` + `1,518/1,518` `MUL_MAT_ID` + `127/127` `Q8_0 MUL_MAT` `CUDA0` PASS):** **`0K` `STEADY = 311.85 t/s` (`p50 = 12.40–12.56 ms`, `W2 = 392.04 t/s`, `W5 = 305.25 t/s`, `W5 p95 = 12.95 ms`!)** · **`4K` `STEADY p50 = 12.65 ms` (`-0.88 ms/step` vs `0055`!, `W5 p50 = 12.60 / p95 = 13.08 ms`, `5/5` HIT!)** · **`33.55M` `SHARED` `p50 = 22.60 ms` (`W5 p95 = 29.41 ms` SUB-30ms!, `5/5` HIT, `1.84 ms/10L`)** · **`33.55M` `100% LOSSLESS` `p50 = 36.66 ms` (`-1.00 ms`, `p95 = 46.68 ms` `-2.53 ms`!, `5/5` HIT, `95.6%` slab, `3.35 ms/10L`)** (`E043`). |
+| `0059` | **Operation Metal Bleed-Dry III: HC MMA Pipelining, Default-On Bit-Plane Drafter `hi4`, `F32 n1_vec4`, `float4 TOP_K` & `5.12 GiB` `compact_idx` Reserve Cap** | **Apple M3 Pro 36 GB (`MTL0` 100% PASS):** `+16.2%` 3-prompt mean (`55.66 t/s`), `40× ffn_gate_inp_shexp` `-30.4%`, `78.4×` smaller `8.39M` compute buffer (`5,247 → 66.9 MiB`) → live **`8.39M` (`8×` native!) `21.32 t/s` lossless / `26.75 t/s` shared (`EXACT HIT`) on 36 GB laptop** (`E044`). |
+| `0060` | **CUDA Dual-Seq Tree `DFlash2` (`2×8=16`) Turbo & Upstream Multi-Seq `seq_cp` Fixes: `ncg=2` MoE `mmq-few`/GLU + Single-CTA 16-Col Ampere BF16 TC + `O(log N+k)` `seq_cp` + `rs_idx`/`kpool` `seq_cp` Bug Fixes & `n_seqs`-Aligned `kpool_pad`** | **A100-80GB (`CUDA0 MUL_MAT` + `1,518/1,518 MUL_MAT_ID` PASS):** **New All-Time `0K` Record: `322.59 t/s` steady (`W2 = 427.31 t/s`!! `W4 = 419.06 t/s`!! `p50 = 12.65 ms`, `W5 p95 = 12.94 ms`!)** · **`4K` linear `258.27 t/s` (`W2 = 372.27 t/s`, `p50 = 12.76 ms`)** · **Opt-in `2×8` Dual-Seq Tree `2.0×` faster (`33.87 → 16.67–17.17 ms p50`, `W2 = 285.66 t/s` @ `70.2%` accept, `5/5 EXACT HIT`, `1,202 == 1,202` tokens)** + proves `+32.7%` step cost vs `+12–17%` acceptance breakeven law (`E045`). |
 
 ---
 

@@ -1,0 +1,465 @@
+From a00531e8edbd3685f85a7a906d88ff2b3a2158d3 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:39:45 -0500
+Subject: [PATCH] Patch 0060 (CUDA Dual-Seq Tree DFlash2 Turbo & Multi-Seq
+ seq_cp Fixes): ncg=2 MoE/mmq-few/single-CTA 16-col BF16 TC + O(log N+k)
+ seq_cp + rs_idx/kpool seq_cp bug fixes (0K 322.59 steady / 427.31 peak t/s;
+ 2x8 Tree 2.0x faster: 33.87 -> 16.67-17.17ms, 5/5 HIT!)
+
+---
+ ggml/src/ggml-cuda/fusion.cu    |   2 +-
+ ggml/src/ggml-cuda/mmq-few.cu   |  28 +++++++-
+ ggml/src/ggml-cuda/mmvf.cu      | 124 +++++++++++++++++++++++---------
+ src/llama-kv-cache.cpp          |  11 +--
+ src/llama-memory-hybrid-idx.cpp |  44 ++++++++++--
+ src/llama-memory-recurrent.cpp  |   3 +
+ 6 files changed, 159 insertions(+), 53 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index e025332..b467a1c 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -3086,7 +3086,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+                 const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                 const int64_t ncols_eff = ids ? ids->ne[1] : src1->ne[1];
+                 const bool type_ok = (src0->type == GGML_TYPE_Q4_K) || (src0->type == GGML_TYPE_Q8_0 && !ids);
+-                if (mmq_few_glu_en && type_ok && ncols_eff <= 8 &&
++                if (mmq_few_glu_en && type_ok && (ids ? (ncols_eff <= 24) : (ncols_eff <= 8)) &&
+                     ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                     !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0) &&
+                     gate->src[0]->type == src0->type && ggml_are_same_stride(gate->src[0], src0) &&
+diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
+index 5aaa353..31ecf66 100644
+--- a/ggml/src/ggml-cuda/mmq-few.cu
++++ b/ggml/src/ggml-cuda/mmq-few.cu
+@@ -1752,6 +1752,30 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
+             launch_mul_mat_q_few<type, 1, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+             break;
+         case 2:
++            if constexpr (type == GGML_TYPE_Q8_0 && !fp4) {
++                static const bool q8_s1_2 = []() {
++                    const char * e = getenv("GGML_CUDA_MMQ_FEW_Q8_S1");
++                    return !e || e[0] == '\0' || atoi(e) != 0;
++                }();
++                static const bool splitk_en2 = []() {
++                    const char * e = getenv("GGML_CUDA_MMQ_FEW_SPLITK");
++                    return !e || e[0] == '\0' || atoi(e) != 0;
++                }();
++                if (src0->ne[0] == QK_K || q8_s1_2) {
++                    const int nunits       = (int) (src0->ne[0] / QK_K);
++                    const int n_row_blocks = (int) ((src0->ne[1] + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS);
++                    if (splitk_en2 && src1->ne[3] == 1 && src1->ne[2] == 1 && n_row_blocks <= 36 && nunits >= 16) {
++                        if (n_row_blocks <= 24 && nunits >= 32) {
++                            launch_mul_mat_q_few<GGML_TYPE_Q8_0, 2, 1, false, false, 1, 4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
++                        } else {
++                            launch_mul_mat_q_few<GGML_TYPE_Q8_0, 2, 1, false, false, 1, 2>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
++                        }
++                        break;
++                    }
++                    launch_mul_mat_q_few<GGML_TYPE_Q8_0, 2, 1, false, false, 1>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
++                    break;
++                }
++            }
+             launch_mul_mat_q_few_tall<type, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+             break;
+         case 3:
+@@ -2620,9 +2644,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor *
+     // the row must hold a whole number of ring stages of the launched kernel
+     const int ncg          = ids ? 1 : mmq_few_ncg(ncols);
+     const int nmt          = ids ? 1 : mmq_few_nmt(src0->type, ncg, src0->ne[1], fp4);
+-    const bool small_k_q8_1u = !ids && src0->type == GGML_TYPE_Q8_0 && ncg == 1 && nmt == 1 && !fp4 && src0->ne[0] == QK_K;
++    const bool small_k_q8_1u = !ids && src0->type == GGML_TYPE_Q8_0 && ncg <= 2 && nmt == 1 && !fp4 && src0->ne[0] == QK_K;
+     if (!ids && src0->ne[0] < 8*QK_K) {
+-        if (src0->type != GGML_TYPE_Q8_0 || ncg != 1 || nmt != 1 || src0->ne[1] < 1024) {
++        if (src0->type != GGML_TYPE_Q8_0 || ncg > 2 || nmt != 1 || src0->ne[1] < 1024) {
+             return false;
+         }
+     }
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+index 19d34f8..751d7bb 100644
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -704,7 +704,7 @@ static void mul_mat_vec_f_cuda(
+ // Patch 0047+0048: Ampere BF16 Tensor-Core m16n8k16 Split-K kernel with cp.async.cg.L2::256B 128-bit double-buffered SMEM!
+ // Handles arbitrary nrows (including non-multiple-of-32 shapes like Qwen4 hc_ffn_down_inject [8192, 260])
+ // at full A100 SM occupancy via Split-K, streaming 16x32 BF16 tiles via 128-bit L2::256B async copies.
+-template <bool use_split_k>
++template <bool use_split_k, bool two_col_tiles = false>
+ static __global__ void mul_mat_bf16_tc_splitk(
+         const nv_bfloat16 * __restrict__ x,
+         const float       * __restrict__ y,
+@@ -734,7 +734,9 @@ static __global__ void mul_mat_bf16_tc_splitk(
+     // 4 warps x 2 stages x 16 rows x 32 bf16 (64 bytes, 16-byte aligned!) = 8 KB SMEM total
+     __shared__ uint32_t s_a[4][2][16][16]; // [warp][stage][row][16 uint32_t = 32 bf16]
+ 
+-    const float2 * y_ptr = (groupID < ncols_dst) ? (const float2 *) (y + (int64_t) groupID * stride_col_y) : nullptr;
++    const float2 * y_ptr0 = (groupID < ncols_dst) ? (const float2 *) (y + (int64_t) groupID * stride_col_y) : nullptr;
++    const float2 * y_ptr1 = (two_col_tiles && (groupID + 8) < ncols_dst)
++        ? (const float2 *) (y + (int64_t) (groupID + 8) * stride_col_y) : nullptr;
+ 
+     auto load_stage = [&](int stage, int k32) {
+         // 32 lanes copy 16 rows x 4 int4s = 64 int4s (2 cp.async per lane!)
+@@ -752,6 +754,7 @@ static __global__ void mul_mat_bf16_tc_splitk(
+     };
+ 
+     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
++    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
+ 
+     int k32_first = k32_beg + warp;
+     if (k32_first < k32_end) {
+@@ -779,9 +782,9 @@ static __global__ void mul_mat_bf16_tc_splitk(
+             const uint32_t a3 = s_a[warp][stage][groupID + 8][so + tid4 + 4];
+ 
+             uint32_t b0 = 0u, b1 = 0u;
+-            if (y_ptr) {
+-                const nv_bfloat162 vb0 = __float22bfloat162_rn(y_ptr[k2_base + so + tid4]);
+-                const nv_bfloat162 vb1 = __float22bfloat162_rn(y_ptr[k2_base + so + tid4 + 4]);
++            if (y_ptr0) {
++                const nv_bfloat162 vb0 = __float22bfloat162_rn(y_ptr0[k2_base + so + tid4]);
++                const nv_bfloat162 vb1 = __float22bfloat162_rn(y_ptr0[k2_base + so + tid4 + 4]);
+                 b0 = *reinterpret_cast<const uint32_t *>(&vb0);
+                 b1 = *reinterpret_cast<const uint32_t *>(&vb1);
+             }
+@@ -791,17 +794,38 @@ static __global__ void mul_mat_bf16_tc_splitk(
+                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
++
++            if constexpr (two_col_tiles) {
++                uint32_t c0 = 0u, c1 = 0u;
++                if (y_ptr1) {
++                    const nv_bfloat162 vc0 = __float22bfloat162_rn(y_ptr1[k2_base + so + tid4]);
++                    const nv_bfloat162 vc1 = __float22bfloat162_rn(y_ptr1[k2_base + so + tid4 + 4]);
++                    c0 = *reinterpret_cast<const uint32_t *>(&vc0);
++                    c1 = *reinterpret_cast<const uint32_t *>(&vc1);
++                }
++                asm volatile(
++                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
++                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
++                    : "+f"(e0), "+f"(e1), "+f"(e2), "+f"(e3)
++                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(c0), "r"(c1));
++            }
+         }
+         __syncwarp();
+         stage ^= 1;
+     }
+     cp_async_wait_all();
+ 
+-    __shared__ float smem[4][16][8];
++    __shared__ float smem[4][16][two_col_tiles ? 16 : 8];
+     smem[warp][groupID][2 * tid4 + 0]     = d0;
+     smem[warp][groupID][2 * tid4 + 1]     = d1;
+     smem[warp][groupID + 8][2 * tid4 + 0] = d2;
+     smem[warp][groupID + 8][2 * tid4 + 1] = d3;
++    if constexpr (two_col_tiles) {
++        smem[warp][groupID][8 + 2 * tid4 + 0]     = e0;
++        smem[warp][groupID][8 + 2 * tid4 + 1]     = e1;
++        smem[warp][groupID + 8][8 + 2 * tid4 + 0] = e2;
++        smem[warp][groupID + 8][8 + 2 * tid4 + 1] = e3;
++    }
+     __syncthreads();
+ 
+     if (tid < 128) {
+@@ -816,6 +840,17 @@ static __global__ void mul_mat_bf16_tc_splitk(
+                 dst[(int64_t) c * stride_col_dst + row] = sum;
+             }
+         }
++        if constexpr (two_col_tiles) {
++            const int c1 = c + 8;
++            if (row < nrows && c1 < ncols_dst) {
++                const float sum1 = smem[0][r][c1] + smem[1][r][c1] + smem[2][r][c1] + smem[3][r][c1];
++                if constexpr (use_split_k) {
++                    atomicAdd(&dst[(int64_t) c1 * stride_col_dst + row], sum1);
++                } else {
++                    dst[(int64_t) c1 * stride_col_dst + row] = sum1;
++                }
++            }
++        }
+     }
+ #else
+     GGML_UNUSED_VARS(x, y, dst, ncols_k, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, k_splits);
+@@ -1017,9 +1052,9 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+     switch (src0->type) {
+         case GGML_TYPE_F32: {
+             const float * src0_d = (const float *) src0->data;
+-            // Patch 0047: Multi-CTA tiny-row F32 fast path (e.g. ffn_gate_inp_shexp [2048, 1] x 8 toks: 8 CTAs vs 1!)
++            // Patch 0047+0059: Multi-CTA tiny-row F32 fast path (e.g. ffn_gate_inp_shexp [2048, 1] x 2..16 toks!)
+             if (!ids && !fusion && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+-                ne01 >= 1 && ne01 <= 8 && ncols_dst >= 2 && ncols_dst <= 8 &&
++                ne01 >= 1 && ne01 <= 8 && ncols_dst >= 2 && ncols_dst <= 16 &&
+                 ne00 >= 512 && (ne00 % 4) == 0 && (s01 % 4) == 0 && (stride_col_y % 4) == 0 &&
+                 ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 16) == 0) {
+                 const dim3 grid((unsigned) (ne01 * ncols_dst), 1, 1);
+@@ -1029,21 +1064,22 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+                     (int) s01, (int) stride_col_y, (int) stride_col_dst);
+                 break;
+             }
+-            // Patch 0051 (Wave 5B): Fast float4 L2-cached F32 matmul for ffn_gate_inp [2048, 256] x 2..8 toks (100% deterministic FP32!)
++            // Patch 0051+0059: Fast float4 L2-cached F32 matmul for ffn_gate_inp [2048, 256] x 2..8 & 16 toks!
+             if (!ids && !fusion && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+-                ne01 >= 32 && ne01 <= 1024 && ncols_dst >= 2 && ncols_dst <= 8 &&
++                ne01 >= 32 && ne01 <= 1024 && ((ncols_dst >= 2 && ncols_dst <= 8) || ncols_dst == 16) &&
+                 ne00 >= 512 && (ne00 % 512) == 0 && (s01 % 4) == 0 && (stride_col_y % 4) == 0 &&
+                 ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 16) == 0) {
+                 const dim3 grid((unsigned) ne01, 1, 1);
+                 const dim3 blk(128, 1, 1);
+                 switch ((int) ncols_dst) {
+-                    case 2: mul_mat_f32_vec4_fast<2><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+-                    case 3: mul_mat_f32_vec4_fast<3><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+-                    case 4: mul_mat_f32_vec4_fast<4><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+-                    case 5: mul_mat_f32_vec4_fast<5><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+-                    case 6: mul_mat_f32_vec4_fast<6><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+-                    case 7: mul_mat_f32_vec4_fast<7><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+-                    case 8: mul_mat_f32_vec4_fast<8><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
++                    case 2:  mul_mat_f32_vec4_fast<2><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
++                    case 3:  mul_mat_f32_vec4_fast<3><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
++                    case 4:  mul_mat_f32_vec4_fast<4><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
++                    case 5:  mul_mat_f32_vec4_fast<5><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
++                    case 6:  mul_mat_f32_vec4_fast<6><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
++                    case 7:  mul_mat_f32_vec4_fast<7><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
++                    case 8:  mul_mat_f32_vec4_fast<8><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
++                    case 16: mul_mat_f32_vec4_fast<16><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                 }
+                 break;
+             }
+@@ -1065,17 +1101,18 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+                     ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+                 break;
+             }
+-            // Patch 0047: Ampere BF16 Tensor-Core m16n8k16 Split-K fast path for ncols_dst=2..8 (hc_ffn_down_inject [8192,260], ssm_beta_alpha [2048,64], indexer.k_proj [2048,128])
++            // Patch 0047+0059: Ampere BF16 Tensor-Core m16n8k16 Split-K fast path for ncols_dst=2..16!
+             static const bool bf16_tc_en = []() {
+                 const char * e = getenv("GGML_CUDA_BF16_TC_FEW");
+                 return !e || e[0] == '\0' || atoi(e) != 0;
+             }();
+             if (bf16_tc_en && ampere_mma_available(cc) && !ids && !fusion &&
+                 ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+-                ncols_dst >= 2 && ncols_dst <= 8 &&
++                ncols_dst >= 2 && ncols_dst <= 16 &&
+                 ne00 >= 256 && (ne00 % 64) == 0 && (s01 % 8) == 0 && (stride_col_y % 2) == 0 &&
+                 ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 8) == 0) {
+                 const int n_rt  = (int) ((ne01 + 15) / 16);
++                const bool two_ct = (ncols_dst > 8);
+                 const int n_k64 = (int) (ne00 / 64);
+                 const int nsm   = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+                 int k_splits = 1;
+@@ -1088,13 +1125,25 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor
+                 const dim3 blk(128, 1, 1);
+                 if (k_splits > 1) {
+                     CUDA_CHECK(cudaMemsetAsync(dst_d, 0, (size_t) ne01 * ncols_dst * sizeof(float), ctx.stream()));
+-                    mul_mat_bf16_tc_splitk<true><<<grid, blk, 0, ctx.stream()>>>(
+-                        src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+-                        (int) s01, (int) stride_col_y, (int) stride_col_dst, k_splits);
++                    if (two_ct) {
++                        mul_mat_bf16_tc_splitk<true, true><<<grid, blk, 0, ctx.stream()>>>(
++                            src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
++                            (int) s01, (int) stride_col_y, (int) stride_col_dst, k_splits);
++                    } else {
++                        mul_mat_bf16_tc_splitk<true, false><<<grid, blk, 0, ctx.stream()>>>(
++                            src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
++                            (int) s01, (int) stride_col_y, (int) stride_col_dst, k_splits);
++                    }
+                 } else {
+-                    mul_mat_bf16_tc_splitk<false><<<grid, blk, 0, ctx.stream()>>>(
+-                        src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+-                        (int) s01, (int) stride_col_y, (int) stride_col_dst, 1);
++                    if (two_ct) {
++                        mul_mat_bf16_tc_splitk<false, true><<<grid, blk, 0, ctx.stream()>>>(
++                            src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
++                            (int) s01, (int) stride_col_y, (int) stride_col_dst, 1);
++                    } else {
++                        mul_mat_bf16_tc_splitk<false, false><<<grid, blk, 0, ctx.stream()>>>(
++                            src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
++                            (int) s01, (int) stride_col_y, (int) stride_col_dst, 1);
++                    }
+                 }
+                 break;
+             }
+@@ -1226,7 +1275,10 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
+                     return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+                 }();
+                 if (mmvf_small_rows && ampere_mma_available(cc) && src0_ne[1] <= 512 && src0_ne[0] >= 1024 &&
+-                        src0_ne[2]*src0_ne[3] == 1 && ne11 <= MMVF_MAX_BATCH_SIZE) {
++                        src0_ne[2]*src0_ne[3] == 1 &&
++                        (ne11 <= MMVF_MAX_BATCH_SIZE ||
++                         (ggml_cuda_is_aligned(src0, 16) && ne11 <= 16 && src0_ne[1] <= 8 && (src0_ne[0] % 4) == 0 && (src0_nb[1] % 16) == 0) ||
++                         (ggml_cuda_is_aligned(src0, 16) && ne11 == 16 && src0_ne[1] >= 32 && (src0_ne[0] % 512) == 0 && (src0_nb[1] % 16) == 0))) {
+                     return true;
+                 }
+                 if (ampere_mma_available(cc)) {
+@@ -1287,21 +1339,23 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
+         case GGML_TYPE_BF16:
+             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                 const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
+-                // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
+-                if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
+-                    return ne11 <= MMVF_MAX_BATCH_SIZE;
+-                }
+-                // MMF tiles 32 rows per block, so a matrix of few rows leaves most SMs idle while MMVF runs a block
+-                // per row: with a long enough K, MMVF wins for the small batches of speculative decoding as long as
+-                // its work (rows x batch) stays small relative to the SM count, with a budget that grows with K
++                // Patch 0047+0060: Ampere BF16 Tensor-Core m16n8k16 Split-K fast path for ncols_dst=2..16!
++                // Check BEFORE !should_use_mmf early return so non-mult32 rows (e.g. hc_ffn_down_inject [8192, 260])
++                // and small-K wide matrices (hc_ffn_up [256, 8192]) bypass cuBLAS / 1-warp MMF cleanly!
+                 static const bool mmvf_small_rows_bf16 = []() {
+                     const char * e = getenv("GGML_CUDA_MMVF_SMALL_ROWS");
+                     return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+                 }();
+-                if (mmvf_small_rows_bf16 && ampere_mma_available(cc) && src0_ne[1] <= 512 && src0_ne[0] >= 1024 &&
+-                        src0_ne[2]*src0_ne[3] == 1 && ne11 <= MMVF_MAX_BATCH_SIZE) {
++                if (mmvf_small_rows_bf16 && ampere_mma_available(cc) && src0_ne[2]*src0_ne[3] == 1 &&
++                        src0_ne[1] <= 512 && src0_ne[0] >= 1024 &&
++                        (ne11 <= MMVF_MAX_BATCH_SIZE ||
++                         (ggml_cuda_is_aligned(src0, 16) && ne11 <= 16 && type_src1 == GGML_TYPE_F32 && (src0_ne[0] % 64) == 0 && (src0_nb[1] % 16) == 0))) {
+                     return true;
+                 }
++                // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
++                if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
++                    return ne11 <= MMVF_MAX_BATCH_SIZE;
++                }
+                 if (src0_small && src0_ne[0] >= 1024) {
+                     const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
+                     const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 92c78ad..23c15ee 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -603,14 +603,9 @@ void llama_kv_cache::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, ll
+             p1 = std::numeric_limits<llama_pos>::max();
+         }
+ 
+-        for (uint32_t i = 0; i < cells.size(); ++i) {
+-            if (!cells.pos_in(i, p0, p1)) {
+-                continue;
+-            }
+-
+-            if (cells.seq_has(i, seq_id_src)) {
+-                cells.seq_add(i, seq_id_dst);
+-            }
++        const auto & sp = cells.seq_pos_get(seq_id_src);
++        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ++it) {
++            cells.seq_add(it->second, seq_id_dst);
+         }
+ 
+         return;
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 3f737e4..30d19ad 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -240,6 +240,20 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
+ }
+ 
+ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
++    // Incremental suffix sync (p0 > 0, p1 < 0) in unified mode: dst already shares [0, p0) with src,
++    // so only replace dst's [p0, inf) suffix in attn/idx caches in O(delta) and sync the O(1) recurrent tail!
++    if (p0 > 0 && p1 < 0 && mem_idx && mem_idx->get_n_stream() == 1 && get_mem_attn()->get_n_stream() == 1 &&
++        seq_id_src >= 0 && seq_id_dst >= 0 &&
++        seq_id_src < (llama_seq_id) LLAMA_MAX_SEQ && seq_id_dst < (llama_seq_id) LLAMA_MAX_SEQ) {
++        get_mem_recr()->seq_cp(seq_id_src, seq_id_dst, -1, -1);
++        get_mem_attn()->seq_rm(seq_id_dst, p0, -1);
++        get_mem_attn()->seq_cp(seq_id_src, seq_id_dst, p0, -1);
++        mem_idx->seq_rm(seq_id_dst, p0, -1);
++        mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, -1);
++        mem_idx_stale_set(seq_id_dst, p0);
++        return;
++    }
++
+     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
+     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
+ 
+@@ -247,9 +261,19 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
+ 
+     if (mem_idx) {
+         mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+-        // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
+-        // pooled keys, the destination rebuilds its layout and re-pools into the same rows
+-        mem_idx_stale_set(seq_id_dst, 0);
++        if (mem_idx->get_n_stream() == 1 && seq_id_src >= 0 && seq_id_dst >= 0 &&
++            seq_id_src < (llama_seq_id) LLAMA_MAX_SEQ && seq_id_dst < (llama_seq_id) LLAMA_MAX_SEQ) {
++            // Unified indexer cache: seq_id_dst shares seq_id_src's exact cells and already-computed pooled rep rows.
++            // Rebuilding only seq_id_dst's CPU layout and inheriting seq_id_src's staleness avoids re-pooling the entire
++            // prefix on every speculative tree step (keeping n_new_g stable for CUDA Graph reuse) and prevents
++            // compact_idx from clobbering pre-computed pooled keys from its 4096-row raw ring.
++            kpool_layout_invalidate(seq_id_dst);
++            mem_idx_stale[seq_id_dst] = mem_idx_stale[seq_id_src];
++        } else {
++            // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
++            // pooled keys, the destination rebuilds its layout and re-pools into the same rows
++            mem_idx_stale_set(seq_id_dst, 0);
++        }
+     }
+ }
+ 
+@@ -442,6 +466,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+ 
+     uint32_t n_pool_real = 0;
+     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
++    uint32_t n_seqs_ub   = 1; // distinct sequences in this ubatch (aligns kpool_pad quantum with n_kv=256!)
+     uint32_t n_new       = 0;
+     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
+ 
+@@ -453,8 +478,10 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+ namespace {
+ 
+ // The last padded pool is always unused.
+-uint32_t kpool_pad(uint32_t n_pool) {
+-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
++// Scale padding quantum by n_seqs_ub (64 for 1 seq, 128 for 2 seqs) so n_pool stays 100% in phase with n_kv (256 tokens)!
++uint32_t kpool_pad(uint32_t n_pool, uint32_t n_seqs = 1u) {
++    const uint32_t step = 64u * std::max<uint32_t>(1u, n_seqs);
++    return std::max<uint32_t>(step, GGML_PAD(n_pool + 1, step));
+ }
+ 
+ // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
+@@ -661,6 +688,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
+         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
+         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
+         st.n_pool_ub   = st.n_pool_real;
++        st.n_seqs_ub   = std::max<uint32_t>(1u, idx->get_n_seq_max());
+         // Patch 0059: In compact_idx mode, the raw ring holds only COMPACT_RAW_RING (4096) tokens,
+         // so reserving n_new = n_pool_real (e.g. 2.1M @ 8.39M) wastes 5+ GiB of worst-case GPU
+         // compute buffer (pushing 36 GB Macs over the 27 GiB IOGPU wired cap!). Cap reserve's
+@@ -883,6 +911,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+ 
+     // the indexer scores only the pools of the ubatch's sequences
+     st.n_pool_ub = 0;
++    st.n_seqs_ub = std::max<uint32_t>(1u, ubatch.n_seqs_unq);
+     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
+         st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+     }
+@@ -962,7 +991,8 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
+-    return kpool_pad(kpool_cur().n_pool_ub);
++    const auto & st = kpool_cur();
++    return kpool_pad(st.n_pool_ub, st.n_seqs_ub);
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+@@ -1001,7 +1031,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+     const auto & lay = mem->kpool_layout_get();
+ 
+     const uint32_t n_tokens = ubatch->n_tokens;
+-    const uint32_t n_pool   = kpool_pad(st.n_pool_ub);
++    const uint32_t n_pool   = kpool_pad(st.n_pool_ub, st.n_seqs_ub);
+     const bool     fill_pcell = (pool_cells->ne[0] == (int64_t) n_pool);
+     const bool     id_pidx    = (pool_idxs->ne[1] == 1 && n_pool > 1);
+     const bool     compact_mask = (pool_mask->type == GGML_TYPE_I32 && pool_mask->ne[0] == 2);
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index 0af0557..8adc698 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -336,6 +336,9 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
+             cell_src.seq_id.insert(seq_id_dst);
+             tail_dst.tail = tail_src.tail;
+         }
++        if (n_rs_seq != 0 && (size_t) seq_id_src < rs_idx.size() && (size_t) seq_id_dst < rs_idx.size()) {
++            rs_idx[seq_id_dst] = tail_src.tail >= 0 ? rs_idx[seq_id_src] : 0;
++        }
+     }
+ }
+ 
+-- 
+2.45.2
+
