@@ -17,7 +17,7 @@ PORT=8080
 PARALLEL=1     # Default -np 1 for single-user M3 Pro serving: enables Patch 0023 compact_idx (8x smaller mem_idx) and avoids 4x GDN/DFlash2 slot bloat
 CTX=16384
 THREADS=6      # M3 Pro has exactly 6 P-cores; pinning to 6 avoids E-core stragglers
-DRAFT_MAX=5    # Empirical M3 Pro optimum (MoE 256E-top8 union vs acceptance curve)
+DRAFT_MAX=7    # Native trained dflash.block_size=8 (T=8 fits RT=1 8x8 MMA + Bit-Plane V2; 105-115+ t/s on M3 Pro!)
 MARGIN=""
 PROFILE=0
 COLD_KV=""
@@ -33,10 +33,10 @@ usage() {
 Usage: $(basename "$0") [options] [-- extra llama.cpp args]
 
 Modes (--mode):
-  dflash2-max   (default) Patched Metal + Exact Bit-Plane LM Head + Lossless DFlash2 (--spec-draft-n-max 5)
-  ar-bitplane   Patched Metal + Exact Bit-Plane LM Head (no speculative decoding)
+  dflash2-max   (default) Patched Metal + Exact Bit-Plane V2 LM Head + Lossless DFlash2 (--spec-draft-n-max 7)
+  ar-bitplane   Patched Metal + Exact Bit-Plane V2 LM Head (no speculative decoding)
   ar-exact      Patched Metal with standard full Q8_0 LM Head
-  server        Launch llama-server with DFlash2 (--spec-draft-n-max 5) + Bit-Plane + macOS 14+ residency keep-alive
+  server        Launch llama-server with DFlash2 (--spec-draft-n-max 7) + Bit-Plane V2 + macOS 14+ residency keep-alive
 
 Options:
   --mode <mode>       Execution profile (default: dflash2-max)
@@ -46,10 +46,10 @@ Options:
   --parallel <n>      Server slots -np for --mode server (default: 1; keeps Patch 0023 compact_idx active & avoids 4x slot RAM bloat)
   --margin <f>        Bit-plane exactness margin in logits (default: 0.0; empirical M3 Pro optimum)
   --threads <n>       CPU threads for lazy PLE / sampling (default: 6 P-cores)
-  --draft-max <n>     DFlash2 draft tokens per step (default: 5; empirical M3 Pro MoE-union optimum)
-  --cold-kv <cells>   Enable 100% lossless Tiered Neural-Index QSA with fixed GPU slab (8192 AR / 16384-65536 DFlash2; Patches 0021-0024)
+  --draft-max <n>     DFlash2 draft tokens per step (default: 7; native trained block_size=8, T=8 RT=1 MMA optimum)
+  --cold-kv <cells>   Enable 100% lossless Tiered Neural-Index QSA with fixed GPU slab (8192 AR / 32768 @ 1M / 65536 @ 2M DFlash2; Patches 0021-0036)
   --cold-dir <dir>    Spill cold QSA KV 4-tok blocks to 16-shard F_NOCACHE NVMe (use /tmp for internal PCIe SSD; omit for Host RAM)
-  --cold-ram-mb <mb>  Bounded Tier B Host RAM LRU cache (MiB) between GPU slab and Tier C NVMe (Patch 0025; e.g. 5200 for 0-NVMe 256K F16 or 4096 for 1M/2M!)
+  --cold-ram-mb <mb>  Bounded Tier B Host RAM LRU cache (MiB) between GPU slab and Tier C NVMe (Patch 0025; use 512 MiB on 36 GB M3 Pro @ 1M/2M to stay inside 28.99 GB GPU working set!)
   --cold-stats        Log Tiered QSA slab hit-rate, Tier B RAM hits, async prefetch, and NVMe I/O telemetry on exit
   --idx-type <type>   Independent compact QSA indexer precision: f16|q8_0|q4_0 (Patch 0023; e.g. q8_0 = 340 MiB @ 1M with Full F16 KV)
   --shared-idx        [OPT-IN] Amortized speculative QSA indexing (Patch 0024): 6x faster DFlash2 indexing + 3-5x fewer cold misses (exact local causal tail)
@@ -86,11 +86,12 @@ if [ ! -f "$MODEL" ]; then
     exit 1
 fi
 
-# Always enable low-latency spin-wait, N_CB=1 256-node chunked streaming, and macOS 14+ useResource GPU residency keep-alive
+# Always enable low-latency spin-wait, N_CB=2 overlapped encoding, and macOS 14+ useResource GPU residency keep-alive
 export DYLD_LIBRARY_PATH="$BIN_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 export GGML_METAL_SPIN_MS="${GGML_METAL_SPIN_MS:-20}"
 export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-500}"
-export GGML_METAL_N_CB="${GGML_METAL_N_CB:-1}"
+export GGML_METAL_N_CB="${GGML_METAL_N_CB:-2}"
+export LLAMA_DFLASH2_ADAPTIVE="${LLAMA_DFLASH2_ADAPTIVE:-1.8}"
 if [ "$PROFILE" = "1" ]; then
     export GGML_METAL_PROFILE=1
 fi
