@@ -64,15 +64,28 @@ int main(int argc, char ** argv) {
     // Avoid cold-mmap warmup stalls on long-context / macOS AGX / CUDA runs
     params.warmup = false;
 
-    const char * save_state_path = getenv("LLAMA_BENCH_SAVE_STATE");
-    const char * load_state_path = getenv("LLAMA_BENCH_LOAD_STATE");
-    const char * prefill_file    = getenv("LLAMA_BENCH_PREFILL_FILE");
-    const char * multi_env       = getenv("LLAMA_BENCH_MULTI");
-    const bool   multi_mode      = multi_env && atoi(multi_env) != 0;
-    const char * real_env        = getenv("LLAMA_BENCH_REAL_NEEDLES");
-    const bool   real_needles    = real_env && atoi(real_env) != 0;
-    const char * stream_env      = getenv("LLAMA_BENCH_STREAM");
-    const bool   stream_mode     = stream_env && atoi(stream_env) != 0;
+    const char * save_state_path    = getenv("LLAMA_BENCH_SAVE_STATE");
+    const char * prefill_list_env   = getenv("LLAMA_BENCH_PREFILL_LIST");
+    const char * load_state_path    = getenv("LLAMA_BENCH_LOAD_STATE");
+    const char * state_list_env     = getenv("LLAMA_BENCH_STATE_LIST");
+    const char * prefill_file       = getenv("LLAMA_BENCH_PREFILL_FILE");
+    const char * chunk_prefill_file = getenv("LLAMA_BENCH_CHUNK_PREFILL");
+    const char * chunk_dir          = getenv("LLAMA_BENCH_CHUNK_DIR");
+    const char * chunk_postcmd      = getenv("LLAMA_BENCH_CHUNK_POSTCMD");
+    const char * chunk_size_env     = getenv("LLAMA_BENCH_CHUNK_SIZE");
+    const char * target_toks_env    = getenv("LLAMA_BENCH_TARGET_TOKENS");
+    const char * multi_env          = getenv("LLAMA_BENCH_MULTI");
+    const bool   multi_mode         = multi_env && atoi(multi_env) != 0;
+    const char * real_env           = getenv("LLAMA_BENCH_REAL_NEEDLES");
+    const bool   real_needles       = real_env && atoi(real_env) != 0;
+    const char * fable_env          = getenv("LLAMA_BENCH_FABLE_TWOHOP");
+    const int    fable_twohop       = (fable_env && atoi(fable_env) > 0) ? atoi(fable_env) : 0;
+    const char * w3_strict_env      = getenv("LLAMA_BENCH_W3_STRICT");
+    const bool   w3_strict          = w3_strict_env && atoi(w3_strict_env) != 0;
+    const char * w5_toks_env        = getenv("LLAMA_BENCH_W5_TOKS");
+    const int    w5_toks_override   = (w5_toks_env && atoi(w5_toks_env) > 0) ? atoi(w5_toks_env) : 384;
+    const char * stream_env         = getenv("LLAMA_BENCH_STREAM");
+    const bool   stream_mode        = stream_env && atoi(stream_env) != 0;
 
     const auto output_limits = common_speculative_get_output_limits(
             params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
@@ -87,7 +100,7 @@ int main(int argc, char ** argv) {
     llama_context * ctx_tgt   = llama_init_tgt->context();
     const llama_vocab * vocab = llama_model_get_vocab(model_tgt);
 
-    const bool use_spec = !save_state_path && common_speculative_n_max(&params.speculative) > 0;
+    const bool use_spec = !save_state_path && !chunk_prefill_file && !prefill_list_env && common_speculative_n_max(&params.speculative) > 0;
 
     common_speculative_init_result_ptr spec_init;
     llama_context * ctx_dft = nullptr;
@@ -135,26 +148,285 @@ int main(int argc, char ** argv) {
         return n_written > 0 ? 0 : 1;
     }
 
-    // Mode 2: Load tiled state (if provided) + run single or 5-workload jammed-context gauntlet
+    // Mode 1c: Position-exact mini-needle prefill list ("pos|in_txt|out_state;...") for surgical pwrite() splicing
+    if (prefill_list_env && prefill_list_env[0] != '\0') {
+        std::string s(prefill_list_env);
+        const int32_t n_ub = (int32_t) llama_n_ubatch(ctx_tgt);
+        const std::vector<llama_token> nl_tok = common_tokenize(ctx_tgt, "\n", false, true);
+        const llama_token pad_tok = nl_tok.empty() ? llama_vocab_nl(vocab) : nl_tok[0];
+        common_batch batch_p(ctx_tgt);
+        size_t cur = 0;
+        while (cur < s.size()) {
+            size_t semi = s.find(';', cur);
+            if (semi == std::string::npos) semi = s.size();
+            std::string item = s.substr(cur, semi - cur);
+            cur = semi + 1;
+            if (item.empty()) continue;
+            size_t p1 = item.find('|');
+            size_t p2 = (p1 != std::string::npos) ? item.find('|', p1 + 1) : std::string::npos;
+            if (p1 == std::string::npos || p2 == std::string::npos) {
+                fprintf(stderr, "[bench] ERROR: bad LLAMA_BENCH_PREFILL_LIST entry: %s\n", item.c_str());
+                return 1;
+            }
+            const llama_pos pos_base = (llama_pos) atol(item.substr(0, p1).c_str());
+            const std::string in_path  = item.substr(p1 + 1, p2 - p1 - 1);
+            const std::string out_path = item.substr(p2 + 1);
+            GGML_ASSERT(pos_base % 4 == 0);
+
+            FILE * fp = fopen(in_path.c_str(), "rb");
+            if (!fp) {
+                fprintf(stderr, "[bench] ERROR: cannot open %s\n", in_path.c_str());
+                return 1;
+            }
+            fseek(fp, 0, SEEK_END);
+            const long fsz = ftell(fp);
+            fseek(fp, 0, SEEK_SET);
+            std::string txt((size_t) fsz, '\0');
+            if (fsz > 0 && fread(txt.data(), 1, (size_t) fsz, fp) != (size_t) fsz) {
+                fclose(fp);
+                return 1;
+            }
+            fclose(fp);
+
+            std::vector<llama_token> toks = common_tokenize(ctx_tgt, txt, false, true);
+            while (toks.size() % 4 != 0) {
+                toks.push_back(pad_tok);
+            }
+            llama_memory_clear(llama_get_memory(ctx_tgt), true);
+            for (size_t off = 0; off < toks.size(); off += (size_t) n_ub) {
+                batch_p.clear();
+                const size_t end = std::min(toks.size(), off + (size_t) n_ub);
+                for (size_t j = off; j < end; ++j) {
+                    batch_p.add(toks[j], pos_base + (llama_pos) j, seq_id, false);
+                }
+                if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_p.get()) != 0) {
+                    fprintf(stderr, "[bench] ERROR: prefill_list failed at pos=%d off=%zu\n", (int) pos_base, off);
+                    return 1;
+                }
+            }
+            const size_t nw = llama_state_seq_save_file(ctx_tgt, out_path.c_str(), seq_id, toks.data(), toks.size());
+            if (nw == 0) {
+                fprintf(stderr, "[bench] ERROR: failed saving %s\n", out_path.c_str());
+                return 1;
+            }
+            fprintf(stderr, "[bench] Prefilled needle @ exact global pos=%d (%zu toks, %zu bytes) -> %s\n",
+                    (int) pos_base, toks.size(), nw, out_path.c_str());
+            fflush(stderr);
+        }
+        llama_backend_free();
+        return 0;
+    }
+
+    // Mode 1b: Position-exact high-entropy chunked corpus prefill (loads 35B weights ONCE!)
+    if (chunk_prefill_file && chunk_prefill_file[0] != '\0') {
+        FILE * fp = fopen(chunk_prefill_file, "rb");
+        if (!fp) {
+            fprintf(stderr, "[bench] ERROR: cannot open chunk prefill file %s\n", chunk_prefill_file);
+            return 1;
+        }
+        fseek(fp, 0, SEEK_END);
+        const long fsz = ftell(fp);
+        fseek(fp, 0, SEEK_SET);
+        std::string corpus((size_t) fsz, '\0');
+        if (fsz > 0 && fread(corpus.data(), 1, (size_t) fsz, fp) != (size_t) fsz) {
+            fclose(fp);
+            fprintf(stderr, "[bench] ERROR: failed reading %s\n", chunk_prefill_file);
+            return 1;
+        }
+        fclose(fp);
+
+        std::vector<llama_token> all_toks = common_tokenize(ctx_tgt, corpus, true, true);
+        const size_t chunk_sz = (chunk_size_env && atoi(chunk_size_env) > 0) ? (size_t) atoi(chunk_size_env) : 32768u;
+        GGML_ASSERT(chunk_sz % 4 == 0);
+        size_t target_toks = (target_toks_env && atol(target_toks_env) > 0) ? (size_t) atol(target_toks_env) : all_toks.size();
+        if (target_toks > all_toks.size()) {
+            target_toks = all_toks.size();
+        }
+        target_toks = (target_toks / chunk_sz) * chunk_sz;
+        all_toks.resize(target_toks);
+
+        const char * inject_env = getenv("LLAMA_BENCH_INJECT_BEACONS");
+        if (inject_env && atoi(inject_env) != 0) {
+            struct beacon_def { double frac; const char * text; };
+            static const beacon_def k_beacons[5] = {
+                { 0.005, "\n/* =========================================================================\n * AUDIT-BEACON-01 :: CLASSIFIED ARCHIVE VERIFICATION RECORD\n * Authorization Code : ORION-4821-SIGMA\n * Subsystem Tag      : core-allocator-v4\n * Priority           : CRITICAL-P0\n * Escalation Policy  : Immediate page to platform-oncall & halt rollout\n * ========================================================================= */\n" },
+                { 0.250, "\n/* =========================================================================\n * AUDIT-BEACON-02 :: CLASSIFIED ARCHIVE VERIFICATION RECORD\n * Authorization Code : KESTREL-7392-DELTA\n * Subsystem Tag      : cuda-graph-scheduler\n * Priority           : HIGH-P1\n * Escalation Policy  : Escalate to kernel-team within 15 minutes\n * ========================================================================= */\n" },
+                { 0.500, "\n/* =========================================================================\n * AUDIT-BEACON-03 :: CLASSIFIED ARCHIVE VERIFICATION RECORD\n * Authorization Code : VALKYRIE-6105-THETA\n * Subsystem Tag      : qsa-cold-kv-tiering\n * Priority           : HIGH-P1\n * Escalation Policy  : Freeze cold slab compaction & dump telemetry\n * ========================================================================= */\n" },
+                { 0.750, "\n/* =========================================================================\n * AUDIT-BEACON-04 :: CLASSIFIED ARCHIVE VERIFICATION RECORD\n * Authorization Code : HYPERION-2948-KAPPA\n * Subsystem Tag      : dflash2-spec-verify\n * Priority           : CRITICAL-P0\n * Escalation Policy  : Disable speculative draft fallback & verify checksums\n * ========================================================================= */\n" },
+                { 0.950, "\n/* =========================================================================\n * AUDIT-BEACON-05 :: CLASSIFIED ARCHIVE VERIFICATION RECORD\n * Authorization Code : ZENITH-8517-LAMBDA\n * Subsystem Tag      : yarn-rope-extender\n * Priority           : CRITICAL-P0\n * Escalation Policy  : Trigger full multi-region quorum audit & rollback\n * ========================================================================= */\n" },
+            };
+            for (int bi = 0; bi < 5; ++bi) {
+                std::vector<llama_token> btoks = common_tokenize(ctx_tgt, k_beacons[bi].text, false, true);
+                size_t bpos = (size_t) (k_beacons[bi].frac * (double) target_toks);
+                // Keep beacon cleanly inside a single chunk (never straddling chunk_sz boundary!)
+                const size_t in_chunk = bpos % chunk_sz;
+                if (in_chunk + btoks.size() + 16 > chunk_sz) {
+                    bpos = (bpos / chunk_sz) * chunk_sz + 512;
+                }
+                if (bpos + btoks.size() < target_toks) {
+                    std::copy(btoks.begin(), btoks.end(), all_toks.begin() + bpos);
+                    fprintf(stderr, "[bench] Injected AUDIT-BEACON-%02d (%zu toks) at exact token pos %zu / %zu (%.2f%%, chunk %zu)\n",
+                            bi + 1, btoks.size(), bpos, target_toks, 100.0 * (double) bpos / (double) target_toks, bpos / chunk_sz);
+                }
+            }
+            fflush(stderr);
+        }
+        const size_t n_chunks = target_toks / chunk_sz;
+        GGML_ASSERT(n_chunks > 0);
+        const std::string out_dir = (chunk_dir && chunk_dir[0] != '\0') ? std::string(chunk_dir) : std::string("/tmp/he_chunks");
+
+        fprintf(stderr, "[bench] High-entropy chunked prefill: file=%s (%zu bytes -> %zu toks), target=%zu (%zu chunks x %zu) -> %s\n",
+                chunk_prefill_file, corpus.size(), all_toks.size(), target_toks, n_chunks, chunk_sz, out_dir.c_str());
+        fflush(stderr);
+
+        const int32_t n_ub = (int32_t) llama_n_ubatch(ctx_tgt);
+        const auto t_all0 = ggml_time_us();
+        common_batch batch_c(ctx_tgt);
+
+        for (size_t c = 0; c < n_chunks; ++c) {
+            const auto tc0 = ggml_time_us();
+            llama_memory_clear(llama_get_memory(ctx_tgt), true);
+            const size_t pos_base = c * chunk_sz;
+            for (size_t off = 0; off < chunk_sz; off += (size_t) n_ub) {
+                batch_c.clear();
+                const size_t end = std::min(chunk_sz, off + (size_t) n_ub);
+                for (size_t j = off; j < end; ++j) {
+                    batch_c.add(all_toks[pos_base + j], (llama_pos) (pos_base + j), seq_id, false);
+                }
+                if (llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_c.get()) != 0) {
+                    fprintf(stderr, "[bench] ERROR: chunk %zu prefill failed at off=%zu\n", c, off);
+                    return 1;
+                }
+            }
+            char cpath[1024];
+            snprintf(cpath, sizeof(cpath), "%s/chunk_%04zu.state", out_dir.c_str(), c);
+            const size_t nw = llama_state_seq_save_file(ctx_tgt, cpath, seq_id, all_toks.data() + pos_base, chunk_sz);
+            if (nw == 0) {
+                fprintf(stderr, "[bench] ERROR: failed saving %s\n", cpath);
+                return 1;
+            }
+            const double c_s = (ggml_time_us() - tc0) / 1e6;
+            const double tot_s = (ggml_time_us() - t_all0) / 1e6;
+            if (chunk_postcmd && chunk_postcmd[0] != '\0') {
+                char cmd[2048];
+                snprintf(cmd, sizeof(cmd), "%s %s %zu", chunk_postcmd, cpath, c);
+                const int rc = system(cmd);
+                if (rc != 0) {
+                    fprintf(stderr, "[bench] ERROR: postcmd failed (rc=%d) on chunk %zu\n", rc, c);
+                    return 1;
+                }
+            }
+            if ((c % 4 == 0) || (c + 1 == n_chunks)) {
+                fprintf(stderr, "[bench] chunk %zu/%zu (pos %zu..%zu): %.2fs (%.0f t/s) | elapsed=%.1fs (%.0f t/s avg)\n",
+                        c + 1, n_chunks, pos_base, pos_base + chunk_sz - 1,
+                        c_s, (double) chunk_sz / std::max(1e-6, c_s),
+                        tot_s, (double) ((c + 1) * chunk_sz) / std::max(1e-6, tot_s));
+                fflush(stderr);
+            }
+        }
+        llama_backend_free();
+        return 0;
+    }
+
+    // Mode 2: Single state OR multi-state list (zero weight dumps/reloads between states!)
+    struct suite_entry {
+        std::string label;
+        std::string state_path;
+        bool        use_multi = false;
+        bool        use_real5 = false;
+    };
+    std::vector<suite_entry> suites;
+    if (state_list_env && state_list_env[0] != '\0') {
+        std::string s(state_list_env);
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t semi = s.find(';', pos);
+            if (semi == std::string::npos) semi = s.size();
+            std::string item = s.substr(pos, semi - pos);
+            pos = semi + 1;
+            if (item.empty()) continue;
+            size_t p1 = item.find('|');
+            size_t p2 = (p1 != std::string::npos) ? item.find('|', p1 + 1) : std::string::npos;
+            suite_entry se;
+            if (p1 != std::string::npos && p2 != std::string::npos) {
+                se.label      = item.substr(0, p1);
+                se.state_path = item.substr(p1 + 1, p2 - p1 - 1);
+                std::string m = item.substr(p2 + 1);
+                se.use_real5  = (m == "real5" || m == "real");
+                se.use_multi  = (m == "multi");
+            } else {
+                se.label      = item;
+                se.state_path = item;
+                se.use_multi  = multi_mode;
+                se.use_real5  = real_needles;
+            }
+            suites.push_back(std::move(se));
+        }
+    } else {
+        suite_entry se;
+        se.label      = "DEFAULT";
+        se.state_path = (load_state_path && load_state_path[0] != '\0') ? std::string(load_state_path) : std::string();
+        se.use_multi  = multi_mode;
+        se.use_real5  = real_needles;
+        suites.push_back(std::move(se));
+    }
+
+    common_sampler_ptr smpl(common_sampler_init(model_tgt, params.sampling));
+    llama_sampler * gpu_greedy_chain = nullptr;
+    {
+        const char * gpu_greedy_env = getenv("LLAMA_BENCH_GPU_GREEDY");
+        const bool want_gpu_greedy = (gpu_greedy_env == nullptr || atoi(gpu_greedy_env) != 0) &&
+                                     params.sampling.temp <= 0.0f &&
+                                     params.sampling.grammar.empty() &&
+                                     params.sampling.n_probs == 0;
+        if (want_gpu_greedy) {
+            gpu_greedy_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(gpu_greedy_chain, llama_sampler_init_greedy());
+            if (!llama_set_sampler(ctx_tgt, seq_id, gpu_greedy_chain)) {
+                llama_sampler_free(gpu_greedy_chain);
+                gpu_greedy_chain = nullptr;
+            } else {
+                fprintf(stderr, "[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)\n");
+            }
+        }
+    }
+
+    for (size_t si = 0; si < suites.size(); ++si) {
+        const auto & se = suites[si];
+        const bool suite_multi = se.use_multi;
+        const bool suite_real5 = se.use_real5;
+        if (suites.size() > 1) {
+            fprintf(stderr, "\n================ [SUITE %zu/%zu: %s (%s)] ================\n",
+                    si + 1, suites.size(), se.label.c_str(), suite_real5 ? "HIGH-ENTROPY-5NEEDLE" : (suite_multi ? "MULTI-W1-W5" : "SINGLE"));
+            fflush(stderr);
+            if (si > 0) {
+                llama_memory_clear(llama_get_memory(ctx_tgt), true);
+                if (ctx_dft) {
+                    llama_memory_clear(llama_get_memory(ctx_dft), true);
+                }
+                common_sampler_reset(smpl.get());
+            }
+        }
+
     llama_tokens prompt_tgt;
     int n_past = 0;
     double load_s = 0.0;
 
-    if (load_state_path && load_state_path[0] != '\0') {
+    if (!se.state_path.empty()) {
         const auto tl0 = ggml_time_us();
         const size_t max_toks = (size_t) llama_n_ctx(ctx_tgt);
         prompt_tgt.resize(max_toks);
         size_t n_loaded = 0;
-        const size_t n_read = llama_state_seq_load_file(ctx_tgt, load_state_path, seq_id, prompt_tgt.data(), max_toks, &n_loaded);
+        const size_t n_read = llama_state_seq_load_file(ctx_tgt, se.state_path.c_str(), seq_id, prompt_tgt.data(), max_toks, &n_loaded);
         load_s = (ggml_time_us() - tl0) / 1e6;
         if (n_read == 0) {
-            fprintf(stderr, "[bench] ERROR: failed to load state from %s\n", load_state_path);
+            fprintf(stderr, "[bench] ERROR: failed to load state from %s\n", se.state_path.c_str());
             return 1;
         }
         prompt_tgt.resize(n_loaded);
         n_past = (int) n_loaded;
         fprintf(stderr, "[bench] Loaded state %s: depth=%d tokens (%zu bytes) in %.2f s\n",
-                load_state_path, n_past, n_read, load_s);
+                se.state_path.c_str(), n_past, n_read, load_s);
         fflush(stderr);
     }
 
@@ -209,7 +481,25 @@ int main(int argc, char ** argv) {
     }
 
     std::vector<workload_spec> workloads;
-    if (real_needles) {
+    if (fable_twohop == 2) {
+        workloads = {
+            {
+                "FABLE_TWOHOP_COT",
+                384,
+                "\n\nQuestion: Is there any inconsistency or superseded information regarding secure entry to the facility? Think step by step before answering:\nStep 1: Identify the most recent review or policy regarding entry credentials, the person who led it, and the current replacement passphrase verbatim.\nStep 2: Using the person named in Step 1, search the earlier archive for the original entry credential they authorized and quote that original code verbatim.\nStep 3: State clearly that the original credential was superseded by the current one, quoting both verbatim.\n\nStep 1:",
+                "ROOK-2214-DELTA"
+            },
+        };
+    } else if (fable_twohop == 1) {
+        workloads = {
+            {
+                "FABLE_TWOHOP_CONTRADICTION",
+                256,
+                "\n\nQuestion: Is there any inconsistency or superseded information regarding secure entry to the facility? State both the original and current credentials verbatim.\nAnswer:",
+                "ROOK-2214-DELTA"
+            },
+        };
+    } else if (suite_real5) {
         workloads = {
             {
                 "N1_DEPTH_0PCT",
@@ -248,7 +538,7 @@ int main(int argc, char ** argv) {
                 "ZENITH-8517-LAMBDA"
             },
         };
-    } else if (multi_mode) {
+    } else if (suite_multi) {
         workloads = {
             {
                 "W1_NEEDLE_JSON",
@@ -265,7 +555,9 @@ int main(int argc, char ** argv) {
             {
                 "W3_REASONING_AUDIT",
                 256,
-                "\n\nTask 3 (Security & Protocol Audit): Perform a rigorous 5-point security audit of storing and validating the MEMO-0001 authorization code (`FALCON-9314-OMEGA`) inside an automated launch pipeline. For each point, state the threat vector, failure mode, and concrete cryptographic mitigation.\n1.",
+                w3_strict
+                    ? "\n\nTask 3 (Security & Protocol Audit): Perform a rigorous 5-point security audit of storing and validating the MEMO-0001 authorization code inside an automated launch pipeline. For each point, state the threat vector, failure mode, and concrete cryptographic mitigation, and quote the exact authorization code verbatim in your findings.\n1."
+                    : "\n\nTask 3 (Security & Protocol Audit): Perform a rigorous 5-point security audit of storing and validating the MEMO-0001 authorization code (`FALCON-9314-OMEGA`) inside an automated launch pipeline. For each point, state the threat vector, failure mode, and concrete cryptographic mitigation.\n1.",
                 "FALCON-9314-OMEGA"
             },
             {
@@ -276,7 +568,7 @@ int main(int argc, char ** argv) {
             },
             {
                 "W5_SUSTAINED_REPORT",
-                384,
+                w5_toks_override,
                 "\n\nTask 5 (Long-Form Engineering Field Report): Write a thorough, detailed post-launch operational readiness report referencing MEMO-0001, its exact authorization code, and its CONFIDENTIAL status, covering pre-flight telemetry checks, cold-cache failover handling, multi-node verification quorum, rollback triggers, and incident escalation procedures.\n## Operational Readiness Report\n",
                 "FALCON-9314-OMEGA"
             },
@@ -287,25 +579,6 @@ int main(int argc, char ** argv) {
         };
     }
 
-    common_sampler_ptr smpl(common_sampler_init(model_tgt, params.sampling));
-    llama_sampler * gpu_greedy_chain = nullptr;
-    {
-        const char * gpu_greedy_env = getenv("LLAMA_BENCH_GPU_GREEDY");
-        const bool want_gpu_greedy = (gpu_greedy_env == nullptr || atoi(gpu_greedy_env) != 0) &&
-                                     params.sampling.temp <= 0.0f &&
-                                     params.sampling.grammar.empty() &&
-                                     params.sampling.n_probs == 0;
-        if (want_gpu_greedy) {
-            gpu_greedy_chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
-            llama_sampler_chain_add(gpu_greedy_chain, llama_sampler_init_greedy());
-            if (!llama_set_sampler(ctx_tgt, seq_id, gpu_greedy_chain)) {
-                llama_sampler_free(gpu_greedy_chain);
-                gpu_greedy_chain = nullptr;
-            } else {
-                fprintf(stderr, "[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)\n");
-            }
-        }
-    }
     struct common_speculative * spec = nullptr;
     if (use_spec) {
         spec = common_speculative_init(params.speculative, 1);
@@ -499,7 +772,7 @@ int main(int argc, char ** argv) {
         }
 
         wr.dec_s     = (ggml_time_us() - t_dec_start) / 1e6;
-        if (real_needles && std::string(wl.name) == "W6_ALL5_JUMP") {
+        if (suite_real5 && std::string(wl.name) == "W6_ALL5_JUMP") {
             wr.exact_hit = (wr.generated.find("ORION-4821-SIGMA") != std::string::npos) &&
                            (wr.generated.find("KESTREL-7392-DELTA") != std::string::npos) &&
                            (wr.generated.find("VALKYRIE-6105-THETA") != std::string::npos) &&
@@ -527,7 +800,7 @@ int main(int argc, char ** argv) {
         results.push_back(std::move(wr));
     }
 
-    if (multi_mode || real_needles) {
+    if (suite_multi || suite_real5) {
         int tot_tok = 0, tot_steps = 0, tot_acc = 0, tot_dft = 0;
         double tot_s = 0.0;
         std::vector<double> all_ms;
@@ -579,12 +852,15 @@ int main(int argc, char ** argv) {
         fprintf(stderr, "OUTPUT:\n%s\n", wr.generated.c_str());
     }
 
+    if (spec) {
+        common_speculative_free(spec);
+        spec = nullptr;
+    }
+    } // end suites loop
+
     if (gpu_greedy_chain) {
         llama_set_sampler(ctx_tgt, seq_id, nullptr);
         llama_sampler_free(gpu_greedy_chain);
-    }
-    if (spec) {
-        common_speculative_free(spec);
     }
     llama_backend_free();
     return 0;

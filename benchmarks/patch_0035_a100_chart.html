@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    color: var(--foreground, #e5e7eb);
+    line-height: 1.4;
+  }
+  .wrap { width: 100%; display: flex; flex-direction: column; gap: 12px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+  .kpi {
+    background: var(--card, rgba(255,255,255,0.04));
+    border: 1px solid var(--border, rgba(255,255,255,0.1));
+    border-radius: var(--radius, 8px);
+    padding: 12px 12px;
+  }
+  .kpi-label {
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted-foreground, #9ca3af); font-weight: 600;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 19px; font-weight: 700; margin-top: 3px;
+    color: var(--foreground, #f3f4f6);
+  }
+  .kpi-sub {
+    font-size: 10.5px; color: var(--muted-foreground, #9ca3af); margin-top: 2px;
+  }
+  .c1 { color: var(--chart-1, #60a5fa); }
+  .c2 { color: var(--chart-2, #34d399); }
+  .c3 { color: var(--chart-3, #f59e0b); }
+  .c4 { color: var(--chart-4, #a78bfa); }
+
+  .panel {
+    background: var(--card, rgba(255,255,255,0.04));
+    border: 1px solid var(--border, rgba(255,255,255,0.1));
+    border-radius: var(--radius, 8px);
+    padding: 16px;
+  }
+  .panel-head {
+    display: flex; justify-content: space-between; align-items: baseline;
+    gap: 8px; margin-bottom: 10px; flex-wrap: wrap;
+  }
+  .panel-title { font-size: 13px; font-weight: 650; }
+  .panel-sub { font-size: 11px; color: var(--muted-foreground, #9ca3af); }
+  .legend { display: flex; gap: 14px; font-size: 11px; color: var(--muted-foreground, #9ca3af); }
+  .leg-item { display: flex; align-items: center; gap: 5px; }
+  .swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+
+  .split { display: grid; grid-template-columns: 1.05fr 0.95fr; gap: 10px; }
+  table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  th {
+    text-align: left; font-weight: 600; color: var(--muted-foreground, #9ca3af);
+    padding: 4px 6px; border-bottom: 1px solid var(--border, rgba(255,255,255,0.1));
+    font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em;
+  }
+  td {
+    padding: 5px 6px; border-bottom: 1px solid var(--border, rgba(255,255,255,0.06));
+    font-family: var(--font-mono, ui-monospace, monospace); font-size: 10.5px;
+  }
+  td.txt { font-family: var(--font-sans, system-ui, sans-serif); }
+  tr:last-child td { border-bottom: none; }
+  .num { text-align: right; }
+  .badge {
+    display: inline-block; padding: 1px 6px; border-radius: 999px;
+    font-size: 9.5px; font-weight: 600; font-family: var(--font-mono, monospace);
+  }
+  .b-ok { background: color-mix(in srgb, var(--success, #22c55e) 18%, transparent); color: var(--success, #4ade80); }
+  .b-warn { background: color-mix(in srgb, var(--warning, #f59e0b) 18%, transparent); color: var(--warning, #fbbf24); }
+  .b-info { background: color-mix(in srgb, var(--chart-1, #60a5fa) 18%, transparent); color: var(--chart-1, #60a5fa); }
+  .audit-list { display: flex; flex-direction: column; gap: 7px; font-size: 11px; }
+  .audit-row {
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+    padding-bottom: 6px; border-bottom: 1px solid var(--border, rgba(255,255,255,0.06));
+  }
+  .audit-row:last-child { border-bottom: none; padding-bottom: 0; }
+  .audit-k { font-weight: 600; color: var(--foreground, #f3f4f6); }
+  .audit-v { color: var(--muted-foreground, #9ca3af); font-size: 10.5px; margin-top: 1px; }
+  .foot { font-size: 10px; color: var(--muted-foreground, #9ca3af); }
+
+  @media (max-width: 560px) {
+    .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    .split { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Max Live Context</div>
+      <div class="kpi-val c1">25.17M</div>
+      <div class="kpi-sub">24&times; native &middot; 1&times; A100-80GB</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">25.17M Shared Decode</div>
+      <div class="kpi-val c2">68.41 t/s</div>
+      <div class="kpi-sub">84.47 peak &middot; 5/5 HIT</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">2.10M Native HBM2e</div>
+      <div class="kpi-val c4">186.14 t/s</div>
+      <div class="kpi-sub">n_max=7 (+21.2%) &middot; 242.7 W4</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">25.17M Cold DMA</div>
+      <div class="kpi-val c3">2.28 ms</div>
+      <div class="kpi-sub">per 10L &middot; 84.4% slab &middot; 0 B SSD</div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <div>
+        <div class="panel-title">Single-Card A100-SXM4-80GB Scaling: 2.10M &rarr; 25.17M Tokens (Patch 0035, 0 B SSD Wear)</div>
+        <div class="panel-sub">Qwen4-35B-A3B-Q4_K_M + Lossless DFlash2 &middot; Steady (W2&ndash;W5) bars &amp; peak burst markers</div>
+      </div>
+      <div class="legend">
+        <span class="leg-item"><span class="swatch" style="background:var(--chart-1,#60a5fa)"></span>Lossless Steady</span>
+        <span class="leg-item"><span class="swatch" style="background:var(--chart-2,#34d399)"></span>--shared-idx Steady</span>
+        <span class="leg-item"><span class="swatch" style="background:var(--chart-3,#f59e0b);border-radius:50%"></span>Peak Workload</span>
+      </div>
+    </div>
+    <svg id="scaling-svg" viewBox="0 0 680 230" width="100%" height="230" role="img" aria-label="Single A100-80GB decode throughput from 2.10M to 25.17M tokens"></svg>
+  </div>
+
+  <div class="split">
+    <div class="panel">
+      <div class="panel-head" style="margin-bottom:6px">
+        <div class="panel-title">Latency &amp; Cold-Tier Scaling (A100-80GB)</div>
+        <div class="panel-sub">p50 ms/step &amp; 10L DMA</div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Depth</th><th>KV</th><th class="num">Lossless</th><th class="num">Shared</th><th class="num">DMA/10L</th><th class="num">Hit</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>2.10M*</td><td>Q8/Q8</td><td class="num">18.04ms</td><td class="num">18.30ms</td><td class="num">0.00ms</td><td class="num"><span class="badge b-ok">5/5</span></td></tr>
+          <tr><td>6.29M</td><td>Q8/Q8</td><td class="num">26.47ms</td><td class="num">24.14ms</td><td class="num">2.65ms</td><td class="num"><span class="badge b-ok">5/5</span></td></tr>
+          <tr><td>8.39M</td><td>Q8/Q8</td><td class="num">28.87ms</td><td class="num">26.01ms</td><td class="num">2.83ms</td><td class="num"><span class="badge b-info">W1&check;</span></td></tr>
+          <tr><td>12.58M</td><td>Q8/Q8</td><td class="num">35.81ms</td><td class="num">30.83ms</td><td class="num">3.49ms</td><td class="num"><span class="badge b-info">W1&check;</span></td></tr>
+          <tr><td>16.78M</td><td>Q8/Q4</td><td class="num">41.13ms</td><td class="num">34.13ms</td><td class="num">3.12ms</td><td class="num"><span class="badge b-ok">5/5</span></td></tr>
+          <tr><td>20.97M</td><td>Q4/Q4</td><td class="num">52.91ms</td><td class="num">37.93ms</td><td class="num">2.27ms</td><td class="num"><span class="badge b-ok">5/5</span></td></tr>
+          <tr><td><b>25.17M</b></td><td>Q4/Q4</td><td class="num">60.32ms</td><td class="num"><b>41.72ms</b></td><td class="num"><b>2.28ms</b></td><td class="num"><span class="badge b-ok">5/5</span></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head" style="margin-bottom:6px">
+        <div class="panel-title">Honest Audit &amp; Ablation Ledger</div>
+        <div class="panel-sub">Verified limits</div>
+      </div>
+      <div class="audit-list">
+        <div class="audit-row">
+          <div>
+            <div class="audit-k">1,688-File 100% Unique Codebase (40GB)</div>
+            <div class="audit-v">2M: 192.3 / 208.7 t/s (86.7% slab) &middot; 4.19M: 147.8 t/s (210.4 peak, 87.8% slab) &mdash; faster than tiled!</div>
+          </div>
+          <span class="badge b-ok">PASS</span>
+        </div>
+        <div class="audit-row">
+          <div>
+            <div class="audit-k">DFlash2 n_max=7 (block_size=8, 2.10M)</div>
+            <div class="audit-v">153.5 &rarr; 186.14 t/s (+21.2%); W5 768t prose +33.2% (180.4 t/s), W3 +18.5%.</div>
+          </div>
+          <span class="badge b-ok">+21.2%</span>
+        </div>
+        <div class="audit-row">
+          <div>
+            <div class="audit-k">16.78M Q4_0 vs Q8_0 Key Ablation</div>
+            <div class="audit-v">Q4_0 K hits 5/5 (100%), cuts DMA 4.50&rarr;3.35 ms/10L (+45% RAM depth, +4.8 ms FA).</div>
+          </div>
+          <span class="badge b-ok">NULL&check;</span>
+        </div>
+        <div class="audit-row">
+          <div>
+            <div class="audit-k">Fable Two-Hop Paraphrase (19&ndash;23M gap)</div>
+            <div class="audit-v">400K Control hit; 20.97M Fail-Recency (incl. CoT); 25.17M Matched 0035 &amp; 0036v2 Fail-Confabulate (0036v2 +4.4ms float4, 21.5&times; faster than v1).</div>
+          </div>
+          <span class="badge b-warn">LIMIT</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="foot">*2.10M Native HBM2e uses 100% VRAM (zero cold splits); n_max=7 hits 186.14 t/s steady. Single-point needle recall verified verbatim to 25.17M; cross-referenced two-hop paraphrase across 19&ndash;23M remains an open sparse-selection frontier (E025).</div>
+</div>
+
+<script>
+(function() {
+  const data = [
+    { label: "2.10M*", sub: "Native",   lossless: 169.62, shared: 170.08, peak: 242.69 },
+    { label: "6.29M",  sub: "6x",       lossless: 116.06, shared: 120.64, peak: 166.11 },
+    { label: "8.39M",  sub: "8x",       lossless: 113.95, shared: 109.54, peak: 152.63 },
+    { label: "12.58M", sub: "12x",      lossless:  89.22, shared: 104.50, peak: 138.36 },
+    { label: "16.78M", sub: "16x",      lossless:  72.39, shared:  76.79, peak: 111.84 },
+    { label: "20.97M", sub: "20x",      lossless:  51.28, shared:  77.75, peak:  92.27 },
+    { label: "25.17M", sub: "24x",      lossless:  44.74, shared:  68.41, peak:  84.47 },
+  ];
+
+  const svg = document.getElementById("scaling-svg");
+  const ns = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, text) => {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, v);
+    if (text !== undefined) n.textContent = text;
+    return n;
+  };
+
+  const W = 680, H = 230, ml = 38, mr = 14, mt = 18, mb = 36;
+  const pw = W - ml - mr, ph = H - mt - mb;
+  const maxY = 260;
+  const yOf = v => mt + ph - (v / maxY) * ph;
+
+  // Gridlines
+  for (const tick of [0, 50, 100, 150, 200, 250]) {
+    const y = yOf(tick);
+    svg.appendChild(el("line", {
+      x1: ml, x2: W - mr, y1: y, y2: y,
+      stroke: "var(--border, rgba(255,255,255,0.1))",
+      "stroke-dasharray": tick === 0 ? "" : "3,3",
+      "stroke-width": tick === 0 ? "1.2" : "1"
+    }));
+    svg.appendChild(el("text", {
+      x: ml - 6, y: y + 3.5, "text-anchor": "end",
+      fill: "var(--muted-foreground, #9ca3af)",
+      "font-size": "10", "font-family": "var(--font-mono, monospace)"
+    }, String(tick)));
+  }
+
+  const groupW = pw / data.length;
+  const barW = 24;
+  const gap = 4;
+  const peakPts = [];
+
+  data.forEach((d, i) => {
+    const cx = ml + i * groupW + groupW / 2;
+    const x1 = cx - barW - gap / 2;
+    const x2 = cx + gap / 2;
+
+    // Lossless bar
+    const y1 = yOf(d.lossless);
+    svg.appendChild(el("rect", {
+      x: x1, y: y1, width: barW, height: yOf(0) - y1, rx: 3,
+      fill: "var(--chart-1, #60a5fa)"
+    }));
+    svg.appendChild(el("text", {
+      x: x1 + barW / 2, y: y1 - 4, "text-anchor": "middle",
+      fill: "var(--chart-1, #60a5fa)", "font-size": "9.5", "font-weight": "600",
+      "font-family": "var(--font-mono, monospace)"
+    }, Math.round(d.lossless)));
+
+    // Shared bar
+    const y2 = yOf(d.shared);
+    svg.appendChild(el("rect", {
+      x: x2, y: y2, width: barW, height: yOf(0) - y2, rx: 3,
+      fill: "var(--chart-2, #34d399)"
+    }));
+    svg.appendChild(el("text", {
+      x: x2 + barW / 2, y: y2 - 4, "text-anchor": "middle",
+      fill: "var(--chart-2, #34d399)", "font-size": "9.5", "font-weight": "600",
+      "font-family": "var(--font-mono, monospace)"
+    }, Math.round(d.shared)));
+
+    // Peak point
+    peakPts.push([cx, yOf(d.peak), d.peak]);
+
+    // X labels
+    svg.appendChild(el("text", {
+      x: cx, y: H - 18, "text-anchor": "middle",
+      fill: "var(--foreground, #e5e7eb)", "font-size": "10.5", "font-weight": "650",
+      "font-family": "var(--font-mono, monospace)"
+    }, d.label));
+    svg.appendChild(el("text", {
+      x: cx, y: H - 5, "text-anchor": "middle",
+      fill: "var(--muted-foreground, #9ca3af)", "font-size": "9.5",
+      "font-family": "var(--font-sans, sans-serif)"
+    }, d.sub));
+  });
+
+  // Peak polyline + dots + labels
+  const pathD = peakPts.map((p, i) => (i === 0 ? "M" : "L") + p[0].toFixed(1) + "," + p[1].toFixed(1)).join(" ");
+  svg.appendChild(el("path", {
+    d: pathD, fill: "none", stroke: "var(--chart-3, #f59e0b)",
+    "stroke-width": "1.8", "stroke-dasharray": "4,3"
+  }));
+  peakPts.forEach(([x, y, val]) => {
+    svg.appendChild(el("circle", {
+      cx: x, cy: y, r: 3.5, fill: "var(--chart-3, #f59e0b)",
+      stroke: "var(--card, #111827)", "stroke-width": "1.2"
+    }));
+    svg.appendChild(el("text", {
+      x: x, y: y - 7, "text-anchor": "middle",
+      fill: "var(--chart-3, #f59e0b)", "font-size": "9.5", "font-weight": "700",
+      "font-family": "var(--font-mono, monospace)"
+    }, Math.round(val) + " pk"));
+  });
+})();
+</script>
+</body>
+</html>
