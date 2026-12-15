@@ -818,3 +818,24 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 | **`4.19M` Single (`4,194,337` · `4×`!)** | `SHARED_IDX=1 + EXPAND=8` | `6.49s` / **`0.77s`** | **`35.79 t/s`** | **`83.28` / `115.67 ms`** | **`7.81 ms/10L` · `77.1%` hit** | **`EXACT HIT`** |
 
 - **Patch & Launcher:** `patches/0053-Patch-0053-Metal-Bleed-Dry-Apple9-simdgroup_matrix-Q.patch` (`12739fd`), updated `scripts/run_qwen4_m3pro.sh` (dropped `VCAP=98K`, added `LLAMA_DFLASH_DUAL_SCHED=1`, `--mmap-state`, `--expand`, `--stratified`).
+
+---
+
+### E040 — Operation Metal Bleed-Dry II (`Patch 0055`, `420f345` + `Patch 0054` Harvest): Breaking `80+ t/s` Single-User (`81.06–82.57 t/s`) & `80.68 t/s` Multi-User (`-np 4`) at Full `248,320` Vocab + Apple9 `24 MB` SLC MoE Grouping Law
+- **Date:** 2026-12-15 (`Apple M3 Pro 36 GB UMA`, 18-core Apple9 Metal 3 GPU, `150 GB/s`, `llama.cpp` `m3pro-hyperopt` `420f345`)
+- **Goal:** Attack the `#1` remaining M3 Pro decode bottleneck (`Q4_K` MoE = `~40%` of GPU time), audit `qwen4exp.cpp` `can_reuse()` graph reuse, and harvest `Patch 0054` (`6e06b68`, `ctx_synced` guard + event-wait) on Metal — with zero accuracy sacrifice and full `248,320` vocab.
+- **Verified Live Scoreboard (`Apple M3 Pro 36 GB`, Full `248,320` Vocab, `0` Further Weight Quantization, `1505/1505` `MTL0` `MUL_MAT_ID` PASS):**
+
+| Benchmark (Apple M3 Pro 36 GB, Full 248K Vocab) | Config | Target Eval (`ms/tok`) | Decode (`t/s`) | Accept / Reuse | Parity |
+|---|---|---:|---:|---|---|
+| **`0K` Single (`n=256`, Raw `n_max=7`)** | `Patch 0054+0055`, `DUAL_SCHED=1` | **`6.25 ms`** (`49.99 ms/step`!) | **`78.54 t/s`** (vs `77.82` P0053) | `49.03%` · **`55/61` (`90.2%`) reused** | **100% SHA-256 `b1d0f970`** |
+| **`0K` Single (`n=256`, `ADAPTIVE=2.4`)** | `Patch 0054+0055`, default launcher | **`7.03 ms`** (`2953.3 ms`) | **`81.06 t/s`** (vs `78.92` P0053) | `58.89%` · `21/61` reused | **100% SHA-256 `b1d0f970`** |
+| **`0K` Single (`n=256`, `ADAPTIVE=3.0`)** | `Patch 0054+0055`, aggressive MoE stop | **`7.32 ms`** (`2890.9 ms`) | **`82.57 t/s`** (**NEW ALL-TIME RECORD!**) | **`63.52%`** · `18/61` reused | **100% SHA-256 `b1d0f970`** |
+| **`server-multi` (`-np 4`, `n_max=3`, `512` tok)** | `Patch 0054+0055`, Full 248K Vocab | — | **`80.68 t/s` agg · `28.74 t/s`/user** | **`+28.9%`/user vs R11 `VCAP=98K` (`22.3`)!** | **100% `slot0_sha 5d320cc3`** |
+| **`server-batch` (`-np 16` AR, `2,048` tok)** | `GRP=0` vs opt-in `GRP=13` (`simd_ballot`) | — | **`116.02`** vs **`115.97 t/s`** (`0.04%` tie!) | `T=16` breakeven on 24 MB SLC | **100% bit-exact** |
+
+- **Key Architectural Discoveries & Honest Rejections (Apple9 Kill Ledger):**
+  1. **Barrier-Free `simd_ballot` Expert-Grouped Fused `Q4_K` `gate+up+SwiGLU` (`kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu`, opt-in `GGML_METAL_MOE_GRP_GATE=T`):** Eliminated `map0`, `zero`, `ggml_metal_op_concurrency_reset` (80 GPU drain barriers/step!), and dynamic `for (j < cnt)` DRAM stack spills (`31.66 → 14.00 ms` at `T=16`!). Proved the **Apple9 24 MB SLC MoE Grouping Law**: because `40` unique experts' `ffn_down_exps` (`23.6 MB`) fits completely inside Apple9's `24 MB` SLC (`7.39 ms` = `95%` of zero-duplicate DRAM floor!) and ungrouped `gate_up_swiglu` (`14.43 ms`) gets `4×` `y`-reuse + SLC hits, ungrouped wins `T <= 12` and ties `simd_ballot` at `T = 16` (`17.652s` vs `17.659s`) — so we keep `simd_ballot` cleanly **opt-in** (ideal for 8 MB SLC M1/M2 Macs!).
+  2. **Honest Reverts:** `LLAMA_METAL_FIFO_EVENT=1` (`-2.4 ms/step` slower on Metal `ctx_dft` across both idle-GPU pairs: `80.51 → 77.39 t/s`, `78.54 → 75.35 t/s` — `ev_layer_inp_read` acts as a prompt `IOGPU` CB flush!), `split_ballot` `ffn_down_exps` (`pp16: 203.45 → 156.19 t/s`, lost `N_R0_Q4_K_SPLIT=8` 4-row half-warp reuse), `nr0=4` ungrouped `gate_up_swiglu` (`pp8: 133.92 → 125.48 t/s`), `GATED_DELTA_NET` `float4` (`1.55 → 1.59–2.01 ms`), `Q8_0` `[4096,2048]` `nsg=16` (noise `-0.14 ms`), and `LLAMA_DFLASH2_SUFFIX=8` (`74.66` vs `74.88 t/s`).
+  3. **`can_reuse()` Audit:** Verified `kpool_pad=64` + `n_pad=256` ALREADY gives `90.2%` (`55/61`) reuse on fixed `n_max=7`.
+- **Patch:** `patches/0055-Patch-0055-Metal-Bleed-Dry-II-Barrier-free-simd_ball.patch` (`420f345`).

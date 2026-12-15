@@ -40,7 +40,7 @@ Modes (--mode):
   ar-bitplane   Patched Metal + Exact Bit-Plane V2 LM Head (no speculative decoding)
   ar-exact      Patched Metal with standard full Q8_0 LM Head
   server        Launch llama-server with DFlash2 (--spec-draft-n-max 7, -np 1) + Bit-Plane V2 + residency keep-alive
-  server-multi  Launch llama-server multi-user DFlash2 (-np 4, --spec-draft-n-max 3, T<=16 RT=2; 79.7 t/s agg, 22.3/user)
+  server-multi  Launch llama-server multi-user DFlash2 (-np 4, --spec-draft-n-max 3, T<=16 RT=2; 80.7 t/s agg, 28.7/user @ full 248K vocab)
   server-batch  Launch llama-server max-throughput AR batching (-np 16 -kvu -ctk q8_0 -ctv q8_0; 134.1 t/s agg, 4.49x AR)
 
 Options:
