@@ -26,6 +26,9 @@ COLD_RAM_MB=""
 COLD_STATS=0
 IDX_TYPE=""
 SHARED_IDX=0
+MMAP_STATE=0
+TOP_K_EXPAND=""
+TOP_K_STRATIFIED=""
 EXTRA_ARGS=()
 
 usage() {
@@ -53,8 +56,11 @@ Options:
   --cold-dir <dir>    Spill cold QSA KV 4-tok blocks to 16-shard F_NOCACHE NVMe (use /tmp for internal PCIe SSD; omit for Host RAM)
   --cold-ram-mb <mb>  Bounded Tier B Host RAM LRU cache (MiB) between GPU slab and Tier C NVMe (Patch 0025; use 512 MiB on 36 GB M3 Pro @ 1M/2M to stay inside 28.99 GB GPU working set!)
   --cold-stats        Log Tiered QSA slab hit-rate, Tier B RAM hits, async prefetch, and NVMe I/O telemetry on exit
-  --idx-type <type>   Independent compact QSA indexer precision: f16|q8_0|q4_0 (Patch 0023; e.g. q8_0 = 340 MiB @ 1M with Full F16 KV)
+  --idx-type <type>   Independent compact QSA indexer precision: f16|q8_0|q4_0 (Patch 0023/0051; q4_0 uses Apple9 simdgroup_matrix MMA!)
   --shared-idx        [OPT-IN] Amortized speculative QSA indexing (Patch 0024): 6x faster DFlash2 indexing + 3-5x fewer cold misses (exact local causal tail)
+  --mmap-state        Zero-copy mmap state-file cold KV backing (Patch 0037: 0.2s instant boot, 0 B duplicate SSD writes!)
+  --expand <W>        [OPT-IN] 10us bitonic global-hit window expansion W in 2..32 (Patch 0051: boosts multi-hop recall & slab hit rate)
+  --stratified <S:W>  [OPT-IN] Windowed temporal stratification S:W, composable with --expand (Patch 0051)
   --profile           Enable GGML_METAL_PROFILE=1 hardware per-op GPU timing dump (Patch 0016)
   -h, --help          Show this help
 EOF
@@ -76,6 +82,9 @@ while [[ $# -gt 0 ]]; do
         --cold-stats)  COLD_STATS=1; shift ;;
         --idx-type)   IDX_TYPE="$2"; shift 2 ;;
         --shared-idx) SHARED_IDX=1; shift ;;
+        --mmap-state) MMAP_STATE=1; shift ;;
+        --expand)     TOP_K_EXPAND="$2"; shift 2 ;;
+        --stratified) TOP_K_STRATIFIED="$2"; shift 2 ;;
         --profile)    PROFILE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --)        shift; EXTRA_ARGS+=("$@"); break ;;
@@ -94,7 +103,8 @@ export GGML_METAL_SPIN_MS="${GGML_METAL_SPIN_MS:-20}"
 export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-500}"
 export GGML_METAL_N_CB="${GGML_METAL_N_CB:-2}"
 export LLAMA_DFLASH2_ADAPTIVE="${LLAMA_DFLASH2_ADAPTIVE:-2.4}"
-export GGML_METAL_BP_DRAFTER_VCAP="${GGML_METAL_BP_DRAFTER_VCAP:-98304}"
+export LLAMA_DFLASH_DUAL_SCHED="${LLAMA_DFLASH_DUAL_SCHED:-1}"
+# Note (A100 Kill Ledger / Patch 0048): Keep full 248,320 vocab (VCAP=0) — Qwen4 BPE stores vital code/format tokens >98,304!
 if [ "$PROFILE" = "1" ]; then
     export GGML_METAL_PROFILE=1
 fi
@@ -117,6 +127,15 @@ if [ -n "$IDX_TYPE" ]; then
 fi
 if [ "$SHARED_IDX" = "1" ]; then
     export LLAMA_QSA_SHARED_IDX=1
+fi
+if [ "$MMAP_STATE" = "1" ]; then
+    export LLAMA_QSA_COLD_MMAP_STATE=1
+fi
+if [ -n "$TOP_K_EXPAND" ]; then
+    export GGML_METAL_TOP_K_EXPAND="$TOP_K_EXPAND"
+fi
+if [ -n "$TOP_K_STRATIFIED" ]; then
+    export GGML_METAL_TOP_K_STRATIFIED="$TOP_K_STRATIFIED"
 fi
 
 COMMON_FLAGS=(

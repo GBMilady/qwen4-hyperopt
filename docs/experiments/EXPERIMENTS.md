@@ -793,3 +793,28 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   6. `mul_mat_f32_small_rows_vec4` (`mmvf.cu`): averaged `13.0 µs` vs `mul_mat_vec_f`'s `9.83–10.1 µs` (`+0.15–0.18 ms/step` slower) — reverted in `Patch 0050` final (`6e69f6c`), immediately dropping `4K p50` from `14.69 → 14.41 ms` (`W2 = 14.30 ms`)!
 - **Note on Greedy Acceptance Variance:** `mul_mat_bf16_tc_splitk<true>` uses FP32 `atomicAdd` across Split-K blocks (`~1e-7` ULP tie-break variance on rare greedy ties), so kernel progress is anchored on step-time **`p50` / `p95`** (`17.58 → 14.41 ms` at `4K`; `27.73 → 25.97 ms` lossless & `22.14 → 19.54 ms` shared at `8.36M`), while `t/s` ranges reflect live greedy trajectories.
 - **Archives & Patches:** All 43 logs & 3 `nsys` `.sqlite` profiles (`27.02 MiB`) archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/operation_bleed_dry_archive.tar.gz` (extracted in `operation_bleed_dry/`); patches exported as `patches/0047..0050*.patch`.
+
+---
+
+### E039 — Operation Metal Bleed-Dry (`Patch 0053`, `12739fd`): Porting A100 Breakthroughs to Apple M3 Pro (`48.31 t/s` `5/5` Heavy Multi & `82.72 t/s` Peak @ `1M`, `42.11 t/s` @ `2M`, and `35.79 t/s` / `p50 83.28 ms` @ `4.19M` `4×` Native on a 36 GB Laptop!)
+- **Date:** 2026-12-15 (`Apple M3 Pro 36 GB UMA`, 18-core Apple9 Metal 3 GPU, `150 GB/s`, `llama.cpp` `m3pro-hyperopt` `12739fd`)
+- **Goal:** Port the highest-ROI breakthroughs from CUDA Operation Bleed-Dry (`Patches 0036–0050`) directly to Apple9 Metal (`Patch 0053`) with zero further weight quantization and full `248,320` vocab (dropping `VCAP=98K` per the A100 Kill Ledger).
+- **Kernels & Fusions Shipped (`MTL0` Unit Tests: `264/264` `LIGHTNING_INDEXER`, `18/18` `DSV4_HC_PRE`, `TOP_K`, `TOP_K_MASK` — 100% PASS):**
+  1. **Apple9 `simdgroup_matrix` `Q4_0` `LIGHTNING_INDEXER` (`fa_aux.metal`):** `kernel_lightning_indexer_mma_q4_0_rt{1..4}_kc4` + `prefill_q4_0` (`72 B/key` vs `136 B/key` `Q8_0` = **`1.89×` less LPDDR5 traffic & `K_idx` RAM**; `0.72 GiB` total compact `Q4_0` `K_idx` at `4.19M`!).
+  2. **Metal Dual-Output Bitonic `top_k_rows` Fusion (`misc.metal`, `ggml-metal-fusion.cpp`, `ggml-metal-context.m`):** `GGML_METAL_FUSION_TOP_K_ROWS_DUAL` fires on `10/10` QSA layers (`9.2 µs` avg, `0×` unfused left; MIDCB-aware!).
+  3. **Metal `DSV4_HC_PRE + RMS_NORM + MUL` Fusion (`misc.metal`, `ggml-metal-fusion.cpp`):** 256-thread `float4` register-resident `simd_sum` kernel (`n_embd <= 4096`).
+  4. **Metal `TOP_K` Global-Hit Window Expansion (`GGML_METAL_TOP_K_EXPAND=W`) + Composable `STRATIFIED+EXPAND` (`GGML_METAL_TOP_K_STRATIFIED=S:W`) (`argsort.metal`, `ggml-metal-ops.cpp`):** Zero-extra-scratch in-place `~10 µs` TG bitonic window expansion + `float4` NMS temporal stratification.
+- **Verified Live Scoreboard (`Apple M3 Pro 36 GB`, Full `248,320` Vocab, `0 B` SSD Writes via `Patch 0037` Zero-Copy `mmap`, `slab=32768`, `Q4_0/Q4_0 + Q4_0` MMA `K_idx` on `1M–4.19M`, `Q8_0/Q8_0` on `0K`):**
+
+| Benchmark (Apple M3 Pro 36 GB) | Mode / Config | Load / Query | Decode (`t/s`) | `p50` / `p95` (`ms/step`) | Cold KV (`ms/10L`) / Slab Hit | Accuracy |
+|---|---|---|---:|---|---|---|
+| **`0K` Single (`n=256`, `Q8_0/Q8_0`)** | `DUAL_SCHED=1 + P0053`, full 248K vocab | — | **`77.82` (`78.92` `dt=2.4`)** | — | — | **100% SHA-256 `b1d0f970`** |
+| **`1M` Heavy Multi (`W1–W5`, `1,287` tok)** | **Full Lossless** + `EXPAND=8` (`-ub 16`) | `1.33s` / `0.44–0.73s` | **`48.31` steady (`63.48` `W4` pk!)** | **`76.48` / `94.63 ms`** | **`4.12 ms/10L` · `90.6%` hit** | **`5/5 (100%)` `EXACT HIT`** |
+| **`1M` Single (`1,048,609` tok)** | **Full Lossless** + `EXPAND=8 + MIDCB=1` | `1.33s` / `0.79s` | **`82.72 t/s`** | **`71.29` / `79.12 ms`** | **`1.96 ms/10L` · `78.3%` hit** | **`EXACT HIT`** |
+| **`1M` Single (`1,048,609` tok)** | `SHARED_IDX=1 + EXPAND=8 + STRAT=16:8` | `1.33s` / `4.36s` | `34.79 t/s` | **`68.81` / `90.06 ms`** | `8.67 ms/10L` · `76.2%` hit | **`EXACT HIT`** |
+| **`2M` Single (`2,097,185` tok)** | **Full Lossless** + `EXPAND=8` | `2.80s` / `8.75s` | **`42.11 t/s`** (`+96.6%` vs old!) | **`97.67` / `157.35 ms`** | `19.90 ms/10L` · **`83.7%` hit** | **`EXACT HIT`** |
+| **`2M` Single (`2,097,185` tok)** | `SHARED_IDX=1 + EXPAND=8` | `3.44s` / `7.60s` | **`35.18 t/s`** | **`81.27` / `120.28 ms`** | `11.31 ms/10L` · `74.1%` hit | **`EXACT HIT`** |
+| **`4.19M` Single (`4,194,337` · `4×`!)** | **Full Lossless** + `EXPAND=8` | `5.42s` / `22.74s` | **`26.46 t/s`** | **`88.21` / `131.96 ms`** | `17.25 ms/10L` · **`81.1%` hit** | **`EXACT HIT`** |
+| **`4.19M` Single (`4,194,337` · `4×`!)** | `SHARED_IDX=1 + EXPAND=8` | `6.49s` / **`0.77s`** | **`35.79 t/s`** | **`83.28` / `115.67 ms`** | **`7.81 ms/10L` · `77.1%` hit** | **`EXACT HIT`** |
+
+- **Patch & Launcher:** `patches/0053-Patch-0053-Metal-Bleed-Dry-Apple9-simdgroup_matrix-Q.patch` (`12739fd`), updated `scripts/run_qwen4_m3pro.sh` (dropped `VCAP=98K`, added `LLAMA_DFLASH_DUAL_SCHED=1`, `--mmap-state`, `--expand`, `--stratified`).
