@@ -271,6 +271,30 @@ int main(int argc, char ** argv) {
             }
             fflush(stderr);
         }
+        const char * inject_fable_env = getenv("LLAMA_BENCH_INJECT_FABLE");
+        if (inject_fable_env && atoi(inject_fable_env) != 0) {
+            struct fable_def { double frac; const char * label; const char * text; };
+            static const fable_def k_fable[4] = {
+                { 0.050, "FACT-A (ROOK-DELTA)",  "\n\nDirective 7A: vault access code ROOK-2214-DELTA, authorized by Dr. Imura.\n\n" },
+                { 0.320, "DECOY-1 (ROOK-GAMMA)", "\n\nDirective 7B (deprecated test stub): sandbox access code ROOK-2214-GAMMA, authorized by Dr. Sato.\n\n" },
+                { 0.640, "DECOY-2 (HERON-LIMA)", "\n\nField Note 19: staging relay token HERON-0455-LIMA, logged by Ops Desk.\n\n" },
+                { 0.940, "FACT-B (HERON-KILO)",  "\n\nFollowing the Imura review, all prior entry credentials were voided; the replacement passphrase is HERON-0455-KILO.\n\n" },
+            };
+            for (int fi = 0; fi < 4; ++fi) {
+                std::vector<llama_token> ftoks = common_tokenize(ctx_tgt, k_fable[fi].text, false, true);
+                size_t fpos = (size_t) (k_fable[fi].frac * (double) target_toks);
+                const size_t in_chunk = fpos % chunk_sz;
+                if (in_chunk + ftoks.size() + 16 > chunk_sz) {
+                    fpos = (fpos / chunk_sz) * chunk_sz + 1024;
+                }
+                if (fpos + ftoks.size() < target_toks) {
+                    std::copy(ftoks.begin(), ftoks.end(), all_toks.begin() + fpos);
+                    fprintf(stderr, "[bench] Injected FABLE %s (%zu toks) at exact token pos %zu / %zu (%.2f%%, chunk %zu)\n",
+                            k_fable[fi].label, ftoks.size(), fpos, target_toks, 100.0 * (double) fpos / (double) target_toks, fpos / chunk_sz);
+                }
+            }
+            fflush(stderr);
+        }
         const size_t n_chunks = target_toks / chunk_sz;
         GGML_ASSERT(n_chunks > 0);
         const std::string out_dir = (chunk_dir && chunk_dir[0] != '\0') ? std::string(chunk_dir) : std::string("/tmp/he_chunks");
