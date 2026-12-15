@@ -888,3 +888,32 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   3. **`FUSE_TOPK=1` with `EXPAND=0` at `33.55M`:** Re-proved Fable's Contiguity Law (`5/5 HIT`, `29.3%` accept, but scattered picks drove `qsa-cold` from `4.33 → 299.72 ms/10L`!) — solved completely by **`Patch 0055`** composing `FUSE_TOPK=1 + EXPAND=12` + exact causal score marking!
   4. **`Patch 0055` v1 `__restrict__` aliasing + uninitialized `score[p]` bug:** Caught immediately by auditing `88–98%` acceptance loops on `W2–W5`; fixed in v2 (`top_k_mark_expanded_scores_kernel`) restoring clean `32–37%` acceptance and **`5/5 (100%)` `EXACT HIT`** on `33.55M` `100%` Lossless!
 - **Archives & Patches:** All Wave 5–8 logs & `nsys` `.sqlite` profiles (`p0051`, `p0052`, `p0053`, `p0054`, `p0054_33m`, `p0055_33m`) archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/operation_bleed_dry_2_archive.tar.gz` (extracted in `operation_bleed_dry_2/`); patches exported as `patches/0051..0055*.patch`.
+
+---
+
+### E042 — Wave 8 Metal Port (`Patch 0057`): Fused `LIGHTNING_INDEXER + TOP_K + EXPAND` + `2×` TG-Load / `24`-Register Apple9 MMA Upgrade (`1.58×–1.62×` Faster QSA Indexing @ `4.19M–8.39M`, `-12.6..-24.8 ms/step`, `100%` Exact!)
+- **Date:** 2026-12-15 (`Apple M3 Pro 36 GB UMA`, 18-core Apple9 Metal 3 GPU, `150 GB/s`, `llama.cpp` `m3pro-hyperopt` `Patch 0057`)
+- **Goal:** Port CUDA Wave 8 (`c190a63`) Fused `LIGHTNING_INDEXER + TOP_K + EXPAND` + exact causal score marking directly to Apple9 Metal (`Q4_0` & `Q8_0` MMA), discover the exact Apple9 `24 MB` SLC score-tensor crossover, and verify 100% exact parity + live `4.19M` (`4×` native) end-to-end gains with zero accuracy sacrifice.
+- **Implementation (`9` Metal files: `fa_aux.metal`, `argsort.metal`, `ggml-metal-{impl.h,device.{h,m,cpp},fusion.{h,cpp},ops.cpp}`):**
+  1. **5-Stage Zero-Score-DRAM Fusion (`GGML_METAL_FUSION_LIGHTNING_INDEXER_TOP_K`, `outs={0}`):** Stage 1 `kernel_li_seed_sample_mma` (8-key coalesced Apple9 MMA, bit-exact with Stage 3!) → Stage 2 `kernel_li_seed_select_thresh` (1-TG/row 4-pass MSB radix select + counter zero) → Stage 3 `kernel_lightning_indexer_mma_pruned` (register threshold prune + per-token `simd_ballot` coalesced append, **0 score DRAM writes**) → Stage 4 `kernel_li_finalize_topk` (1-TG/row MSB radix select writing `top_k_dst` + winning `score_dst[idx]`) → Stage 5 composable `10 µs` in-place `kernel_top_k_global_window_expand` + `kernel_top_k_mark_expanded_scores` (`score[c] = (c >= lo && c < hi) ? 0.0f : -INFINITY`). Lazy `20.0 MiB` `MTLResourceStorageModePrivate` scratch (`0 B` when inactive).
+  2. **`2×` TG-Load + `24`-Register Apple9 MMA Upgrade (Both Unfused & Fused `Q4_0`/`Q8_0`):** Hoisted `sq[r0][q_idx0/q_idx1]` across `s=0,1` & `s=2,3` (`2×` fewer TG loads, zero inner branches) and staged `w`/`mb`/`thresh` in 128 B TG arrays.
+  3. **Apple9 `24 MB` SLC Auto-Threshold:** Engages automatically when `n_kv >= 524288 && n_kv * n_batch >= 4194304` (`score_dst >= 16 MiB`: `B=8 @ >=2.1M`, `B=4 @ >=4.19M`, `B=2 @ >=8.39M`; override `GGML_METAL_LI_FUSE_TOPK=0|1`; blocked when `STRATIFIED` is active).
+- **Verified Unit Tests & Parity (`100%` PASS):** `264/264` `MTL0` `LIGHTNING_INDEXER`, `534/534` `MTL0` `TOP_K`, and `14/14` exact parity (`Q4_0` & `Q8_0`, `B ∈ {1,4,8}`, `EXPAND=0` & `EXPAND=8` with `-INFINITY`-poisoned `score_dst`: `bad_rows=0, bad_score=0`).
+- **Verified `Q4_0` `B=8` Microbench (`10` QSA Layers, `k_top=512`, `Apple M3 Pro`):**
+
+| Context (`n_kv`, `score_dst` @ `B=8`) | Pre-`0057` Unfused (`ms/10L`) | `0057` Unfused (`2×` TG-Load) | **`0057` Fused `LI+TOP_K`** | Total Speedup (`ms/step`) | Auto-Policy (`24 MB` SLC Law) |
+|---|---:|---:|---:|---|---|
+| **`512K` (`131K`, `4.2 MB`)** | `7.75 ms` | **`4.20 ms`** | `5.31 ms` | `-3.55 ms` (`1.85×`) | Unfused (fits in 24 MB SLC) |
+| **`1.05M` (`262K`, `8.4 MB`)** | `10.98 ms` | **`7.11 ms`** | `7.73 ms` | `-3.87 ms` (`1.54×`) | Unfused (fits in 24 MB SLC) |
+| **`2.10M` (`524K`, `16.8 MB`)** | `20.25 ms` | `13.04 ms` | **`12.63 ms`** | **`-7.62 ms` (`1.60×`)** | **Fused AUTO-ON** (SLC eviction!) |
+| **`4.19M` (`1.05M`, `33.6 MB`)** | `34.16 ms` | `24.27 ms` | **`21.58 ms`** | **`-12.58 ms` (`1.58×`)** | **Fused AUTO-ON** (`>24 MB` spill!) |
+| **`8.39M` (`2.10M`, `67.1 MB`)** | `65.00 ms` | `47.25 ms` | **`40.22 ms`** | **`-24.78 ms` (`1.62×`)** | **Fused AUTO-ON** (`>24 MB` spill!) |
+
+- **Verified Live `4.19M` (`4,194,337` tok, `4×` Native!) End-to-End A/B (`Qwen4-35B-A3B-Cyber-Q4_K_M + DFlash2 n_max=7`, `EXPAND=8`, `Q4_0/Q4_0 + Q4_0 K_idx`, `mmap` `0 B` SSD wear):**
+  - **Hardware `GGML_METAL_PROFILE=1` (`[1048640, 5]`):** `1.35 + 0.62 = 1.97 ms/L` (`FUSE=0`) → **`1.75 ms/L`** (`FUSE=AUTO`, `f=2`, **`-2.15 ms/step` pure GPU** at `B=5`!); `[1048640, 2]` stays auto-unfused in SLC (`0.96 ms/L`).
+  - **Full Lossless + `EXPAND=8` (`n=256`, `100%` identical `182/532 = 34.2%` accept & `NEEDLE=EXACT HIT`):**
+    - Pair 1: `142.13 ms/step` (`p50 140.06 ms`, `23.89 t/s`) → **`133.09 ms/step` (`p50 131.96 ms`, `25.51 t/s`, `-9.04 ms/step`, `+6.8%`!)**.
+    - Pair 2: `155.51 ms/step` (`p95 216.46 ms`, `21.83 t/s`) → **`150.98 ms/step` (`p95 187.01 ms`, `22.48 t/s`, `-4.53 ms/step`, `p95 -29.45 ms`!)**.
+  - **`SHARED_IDX=1 + EXPAND=8` (`n=256`, `100%` identical `216/329 = 65.7%` accept & `NEEDLE=EXACT HIT`):** `p50 99.22 → 96.92 ms` (`51.25–55.91 t/s`, `query 2.64 → 0.70 s`).
+- **Patch:** `patches/0057-Patch-0057-Metal-Wave-8-Fused-LIGHTNING_INDEXER-TOP_.patch`.
+
