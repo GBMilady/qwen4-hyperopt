@@ -1,0 +1,34 @@
+0.00.184.853 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.00.566.736 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.00.587.359 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.00.726.697 W llama_context: n_ctx_seq (4198400) > n_ctx_train (1048576) -- possible training context overflow
+0.00.865.539 I cmn          init: llama threadpool init, n_threads = 6
+0.00.865.604 I common_speculative_init_result: loading draft model '/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.00.994.476 W llama_context: n_ctx_seq (4198400) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /Volumes/External NVMe/Models/.tmp_ab_4m_trueyarn.state: depth=4194304 tokens (25211943780 bytes) in 13.64 s
+0.14.879.676 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.14.879.679 I common_speculative_impl_draft_dflash: - n_max=5, n_min=0, p_min=0.00
+0.14.879.680 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.14.880.293 I init: DFlash target features via device buffer
+[WORKLOAD] W1_NEEDLE_JSON       depth=4194337 query_ms=2554.4 tok=128 steps=32 dec_s=6.885 tps=18.59 mean_ms=215.14 p50=205.40 p95=256.63 accept=63.2% (96/152) hit=YES
+[WORKLOAD] W2_CODEGEN_CPP       depth=4194549 query_ms=2554.1 tok=261 steps=66 dec_s=11.571 tps=22.56 mean_ms=175.32 p50=166.98 p95=221.50 accept=59.1% (195/330) hit=YES
+[WORKLOAD] W3_REASONING_AUDIT   depth=4194881 query_ms=2083.5 tok=256 steps=56 dec_s=8.813 tps=29.05 mean_ms=157.37 p50=150.96 p95=193.01 accept=71.9% (200/278) hit=YES
+[WORKLOAD] W4_TABLE_SYNTHESIS   depth=4195190 query_ms=1408.9 tok=259 steps=64 dec_s=9.470 tps=27.35 mean_ms=147.98 p50=142.54 p95=176.19 accept=62.1% (195/314) hit=YES
+[WORKLOAD] W5_SUSTAINED_REPORT  depth=4195525 query_ms=2128.0 tok=384 steps=148 dec_s=22.280 tps=17.23 mean_ms=150.54 p50=146.68 p95=193.32 accept=32.1% (236/735) hit=YES
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=13.64 depth=4194337..4195909 tok=1288 steps=366 dec_s=59.019 tps=21.82 mean_ms=161.26 p50=152.07 p95=218.86 accept=51.0% (922/1809) W1_NEEDLE=EXACT HIT
+STEADY(W2-W5): tok=1160 steps=334 dec_s=52.135 tps=22.25 mean_ms=156.09 p50=150.01 p95=205.42 accept=49.8% (826/1657)
+W1_OUTPUT_SNIPPET:
+ {
+  "code": "FALCON-9314-OMEGA",
+  "source": "MEMO-0001",
+  "status": "CONFIDENTIAL"
+}
+
+Question: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.
+
+{
+  "code": "FALCON-931
+[qsa-cold] Zero-Copy mmap State (slab=65536, ram=0 blk/L, shards=0, stride=2304B, pf=32, io=0): steps=3830, gpu_hits=5136983 (71.0%), ram_hits=0 (0.0%), nvme=2102458, flushes=0, pf=0/913 (0.0%, wait=0.00 ms/10L), avg=8013.5 us/L (80.14 ms/10L)

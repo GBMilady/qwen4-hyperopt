@@ -1,6 +1,6 @@
-# Verbatim Primary Benchmark Logs (`A100-40GB` & `A100-80GB`)
+# Verbatim Primary Benchmark Logs (`A100-40GB`, `A100-80GB`, & `M3 Pro`)
 
-Raw, unmodified `.log` and `.stream.txt` outputs archived from `NVIDIA A100-SXM4-40GB` and `NVIDIA A100-SXM4-80GB` runs backing `Patches 0027–0060` in [`README.md`](../../README.md) and [`docs/experiments/EXPERIMENTS.md`](../../docs/experiments/EXPERIMENTS.md). (Apple M3 Pro `E001–E009` primary JSON snapshots live in [`benchmarks/`](../); M3 Pro `E039–E046` runs were recorded directly in `EXPERIMENTS.md` and will be archived here on future local runs.)
+Raw, unmodified `.log` and `.stream.txt` outputs archived from `NVIDIA A100-SXM4-40GB`, `NVIDIA A100-SXM4-80GB`, and `Apple M3 Pro` runs backing `Patches 0027–0063` in [`README.md`](../../README.md) and [`docs/experiments/EXPERIMENTS.md`](../../docs/experiments/EXPERIMENTS.md). (Apple M3 Pro `E001–E009` primary JSON snapshots live in [`benchmarks/`](../).)
 
 ### Evaluation Regime Tags
 - **`Continuous`** — Single uninterrupted sequential prefill with zero `llama_memory_clear` resets (full recurrent GDN + KV state across the entire sequence).
@@ -40,3 +40,12 @@ Raw, unmodified `.log` and `.stream.txt` outputs archived from `NVIDIA A100-SXM4
 | [`p0027_1m_continuous_hbm.txt`](a100-40gb/p0027_1m_continuous_hbm.txt) | `0027` (`E016`) | **Continuous (`1,048,576`)** | Single-pass `1M` full-HBM2e prefill (**`2,161.2 t/s`**) + decode (**`127.5 t/s`**), `EXACT HIT` |
 | [`p0032_965k_continuous_real_codebase.log`](a100-40gb/p0032_965k_continuous_real_codebase.log) (+ [`.stream.txt`](a100-40gb/p0032_965k_continuous_real_codebase.stream.txt)) | `0032` (`E021–E022`) | **Continuous (`965,328`)** | Uninterrupted single-pass real unique codebase prefill (`0` flushes, `256K` slab) + **`6/6` (100%) needle & all-5 jump HIT** at `139–168 t/s` |
 | [`p0034_2m_shared_n7.log`](a100-40gb/p0034_2m_shared_n7.log), [`4m`](a100-40gb/p0034_4m_shared_n5.log), [`6m`](a100-40gb/p0034_6m_shared_n5.log) | `0034` (`E024`) | 4K-Tiled Stress (`2M–6.29M`) | `A100-40GB` `2M / 4.19M / 6.29M` gauntlet |
+
+## `m3pro/` (`Apple M3 Pro 36 GB`, `150 GB/s`, `Patch 0063`)
+
+| File | Patch / Tool | Regime | Headline Receipt |
+|---|---|---|---|
+| [`p0063_4m_A_seedrope_lossless.log`](m3pro/p0063_4m_A_seedrope_lossless.log) | `0063` (`tile_state_rope --no-rope`) | 4K-Tiled Frozen Seed-RoPE (`4.19M`) | Control Lossless: `29.69 t/s` steady (`p50=102.8 ms`), `41.4%` accept, `88.4%` slab (`4/5` HIT, `W1` `EXACT HIT`) |
+| [`p0063_4m_B_trueyarn_lossless.log`](m3pro/p0063_4m_B_trueyarn_lossless.log) | `0063` (`tile_state_rope --rope-scale 4`) | **4K-Tiled Exact `4×` YaRN + `H_256` (`4.19M`)** | True-YaRN Lossless: `22.25 t/s` (`W3 29.05 t/s`), **`51.0%` accept (`+9.6 pp`)**, `71.0%` slab, **`5/5 (100%)` `EXACT HIT`!** |
+| [`p0063_4m_A_seedrope_shared.log`](m3pro/p0063_4m_A_seedrope_shared.log) | `0063` (`tile_state_rope --no-rope`) | 4K-Tiled Frozen Seed-RoPE (`4.19M`) | Control Shared: `34.80 t/s` steady (`p50=85.6 ms`), `43.1%` accept, `86.2%` slab (`5/5` HIT) |
+| [`p0063_4m_B_trueyarn_shared.log`](m3pro/p0063_4m_B_trueyarn_shared.log) | `0063` (`tile_state_rope --rope-scale 4`) | **4K-Tiled Exact `4×` YaRN + `H_256` (`4.19M`)** | True-YaRN Shared: **`39.82 t/s` steady (`+14.4%` faster! `W4 50.45 t/s`)**, **`62.1%` accept (`+19.0 pp`, `W4 85.9%`)**, `63.4%` slab, `W1` `EXACT HIT` (`3/5` HIT) |
