@@ -41,17 +41,9 @@ This repository is the inference R&D workspace, reproducible patch overlay ([`pa
 
 ## Architecture — How 33.55M Context Runs at 110–208 t/s on One 2020 GPU
 
-```mermaid
-flowchart LR
-    Q["Query Tokens (1x8 DFlash2)"] --> LI["Fused Exact LIGHTNING_INDEXER + TOP_K<br/>624 TOPS IMMA (Lossless) / Marlin FP16x2 (Shared)<br/>Scans 8.39M Compact Q4_0/Q8_0 Pooled Keys in HBM2e"]
-    LI --> EXP["10 us Bitonic Window Expansion (EXPAND=12)<br/>Fetches Contiguous 48-Token Sentence Windows<br/>(Cognition + Cache Locality Aligned!)"]
-    EXP --> SLAB{"Tier A: GPU HBM2e CLOCK Slab<br/>(3.5M tok · 92-95.6% Hit Rate)"}
-    SLAB -- "Hit (~95%)" --> FA["312 TFLOPS MMA_F16 Sparse FlashAttention<br/>(2,048 Selected KV Rows / Layer)"]
-    SLAB -- "Miss (~5%)" --> COLD["Tier B/C: QD=8 Parallel RO mmap Cold KV<br/>(Host Page Cache / NVMe · 0 B SSD Writes)<br/>+ Pinned DMA Scatter (1.84-3.35 ms/10L)"]
-    COLD --> FA
-    FA --> MOE["Fused Q4_K/Q8_0 MoE GLU -> Direct Q8_1<br/>+ 6-Op DSV4_HC_POST + Single-CTA BF16 TC"]
-    MOE --> LM["Exact 2-Stage Bit-Plane Q8_0 LM Head<br/>(248,320 Vocab -> 235 us CUDA / 2.55 ms Metal)<br/>+ Zero-Logits GPU Greedy Argmax (24 B D2H)"]
-```
+<p align="center">
+  <img src="assets/architecture.png" alt="Tiered Neural-Index QSA + DFlash2 Inference Pipeline" width="100%" />
+</p>
 
 ### The Five Technical Breakthroughs
 
@@ -87,6 +79,10 @@ flowchart LR
 
 ### 1. `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e · `167 GiB` DDR4 · `Patches 0001..0060`)
 
+<p align="center">
+  <img src="assets/chart_a100_scaling.png" alt="A100-80GB Decode Throughput 0K to 33.55M" width="100%" />
+</p>
+
 | Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Decode Speed (Steady / Peak) | `p50` (`p95`) | KV Residency (`0 B` SSD wear) | Verification & Experiment |
 |---|---|---:|---|---|
 | **`0K` Linear `DFlash2 n_max=7`** (`Patch 0060`) | **`322.59`** / **`427.31 t/s`** (`W4 419.1`, `W5 305.3`) | **`12.65 ms`** (`W5 p95 12.94`) | `100%` HBM2e | New all-time `0K` record (`E043`, `E045`) |
@@ -99,7 +95,11 @@ flowchart LR
 | **`33.55M` (`33,551,947` = `32×` Native!!) `100%` EXACT** | **`130.45` (`208.32` W2 / `203.78` W4!)** Shared · **`88.76` (`110.29` W2!)** **`100%` Lossless** | **`22.60 ms`** (`W5 p95 29.41`) / **`36.66 ms`** (`p95 46.68`) | `3.5M` HBM + RO `mmap` (`2.9G` RSS + `138G` OS cache) | **ZERO approx**, **`5/5` HIT both arms**, **`95.6%`** lossless slab, `1.84 / 3.35 ms/10L` (`E040`, `E043`) |
 | **`33.55M` Fable `31.1M`-Gap Two-Hop (`400K` vs `31.5M`)** | **`82.85 t/s`** (`100%` Lossless `IMMA` + `EXPAND=12`) | **`38.02 ms`** (`p95 48.03`) | `3.5M` HBM + RO `mmap` (`89.0%` slab) | **`CLEAN PASS`:** `ROOK-2214-DELTA` + `HERON-0455-KILO` + `Dr. Imura`, `0` decoys/phantoms (`E043`) |
 
-### 2. `Apple M3 Pro` (`18`-Core Apple9 Metal 3 · `36 GB` Unified · `150 GB/s` · `Patches 0001..0059`)
+### 2. `Apple M3 Pro` (`18`-Core Apple9 Metal 3 · `36 GB` Unified · `150 GB/s` · `Patches 0001..0061`)
+
+<p align="center">
+  <img src="assets/chart_m3pro_scaling.png" alt="Apple M3 Pro 36 GB Stock vs Hyperopt 0K to 16.78M" width="100%" />
+</p>
 
 | Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Decode Speed | Speedup vs Stock (`25.71 t/s`) | Memory / Residency | Verification & Experiment |
 |---|---:|---:|---|---|
@@ -109,7 +109,8 @@ flowchart LR
 | **Live OpenAI Server + Vision (`mmproj-BF16`)** | **`78.49 t/s`** thinking / **`28.2 t/s`** VLM (`229.5` img) | **`3.05×`** | `/v1/chat/completions` + KV prefix cache | Live verified (`E011`) |
 | **Live `1M` (`1,048,576`) Tiered QSA + `DFlash2` (`0053`)** | **`48.31 t/s`** heavy multi (**`82.72 t/s`** peak!) | **`1.88×–3.22×` faster than 0K stock at 1M!** | `64K` GPU slab + `340 MiB` compact `mem_idx` | **`5/5` HIT** (`E039`) |
 | **Live `2M` & `4.19M` (`4×` Native!) YaRN `DFlash2` (`0053+0057`)** | **`42.11 t/s`** @ `2M` · **`35.79` (`55.9` shared)** @ `4.19M` | **`1.64×` / `1.39×`** vs `0K` stock! | `64K` slab + `mmap` (`0 B` SSD wear) | **`EXACT HIT`**, `1.58–1.62×` fused Metal indexer (`E039`, `E042`) |
-| **Live `8.39M` (`8,388,641` = `8×` Native!!) on 36 GB Laptop (`0059`)** | **`21.32 t/s`** Lossless · **`26.75 t/s`** Shared | **`8×` native context on a laptop!** | `22.15 GiB` GPU (`66.9 MiB` compute buf, `78.4×` fix!) | **`EXACT HIT`**, `p50 181.7 / 121.8 ms`, `90.8%` graph reuse (`E044`) |
+| **Live `8.39M` (`8,388,641` = `8×` Native!) on 36 GB Laptop (`0059`)** | **`21.32 t/s`** Lossless · **`26.75 t/s`** Shared | **`8×` native context on a laptop!** | `22.15 GiB` GPU (`66.9 MiB` compute buf, `78.4×` fix!) | **`EXACT HIT`**, `p50 181.7 / 121.8 ms`, `90.8%` graph reuse (`E044`) |
+| **Live `16.78M` (`16,777,249` = `16×` Native!!) on 36 GB Laptop (`0061`)** | **`12.55 t/s`** Lossless · **`16.67–23.62 t/s`** Shared | **`16×` native on a laptop!** | `25.01 / 27 GiB` GPU (`-8.01 GiB` ubatch fix!) | **`EXACT HIT`**, `p50 216.3 / 121.9 ms`, `71.4%` slab, `0 B` SSD (`E046`) |
 
 <details>
 <summary><b>3. Expand <code>NVIDIA A100-SXM4-40GB</code> Verified Scaling Table (<code>0K → 6.29M</code> + <code>965K–4.19M</code> Unique Real Codebases)</b></summary>
