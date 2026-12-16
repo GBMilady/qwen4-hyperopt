@@ -106,15 +106,13 @@ jobs:
           python3 - "$AXIOM_OUT" <<'PY'
           import re, sys
           allowed = {"propext", "Classical.choice", "Quot.sound"}
-          lines = [ln.strip() for ln in sys.argv[1].splitlines() if "depends on axioms:" in ln]
-          assert len(lines) == 28, f"Expected 28 #print axioms lines, got {len(lines)}"
-          for ln in lines:
-              m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", ln)
-              assert m is not None, f"Could not parse axiom line: {ln}"
-              used = {tok.strip() for tok in m.group(1).split(",") if tok.strip()}
+          matches = re.findall(r"'([^']+)'\s+depends on axioms:\s*\[([^\]]*)\]", sys.argv[1], flags=re.S)
+          assert len(matches) == 28, f"Expected 28 #print axioms blocks, got {len(matches)}"
+          for name, ax_str in matches:
+              used = {tok.strip() for tok in ax_str.split(",") if tok.strip()}
               extra = used - allowed
-              assert not extra, f"Forbidden axiom(s) {extra} in: {ln}"
-          print(f"[PASS] Verified all {len(lines)} headline theorems use standard Lean axioms only.")
+              assert not extra, f"Forbidden axiom(s) {extra} in {name}: [{ax_str}]"
+          print(f"[PASS] Verified all {len(matches)} headline theorems use standard Lean axioms only.")
           PY
 
   cpu-patch-replay:
