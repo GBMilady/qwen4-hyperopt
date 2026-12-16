@@ -1,0 +1,6 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages": [],
+ "name": "«qwen4-hyperopt-exactness»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

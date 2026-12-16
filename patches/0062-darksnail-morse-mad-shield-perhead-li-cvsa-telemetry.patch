@@ -1,0 +1,3670 @@
+From 1c7b7b71c7e75542c5fa1d1258fcede6213ae207 Mon Sep 17 00:00:00 2001
+From: qwen4-hyperopt contributor <contributor@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 20:41:23 -0700
+Subject: [PATCH] Patch 0062: Opt-in DarkSnail Disjoint Morse-MAD Peak
+ Shielding, Per-Head LI_HEAD_BONUS Vector & Free CVSA Proxy Coverage Telemetry
+
+---
+ ggml/src/ggml-cpu/ops.cpp                 | 466 +++++++++++-
+ ggml/src/ggml-cuda/lightning-indexer.cu   | 227 ++++--
+ ggml/src/ggml-cuda/top-k.cu               | 852 ++++++++++++++++++++++
+ ggml/src/ggml-metal/ggml-metal-device.h   |   7 +
+ ggml/src/ggml-metal/ggml-metal-device.m   |  69 ++
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp |  21 +-
+ ggml/src/ggml-metal/ggml-metal-impl.h     |  27 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    | 347 ++++++++-
+ ggml/src/ggml-metal/kernels/argsort.metal | 652 +++++++++++++++++
+ ggml/src/ggml-metal/kernels/fa_aux.metal  | 127 +++-
+ 10 files changed, 2655 insertions(+), 140 deletions(-)
+
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index abed5e2..8bd3719 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9,8 +9,14 @@
+ #include "vec.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cfloat>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <vector>
+ 
+ // ggml_compute_forward_dup
+ 
+@@ -8913,6 +8919,156 @@ struct cmp_top_k {
+     }
+ };
+ 
++// Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided Robust MAD Peak Shielding
++// & Free CVSA-Style Proxy Coverage Telemetry (100% zero overhead & bit-identical when env vars unset).
++struct ggml_cpu_top_k_morse_cfg {
++    int  n_shield     = 0;
++    int  win_blocks   = 1;
++    int  n_peaks      = 0;
++    int  eff_shield   = 0;
++    int  min_cols     = 1025; // default CPU test guard: ncols > 1024
++    bool has_min_override = false;
++};
++
++static ggml_cpu_top_k_morse_cfg ggml_cpu_get_top_k_morse_cfg() {
++    static const ggml_cpu_top_k_morse_cfg cfg = []() {
++        ggml_cpu_top_k_morse_cfg c;
++        const char * env = std::getenv("GGML_TOP_K_MORSE_SHIELD");
++        if (env && env[0] != '\0') {
++            int m = 0, w = 1;
++            if (std::strchr(env, ':') != nullptr) {
++                if (std::sscanf(env, "%d:%d", &m, &w) != 2) {
++                    m = 0;
++                    w = 1;
++                }
++            } else {
++                m = std::atoi(env);
++                w = 1;
++            }
++            if (m > 0 && m <= 512 && w >= 1 && w <= 16 && (m / w) >= 1) {
++                c.n_shield   = m;
++                c.win_blocks = w;
++                c.n_peaks    = m / w;
++                c.eff_shield = c.n_peaks * w;
++            }
++        }
++        const char * env_min = std::getenv("GGML_TOP_K_MORSE_MIN_COLS");
++        if (env_min && env_min[0] != '\0') {
++            const int mc = std::atoi(env_min);
++            if (mc > 0) {
++                c.min_cols         = mc;
++                c.has_min_override = true;
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++struct ggml_cpu_top_k_cvsa_cfg {
++    bool  enabled         = false;
++    float temp            = 1.0f;
++    float warn_thresh     = 0.85f;
++    int   report_interval = 1024;
++};
++
++static ggml_cpu_top_k_cvsa_cfg ggml_cpu_get_top_k_cvsa_cfg() {
++    static const ggml_cpu_top_k_cvsa_cfg cfg = []() {
++        ggml_cpu_top_k_cvsa_cfg c;
++        const char * env = std::getenv("GGML_TOP_K_CVSA_STATS");
++        if (env && env[0] != '\0' && std::atoi(env) != 0) {
++            c.enabled = true;
++        }
++        const char * env_t = std::getenv("GGML_TOP_K_CVSA_TEMP");
++        if (env_t && env_t[0] != '\0') {
++            const float t = (float) std::atof(env_t);
++            if (std::isfinite(t) && t >= 1e-6f) {
++                c.temp = t;
++            }
++        }
++        const char * env_w = std::getenv("GGML_TOP_K_CVSA_WARN");
++        if (env_w && env_w[0] != '\0') {
++            const float w = (float) std::atof(env_w);
++            if (std::isfinite(w) && w >= 0.0f && w <= 1.0f) {
++                c.warn_thresh = w;
++            }
++        }
++        const char * env_i = std::getenv("GGML_TOP_K_CVSA_INTERVAL");
++        if (env_i && env_i[0] != '\0') {
++            c.report_interval = std::atoi(env_i);
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++struct ggml_cpu_cvsa_telemetry {
++    std::mutex mtx;
++    uint64_t   rows     = 0;
++    uint64_t   low_rows = 0;
++    double     sum_cov  = 0.0;
++    double     min_cov  = 1.0;
++    double     max_cov  = 0.0;
++    float      warn_th  = 0.85f;
++    float      temp     = 1.0f;
++
++    static ggml_cpu_cvsa_telemetry & instance() {
++        static ggml_cpu_cvsa_telemetry inst;
++        return inst;
++    }
++
++    static void print_summary_atexit() {
++        auto & t = instance();
++        std::lock_guard<std::mutex> lk(t.mtx);
++        if (t.rows > 0) {
++            const double mean_cov = t.sum_cov / (double) t.rows;
++            std::fprintf(stderr,
++                "[cvsa-cpu] summary: rows=%llu mean_cov=%.6f min_cov=%.6f max_cov=%.6f low(<%.2f)=%llu (%.2f%%) temp=%.4g\n",
++                (unsigned long long) t.rows, mean_cov, t.min_cov, t.max_cov,
++                t.warn_th, (unsigned long long) t.low_rows,
++                100.0 * (double) t.low_rows / (double) t.rows, t.temp);
++        }
++    }
++
++    void record(double cov, const ggml_cpu_top_k_cvsa_cfg & cfg) {
++        static bool registered = []() {
++            std::atexit(print_summary_atexit);
++            return true;
++        }();
++        (void) registered;
++
++        std::lock_guard<std::mutex> lk(mtx);
++        warn_th = cfg.warn_thresh;
++        temp    = cfg.temp;
++        rows++;
++        sum_cov += cov;
++        if (cov < min_cov) min_cov = cov;
++        if (cov > max_cov) max_cov = cov;
++        if (cov < (double) cfg.warn_thresh) low_rows++;
++
++        if (cfg.report_interval > 0 && (rows % (uint64_t) cfg.report_interval) == 0) {
++            const double mean_cov = sum_cov / (double) rows;
++            std::fprintf(stderr,
++                "[cvsa-cpu] rows=%llu mean_cov=%.6f min_cov=%.6f max_cov=%.6f low(<%.2f)=%llu\n",
++                (unsigned long long) rows, mean_cov, min_cov, max_cov,
++                cfg.warn_thresh, (unsigned long long) low_rows);
++        }
++    }
++};
++
++struct ggml_morse_peak_cand {
++    float   z;
++    float   v;
++    int32_t col;
++    int32_t ws;
++};
++
++static bool ggml_morse_cand_better(const ggml_morse_peak_cand & a, const ggml_morse_peak_cand & b) {
++    if (a.z != b.z) return a.z > b.z;
++    if (a.v != b.v) return a.v > b.v;
++    return a.col < b.col;
++}
++
+ static void ggml_compute_forward_top_k_f32(
+     const ggml_compute_params * params,
+     ggml_tensor * dst) {
+@@ -8930,24 +9086,243 @@ static void ggml_compute_forward_top_k_f32(
+ 
+     const int top_k = ne0;
+ 
++    const ggml_cpu_top_k_morse_cfg mcfg = ggml_cpu_get_top_k_morse_cfg();
++    const ggml_cpu_top_k_cvsa_cfg  ccfg = ggml_cpu_get_top_k_cvsa_cfg();
++
++    const bool do_morse = (mcfg.eff_shield > 0) && (top_k > mcfg.eff_shield) && (ne00 >= 4) &&
++        (mcfg.has_min_override ? (ne00 >= mcfg.min_cols && top_k >= 4) : (ne00 > 1024 && top_k >= 256));
++
+     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
+ 
+     for (int64_t i = ith; i < nr; i += nth) {
+         const float * src_data = (float *)((char *) src0->data + i*nb01);
+ 
+-        for (int64_t j = 0; j < ne00; j++) {
+-            tmp[j] = j;
++        double m_all   = -INFINITY;
++        double sum_all = 0.0;
++        const double inv_temp = ccfg.enabled ? (1.0 / (double) ccfg.temp) : 1.0;
++
++        if (ccfg.enabled) {
++            // Single-pass online LSE accumulation during index initialization (zero extra memory pass)
++            for (int64_t j = 0; j < ne00; j++) {
++                tmp[j] = (int32_t) j;
++                const float v = src_data[j];
++                if (std::isfinite(v) && v > -1e30f) {
++                    const double sv = (double) v * inv_temp;
++                    if (sum_all == 0.0) {
++                        m_all   = sv;
++                        sum_all = 1.0;
++                    } else if (sv > m_all) {
++                        sum_all = sum_all * std::exp(m_all - sv) + 1.0;
++                        m_all   = sv;
++                    } else {
++                        sum_all += std::exp(sv - m_all);
++                    }
++                }
++            }
++        } else {
++            for (int64_t j = 0; j < ne00; j++) {
++                tmp[j] = j;
++            }
+         }
+ 
+         std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+ 
+         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
+ 
+-        std::copy(tmp, tmp + top_k, dst_data);
++        if (!do_morse) {
++            std::copy(tmp, tmp + top_k, dst_data);
++
++            // emphasize that the order is not important
++            if (top_k > 1) {
++                std::swap(dst_data[0], dst_data[1]);
++            }
++        } else {
++            const int k_global = top_k - mcfg.eff_shield;
++            const int W        = mcfg.win_blocks;
++            const int lead     = (W >= 2) ? ((W - 1) / 2) : 0;
++
++            // Step 1: 256-sample strided robust median & MAD (DarkSnail SparseRouteArena convention)
++            constexpr int N_SAMP = 256;
++            float samp[N_SAMP];
++            int n_samp = 0;
++            for (int s = 0; s < N_SAMP; ++s) {
++                const int64_t idx = (ne00 >= N_SAMP)
++                    ? ((int64_t) s * ne00) / N_SAMP
++                    : (s % ne00);
++                const float v = src_data[idx];
++                if (std::isfinite(v) && v > -1e30f) {
++                    samp[n_samp++] = v;
++                }
++            }
++
++            if (n_samp == 0) {
++                std::copy(tmp, tmp + top_k, dst_data);
++            } else {
++                std::sort(samp, samp + n_samp);
++                const float med = samp[n_samp / 2];
++
++                float dev[N_SAMP];
++                double sum_dev = 0.0;
++                for (int s = 0; s < n_samp; ++s) {
++                    const float d = std::fabs(samp[s] - med);
++                    dev[s] = d;
++                    sum_dev += (double) d;
++                }
++                std::sort(dev, dev + n_samp);
++                const float mad      = dev[n_samp / 2];
++                const float mean_dev = (float) (sum_dev / (double) n_samp);
++                const float scale    = (mad > 1e-6f) ? (1.4826f * mad) : std::max(mean_dev, 1e-6f);
++
++                // Step 2: Sort kept global winners G = tmp[0..k_global-1] by index for O(log k) disjointness check
++                std::vector<int32_t> g_sorted(tmp, tmp + k_global);
++                std::sort(g_sorted.begin(), g_sorted.end());
++
++                // Step 3: Local-detrended 3-point Discrete Morse strict peak scan
++                const int detrend_r = std::min((int) std::max<int64_t>(1, ne00 / 4), std::max(4, W));
++                const int cand_cap  = std::min(512, std::max(64, mcfg.n_peaks * 8));
++                std::vector<ggml_morse_peak_cand> cands;
++                cands.reserve((size_t) cand_cap + 1);
++
++                auto heap_cmp = [](const ggml_morse_peak_cand & a, const ggml_morse_peak_cand & b) {
++                    // max-heap comparator puts the WORST candidate on top for O(log C) eviction
++                    return ggml_morse_cand_better(a, b);
++                };
++
++                for (int64_t col = 1; col + 1 < ne00; ++col) {
++                    const float v  = src_data[col];
++                    const float vl = src_data[col - 1];
++                    const float vr = src_data[col + 1];
++                    if (!(std::isfinite(v) && v > -1e30f &&
++                          std::isfinite(vl) && vl > -1e30f &&
++                          std::isfinite(vr) && vr > -1e30f)) {
++                        continue;
++                    }
++                    if (!(v > vl && v > vr && v > med)) {
++                        continue;
++                    }
++                    float sL = vl;
++                    if (col >= detrend_r) {
++                        const float cl = src_data[col - detrend_r];
++                        if (std::isfinite(cl) && cl > -1e30f) {
++                            sL = cl;
++                        }
++                    }
++                    float sR = vr;
++                    if (col + detrend_r < ne00) {
++                        const float cr = src_data[col + detrend_r];
++                        if (std::isfinite(cr) && cr > -1e30f) {
++                            sR = cr;
++                        }
++                    }
++                    const float prom = v - std::max(sL, sR);
++                    if (prom <= 0.0f) {
++                        continue;
++                    }
++                    const float z = prom / scale;
++
++                    int ws = (int) col - lead;
++                    if (ws < 0) ws = 0;
++                    if (ws + W > ne00) ws = (int) std::max<int64_t>(0, ne00 - W);
++
++                    // Strict LARK disjointness against kept global winners G
++                    auto it = std::lower_bound(g_sorted.begin(), g_sorted.end(), (int32_t) ws);
++                    if (it != g_sorted.end() && *it < ws + W) {
++                        continue;
++                    }
++
++                    ggml_morse_peak_cand cand{z, v, (int32_t) col, (int32_t) ws};
++                    if ((int) cands.size() < cand_cap) {
++                        cands.push_back(cand);
++                        if ((int) cands.size() == cand_cap) {
++                            std::make_heap(cands.begin(), cands.end(), heap_cmp);
++                        }
++                    } else if (ggml_morse_cand_better(cand, cands.front())) {
++                        std::pop_heap(cands.begin(), cands.end(), heap_cmp);
++                        cands.back() = cand;
++                        std::push_heap(cands.begin(), cands.end(), heap_cmp);
++                    }
++                }
+ 
+-        // emphasize that the order is not important
+-        if (top_k > 1) {
+-            std::swap(dst_data[0], dst_data[1]);
++                std::sort(cands.begin(), cands.end(), ggml_morse_cand_better);
++
++                // Step 4: Greedily select up to n_peaks mutually disjoint windows
++                std::vector<int32_t> acc_ws;
++                acc_ws.reserve((size_t) mcfg.n_peaks);
++                for (const auto & cand : cands) {
++                    if ((int) acc_ws.size() >= mcfg.n_peaks) {
++                        break;
++                    }
++                    bool overlap = false;
++                    for (int32_t prev_ws : acc_ws) {
++                        if (cand.ws < prev_ws + W && prev_ws < cand.ws + W) {
++                            overlap = true;
++                            break;
++                        }
++                    }
++                    if (!overlap) {
++                        acc_ws.push_back(cand.ws);
++                    }
++                }
++
++                // Step 5: Emit G (k_global slots) + disjoint shield windows + pigeonhole fallback from F \ S
++                std::copy(tmp, tmp + k_global, dst_data);
++                int out_pos = k_global;
++                for (int32_t ws : acc_ws) {
++                    for (int j = 0; j < W; ++j) {
++                        dst_data[out_pos++] = ws + j;
++                    }
++                }
++                if (out_pos < top_k) {
++                    for (int j = k_global; j < top_k && out_pos < top_k; ++j) {
++                        const int32_t f_idx = tmp[j];
++                        bool in_shield = false;
++                        for (int32_t ws : acc_ws) {
++                            if (f_idx >= ws && f_idx < ws + W) {
++                                in_shield = true;
++                                break;
++                            }
++                        }
++                        if (!in_shield) {
++                            dst_data[out_pos++] = f_idx;
++                        }
++                    }
++                }
++            }
++        }
++
++        if (ccfg.enabled) {
++            double cov = 1.0;
++            if (sum_all > 0.0) {
++                double m_sel   = -INFINITY;
++                double sum_sel = 0.0;
++                for (int r = 0; r < top_k; ++r) {
++                    const int32_t idx = dst_data[r];
++                    if (idx >= 0 && idx < ne00) {
++                        const float v = src_data[idx];
++                        if (std::isfinite(v) && v > -1e30f) {
++                            const double sv = (double) v * inv_temp;
++                            if (sum_sel == 0.0) {
++                                m_sel   = sv;
++                                sum_sel = 1.0;
++                            } else if (sv > m_sel) {
++                                sum_sel = sum_sel * std::exp(m_sel - sv) + 1.0;
++                                m_sel   = sv;
++                            } else {
++                                sum_sel += std::exp(sv - m_sel);
++                            }
++                        }
++                    }
++                }
++                if (sum_sel == 0.0) {
++                    cov = 0.0;
++                } else {
++                    const double lse_all = m_all + std::log(sum_all);
++                    const double lse_sel = m_sel + std::log(sum_sel);
++                    const double diff    = std::min(0.0, lse_sel - lse_all);
++                    cov = std::min(1.0, std::max(0.0, std::exp(diff)));
++                }
++            }
++            ggml_cpu_cvsa_telemetry::instance().record(cov, ccfg);
+         }
+     }
+ }
+@@ -12961,6 +13336,48 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
+ 
+ // ggml_compute_forward_lightning_indexer
+ 
++// Patch 0062: Per-Head LI_HEAD_BONUS Vector (backward-compatible with Patch 0036 single-float alpha).
++// Env var: GGML_LI_HEAD_BONUS (fallback GGML_CUDA_LI_HEAD_BONUS):
++//   - Single float "alpha"      -> score = sum_h v_h + alpha * max_h v_h (legacy Patch 0036)
++//   - 4 floats "b0,b1,b2,b3"    -> score = sum_h (1 + b_h) * w_h * ReLU(q_h . k)
++struct ggml_cpu_li_head_bonus_cfg {
++    float scalar    = 0.0f;
++    float vec[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
++    bool  use_vec   = false;
++    bool  active    = false;
++};
++
++static ggml_cpu_li_head_bonus_cfg ggml_cpu_get_li_head_bonus_cfg() {
++    static const ggml_cpu_li_head_bonus_cfg cfg = []() {
++        ggml_cpu_li_head_bonus_cfg c;
++        const char * env = std::getenv("GGML_LI_HEAD_BONUS");
++        if (!env || env[0] == '\0') {
++            env = std::getenv("GGML_CUDA_LI_HEAD_BONUS");
++        }
++        if (!env || env[0] == '\0') {
++            env = std::getenv("GGML_METAL_LI_HEAD_BONUS");
++        }
++        if (env && env[0] != '\0') {
++            if (std::strchr(env, ',') != nullptr) {
++                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
++                if (std::sscanf(env, "%f,%f,%f,%f", &b0, &b1, &b2, &b3) == 4) {
++                    c.vec[0]  = b0;
++                    c.vec[1]  = b1;
++                    c.vec[2]  = b2;
++                    c.vec[3]  = b3;
++                    c.use_vec = true;
++                    c.active  = (b0 != 0.0f || b1 != 0.0f || b2 != 0.0f || b3 != 0.0f);
++                }
++            } else {
++                c.scalar = (float) std::atof(env);
++                c.active = (c.scalar != 0.0f);
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
+ void ggml_compute_forward_lightning_indexer(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+@@ -13016,6 +13433,8 @@ void ggml_compute_forward_lightning_indexer(
+     const int ir0 = dr*ith;
+     const int ir1 = MIN(ir0 + dr, nr);
+ 
++    const ggml_cpu_li_head_bonus_cfg hb = ggml_cpu_get_li_head_bonus_cfg();
++
+     for (int s = 0; s < n_stream; ++s) {
+         for (int t = 0; t < n_tokens; ++t) {
+             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+@@ -13032,13 +13451,34 @@ void ggml_compute_forward_lightning_indexer(
+                     k_row_f32 = (float *) k_row;
+                 }
+                 float score = 0.0f;
+-                for (int h = 0; h < n_head; ++h) {
+-                    // dot product of q and k for head h
+-                    float qk = 0.0f;
+-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
+-                    // ReLU and weights (prescaled)
+-                    score += MAX(qk, 0.0f) * w_row[h];
++                if (!hb.active) {
++                    for (int h = 0; h < n_head; ++h) {
++                        // dot product of q and k for head h
++                        float qk = 0.0f;
++                        const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
++                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
++                        // ReLU and weights (prescaled)
++                        score += MAX(qk, 0.0f) * w_row[h];
++                    }
++                } else if (hb.use_vec) {
++                    for (int h = 0; h < n_head; ++h) {
++                        float qk = 0.0f;
++                        const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
++                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
++                        const float w_eff = (h < 4) ? (w_row[h] * (1.0f + hb.vec[h])) : w_row[h];
++                        score += MAX(qk, 0.0f) * w_eff;
++                    }
++                } else {
++                    float mx = 0.0f;
++                    for (int h = 0; h < n_head; ++h) {
++                        float qk = 0.0f;
++                        const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
++                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
++                        const float vh = MAX(qk, 0.0f) * w_row[h];
++                        score += vh;
++                        if (vh > mx) mx = vh;
++                    }
++                    score += hb.scalar * mx;
+                 }
+                 // apply mask
+                 dst_row[ik] = compact_mask
+diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
+index 99c5f06..d15fe68 100644
+--- a/ggml/src/ggml-cuda/lightning-indexer.cu
++++ b/ggml/src/ggml-cuda/lightning-indexer.cu
+@@ -8,9 +8,26 @@
+ #include <atomic>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <mutex>
+ #include <unordered_map>
+ 
++// Patch 0062: Backward-compatible Per-Head LI_HEAD_BONUS Vector (extends Patch 0036).
++// GGML_CUDA_LI_HEAD_BONUS (fallback GGML_LI_HEAD_BONUS):
++//   - Single float "alpha"    -> legacy Patch 0036: score = sum_h v_h + alpha * max_h v_h
++//   - 4 floats "b0,b1,b2,b3"  -> per-head scaling:  w_eff[h] = w[h] * (1.0f + b_h)
++// Default (unset): {0, {0,0,0,0}, 0} -> zero overhead & bit-identical baseline.
++struct li_head_bonus_params {
++    float scalar;
++    float vec[4];
++    int   use_vec;
++};
++
++static __device__ __host__ __forceinline__ float li_apply_head_weight(
++        float w, int h, const li_head_bonus_params & hb) {
++    return (hb.use_vec && h >= 0 && h < 4) ? (w * (1.0f + hb.vec[h])) : w;
++}
++
+ // Patch 0039: Optional 2-Level Hierarchical Coarse-to-Fine Lightning Indexer (GGML_CUDA_LI_HIER=S:K[:A])
+ // e.g. 8:8192:0.0 or 16:4096:0.10 -> cuts 33.55M indexer HBM2e traffic 8x-16x (~1.5 ms/10L vs ~31 ms/10L!).
+ // Strictly opt-in (0% overhead when unset) and 100% CUDA-Graph-safe via persistent per-K coarse cache.
+@@ -155,7 +172,7 @@ static __global__ void li_score_coarse_q8_kernel(
+         int     stride,
+         size_t  nbq1,
+         float   alpha,
+-        float   head_bonus) {
++        li_head_bonus_params head_bonus) {
+     // 4 warps = 128 threads; each warp processes 4 coarse blocks (16 per CTA)
+     const int warp = threadIdx.y;
+     const int lane = threadIdx.x;
+@@ -167,7 +184,7 @@ static __global__ void li_score_coarse_q8_kernel(
+     __shared__ int2   s_bnd;
+ 
+     if (tid < 4) {
+-        s_w[tid] = W[tid];
++        s_w[tid] = li_apply_head_weight(W[tid], tid, head_bonus);
+     }
+     if (tid == 0) {
+         s_bnd = M_bounds ? make_int2(M_bounds[0], M_bounds[1]) : make_int2(0, (int) (n_coarse * stride));
+@@ -231,7 +248,7 @@ static __global__ void li_score_coarse_q8_kernel(
+             }
+         }
+         if (lane == 0) {
+-            dst_coarse[c] = score + head_bonus * mx;
++            dst_coarse[c] = score + head_bonus.scalar * mx;
+         }
+     }
+ }
+@@ -263,7 +280,7 @@ static __global__ void li_fine_sparse_kernel(
+         int     stride,
+         size_t  nbq1,
+         size_t  nbk2,
+-        float   head_bonus) {
++        li_head_bonus_params head_bonus) {
+     const int warp = threadIdx.y;
+     const int lane = threadIdx.x;
+     const int tid  = warp * 32 + lane;
+@@ -280,7 +297,7 @@ static __global__ void li_fine_sparse_kernel(
+     __shared__ int2   s_bnd;
+ 
+     if (tid < 4) {
+-        s_w[tid] = W[tid];
++        s_w[tid] = li_apply_head_weight(W[tid], tid, head_bonus);
+     }
+     if (tid == 0) {
+         s_bnd = M_bounds ? make_int2(M_bounds[0], M_bounds[1]) : make_int2(0, (int) n_kv);
+@@ -329,19 +346,37 @@ static __global__ void li_fine_sparse_kernel(
+             }
+         }
+         if (lane == 0) {
+-            dst[i_kv] = score + head_bonus * mx;
++            dst[i_kv] = score + head_bonus.scalar * mx;
+         }
+     }
+ }
+ 
+-// Patch 0036: Optional zero-retraining Peak-Head Diversity Bonus for Lightning Indexer.
+-// Default 0.0f = exact baseline score = sum_h w_h * ReLU(q_h . k).
+-// When GGML_CUDA_LI_HEAD_BONUS=alpha > 0, score += alpha * max_h(w_h * ReLU(q_h . k))
+-// so a specialized minority head firing on a distant fact isn't buried by majority heads.
+-static float get_li_head_bonus() {
+-    static const float bonus = []() {
++// Patch 0036 + Patch 0062: Optional zero-retraining Peak-Head Diversity Bonus & Per-Head Vector for Lightning Indexer.
++// Default {0, {0,0,0,0}, 0} = exact baseline score = sum_h w_h * ReLU(q_h . k).
++// Single float "alpha" -> score += alpha * max_h(w_h * ReLU(q_h . k)).
++// 4 floats "b0,b1,b2,b3" -> w_eff[h] = w[h] * (1.0f + b_h) at zero inner-loop cost.
++static li_head_bonus_params get_li_head_bonus() {
++    static const li_head_bonus_params bonus = []() {
++        li_head_bonus_params p{0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0};
+         const char * env = getenv("GGML_CUDA_LI_HEAD_BONUS");
+-        return (env && env[0] != '\0') ? (float) atof(env) : 0.0f;
++        if (!env || env[0] == '\0') {
++            env = getenv("GGML_LI_HEAD_BONUS");
++        }
++        if (env && env[0] != '\0') {
++            if (std::strchr(env, ',') != nullptr) {
++                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
++                if (std::sscanf(env, "%f,%f,%f,%f", &b0, &b1, &b2, &b3) == 4) {
++                    p.vec[0]  = b0;
++                    p.vec[1]  = b1;
++                    p.vec[2]  = b2;
++                    p.vec[3]  = b3;
++                    p.use_vec = (b0 != 0.0f || b1 != 0.0f || b2 != 0.0f || b3 != 0.0f) ? 1 : 0;
++                }
++            } else {
++                p.scalar = (float) atof(env);
++            }
++        }
++        return p;
+     }();
+     return bonus;
+ }
+@@ -367,7 +402,8 @@ static __global__ void lightning_indexer_kernel_mma(
+         size_t nbk1, size_t nbk2, size_t nbk3,
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+-        int64_t nem3
++        int64_t nem3,
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
+     ) {
+     constexpr int MMA_DIM = 16;
+     constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
+@@ -405,12 +441,14 @@ static __global__ void lightning_indexer_kernel_mma(
+     __shared__ half  k_shared[K_VECS_PER_BLOCK][N_EMBD_PADDED];
+     __shared__ float qk_chunk[HEAD_CHUNK][K_VECS_PADDED];
+     __shared__ float score_shared[K_VECS_PER_BLOCK];
++    __shared__ float max_shared[K_VECS_PER_BLOCK];
+ 
+     for (int i = tid; i < N_HEAD; i += THREADS_PER_BLOCK) {
+-        w_shared[i] = w_base[i];
++        w_shared[i] = li_apply_head_weight(w_base[i], i, head_bonus);
+     }
+     for (int i = tid; i < K_VECS_PER_BLOCK; i += THREADS_PER_BLOCK) {
+         score_shared[i] = 0.0f;
++        max_shared[i]   = 0.0f;
+     }
+ 
+     constexpr int N_K_VEC = K_VECS_PER_BLOCK * (N_EMBD / 4);
+@@ -503,12 +541,16 @@ static __global__ void lightning_indexer_kernel_mma(
+ 
+         for (int kv = tid; kv < K_VECS_PER_BLOCK; kv += THREADS_PER_BLOCK) {
+             float s = 0.0f;
++            float mx = max_shared[kv];
+ #pragma unroll
+             for (int h = 0; h < HEAD_CHUNK; ++h) {
+                 const float qk = qk_chunk[h][kv];
+-                s += (qk > 0.0f ? qk : 0.0f) * w_shared[hc*HEAD_CHUNK + h];
++                const float vh = (qk > 0.0f ? qk : 0.0f) * w_shared[hc*HEAD_CHUNK + h];
++                s += vh;
++                if (vh > mx) mx = vh;
+             }
+             score_shared[kv] += s;
++            max_shared[kv]    = mx;
+         }
+ 
+         __syncthreads();
+@@ -517,13 +559,17 @@ static __global__ void lightning_indexer_kernel_mma(
+     for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
+         const int i_kv = start_kv + i_kv_local;
+         if (i_kv < n_kv) {
++            float sc = score_shared[i_kv_local];
++            if (head_bonus.scalar != 0.0f) {
++                sc += head_bonus.scalar * max_shared[i_kv_local];
++            }
+             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+             if (M_bounds != nullptr) {
+                 const int32_t * mb = (const int32_t *) ((const char *) M_bounds + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+-                dst_base[i_kv] = (i_kv >= mb[0] && i_kv < mb[1]) ? score_shared[i_kv_local] : -INFINITY;
++                dst_base[i_kv] = (i_kv >= mb[0] && i_kv < mb[1]) ? sc : -INFINITY;
+             } else {
+                 const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
+-                dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
++                dst_base[i_kv] = sc + __half2float(m_base[i_kv]);
+             }
+         }
+     }
+@@ -542,7 +588,8 @@ static __global__ void lightning_indexer_kernel_vec(
+         size_t nbk1, size_t nbk2, size_t nbk3,
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+-        int64_t nem3
++        int64_t nem3,
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
+     ) {
+ 
+     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
+@@ -593,6 +640,7 @@ static __global__ void lightning_indexer_kernel_vec(
+     }
+ 
+     float score_k[K_VECS_PER_WARP] = { 0.0f };
++    float max_k[K_VECS_PER_WARP]   = { 0.0f };
+ 
+     // load weights and Q only for N_HEAD_INNER heads at once to reduce shared memory usage
+     // for small head counts (e.g. N_HEAD == 4), load all heads in one pass (1 barrier instead of 4)
+@@ -605,7 +653,7 @@ static __global__ void lightning_indexer_kernel_vec(
+         __shared__ float4 q_shared_f[N_HEAD_INNER][N_EMBD / 4];
+ 
+         if (tid < N_HEAD_INNER) {
+-            w_shared[tid] = w_base[i_head_0 + tid];
++            w_shared[tid] = li_apply_head_weight(w_base[i_head_0 + tid], i_head_0 + tid, head_bonus);
+         }
+ 
+         constexpr int n_q = N_HEAD_INNER * (N_EMBD / 4);
+@@ -642,8 +690,9 @@ static __global__ void lightning_indexer_kernel_vec(
+ 
+                 // ReLU, weight
+                 if (i_lane == 0) {
+-                    sum = (sum > 0.0f) ? sum : 0.0f;
+-                    score_k[k] += sum * w_val;
++                    const float vh = ((sum > 0.0f) ? sum : 0.0f) * w_val;
++                    score_k[k] += vh;
++                    if (vh > max_k[k]) max_k[k] = vh;
+                 }
+             }
+         }
+@@ -658,7 +707,11 @@ static __global__ void lightning_indexer_kernel_vec(
+     if (i_lane == 0) {
+ #pragma unroll
+         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
+-            dst_shared[i_warp * K_VECS_PER_WARP + k] = score_k[k];
++            float sc = score_k[k];
++            if (head_bonus.scalar != 0.0f) {
++                sc += head_bonus.scalar * max_k[k];
++            }
++            dst_shared[i_warp * K_VECS_PER_WARP + k] = sc;
+         }
+     }
+ 
+@@ -694,7 +747,8 @@ static __global__ void lightning_indexer_kernel_tile(
+         size_t nbk1, size_t nbk2, size_t nbk3,
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+-        int64_t nem3
++        int64_t nem3,
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
+     ) {
+ 
+     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
+@@ -755,7 +809,7 @@ static __global__ void lightning_indexer_kernel_tile(
+         const int h = tid / TOKENS_PER_BLOCK;
+         const int r = tid % TOKENS_PER_BLOCK;
+         w_shared[h][r] = start_batch + r < n_batch ?
+-            ((const float *) ((const char *) W + (start_batch + r)*nbw1 + i_stream*nbw3))[h] : 0.0f;
++            li_apply_head_weight(((const float *) ((const char *) W + (start_batch + r)*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
+     }
+ 
+     const int kl = tid % KEY_LANES;
+@@ -813,12 +867,21 @@ static __global__ void lightning_indexer_kernel_tile(
+     // phase 5 - ReLU, weight, add the mask and write, consecutive threads write consecutive keys
+ 
+     float score[KEYS_PER_THREAD] = { 0.0f };
++    float mx_k[KEYS_PER_THREAD]  = { 0.0f };
+ 
+ #pragma unroll
+     for (int h = 0; h < N_HEAD; ++h) {
+ #pragma unroll
+         for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+-            score[j] += fmaxf(qk[h][j], 0.0f) * w_shared[h][tl];
++            const float vh = fmaxf(qk[h][j], 0.0f) * w_shared[h][tl];
++            score[j] += vh;
++            if (vh > mx_k[j]) mx_k[j] = vh;
++        }
++    }
++    if (head_bonus.scalar != 0.0f) {
++#pragma unroll
++        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
++            score[j] += head_bonus.scalar * mx_k[j];
+         }
+     }
+ 
+@@ -866,7 +929,7 @@ static __global__ void lightning_indexer_kernel_mma_tok(
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
+     ) {
+     constexpr int MMA_DIM           = 16;
+     constexpr int WAVE_SIZE         = ggml_cuda_get_physical_warp_size();
+@@ -913,7 +976,7 @@ static __global__ void lightning_indexer_kernel_mma_tok(
+         const int h   = tid % N_HEAD;
+         const int ib  = start_batch + tok;
+         w_shared[tok][h] = ib < n_batch ?
+-            ((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h] : 0.0f;
++            li_apply_head_weight(((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
+     }
+     if (M_bounds != nullptr && tid < TOKENS_PER_BLOCK) {
+         const int ib = start_batch + tid;
+@@ -1052,10 +1115,16 @@ static __global__ void lightning_indexer_kernel_mma_tok(
+         const int i_kv     = start_kv + kv_local;
+         if (i_batch < n_batch && i_kv < n_kv) {
+             float s = 0.0f;
++            float mx = 0.0f;
+ #pragma unroll
+             for (int h = 0; h < N_HEAD; ++h) {
+                 const float qk = smem_u.qk_chunk[tok_blk * N_HEAD + h][kv_local];
+-                s += (qk > 0.0f ? qk : 0.0f) * w_shared[tok_blk][h];
++                const float vh = (qk > 0.0f ? qk : 0.0f) * w_shared[tok_blk][h];
++                s += vh;
++                if (vh > mx) mx = vh;
++            }
++            if (head_bonus.scalar != 0.0f) {
++                s += head_bonus.scalar * mx;
+             }
+             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+             if (M_bounds != nullptr) {
+@@ -1104,7 +1173,7 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
+         size_t nbw3,
+         size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f) {
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}) {
+     constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;      // 256 vectors/chunk = 1 thread per vector (0 shuffles!)
+     constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;  // 256 * 72 = 18,432 B (16-byte aligned!)
+     constexpr int N_U4             = CHUNK_BYTES / 16;       // 1,152 uint4 cp.async loads
+@@ -1119,7 +1188,7 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
+ 
+     // Stage W[4] and Q[4][128] into SMEM ONCE for all K_CHUNKS (1-cycle broadcast across all 256 threads!)
+     if (tid < 4) {
+-        w_shared[tid] = ((const float *) ((const char *) W + i_stream * nbw3))[tid];
++        w_shared[tid] = li_apply_head_weight(((const float *) ((const char *) W + i_stream * nbw3))[tid], tid, head_bonus);
+     }
+     {
+         // 4 heads * 32 float4 = 128 float4 loads
+@@ -1250,8 +1319,8 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
+             const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w2;
+             const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w3;
+             float s = v0 + v1 + v2 + v3;
+-            if (head_bonus != 0.0f) {
+-                s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
++            if (head_bonus.scalar != 0.0f) {
++                s += head_bonus.scalar * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+             }
+             if (M_bounds != nullptr) {
+                 dst_base[i_kv] = (i_kv >= bnd.x && i_kv < bnd.y) ? s : -INFINITY;
+@@ -1317,7 +1386,7 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
+         size_t nbw3,
+         size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f,
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0},
+         const float * __restrict__ g_thresh = nullptr,
+         int32_t * __restrict__ cand_cnt = nullptr,
+         int32_t * __restrict__ tie_cnt = nullptr,
+@@ -1383,7 +1452,7 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
+     bool pending_async = issue_load_chunk(0, 0);
+ 
+     if (tid < 4) {
+-        w_shared[tid] = ((const float *) ((const char *) W + i_stream * nbw3))[tid];
++        w_shared[tid] = li_apply_head_weight(((const float *) ((const char *) W + i_stream * nbw3))[tid], tid, head_bonus);
+     }
+     if (tid < 128) {
+         const int h  = tid >> 5;
+@@ -1473,8 +1542,8 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
+             const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w2;
+             const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w3;
+             float s = v0 + v1 + v2 + v3;
+-            if (head_bonus != 0.0f) {
+-                s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
++            if (head_bonus.scalar != 0.0f) {
++                s += head_bonus.scalar * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+             }
+             if constexpr (PRUNE_TOPK) {
+                 if (i_kv >= bnd.x && i_kv < bnd.y) {
+@@ -1526,7 +1595,7 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f,
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0},
+         const float * __restrict__ g_thresh = nullptr,
+         int32_t * __restrict__ cand_cnt = nullptr,
+         int32_t * __restrict__ tie_cnt = nullptr,
+@@ -1610,7 +1679,7 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
+         const int h   = tid % N_HEAD;
+         const int ib  = start_batch + tok;
+         w_shared[tok][h] = ib < n_batch ?
+-            ((const float *) ((const char *) W + ib * nbw1 + i_stream * nbw3))[h] : 0.0f;
++            li_apply_head_weight(((const float *) ((const char *) W + ib * nbw1 + i_stream * nbw3))[h], h, head_bonus) : 0.0f;
+     }
+     if (M_bounds != nullptr && tid < TOKENS_PER_BLOCK) {
+         const int ib = start_batch + tid;
+@@ -1764,11 +1833,11 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
+                 float sum = v;
+                 sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 4);
+                 sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 8);
+-                if (head_bonus != 0.0f) {
++                if (head_bonus.scalar != 0.0f) {
+                     float mx = v;
+                     mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
+                     mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
+-                    sum += head_bonus * mx;
++                    sum += head_bonus.scalar * mx;
+                 }
+                 r[l] = sum;
+             }
+@@ -1862,7 +1931,7 @@ static __global__ void lightning_indexer_kernel_q4_dp4a(
+         size_t nbw1, size_t nbw3,
+         size_t nbm1, size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f) {
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}) {
+     constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;      // 256 vectors/chunk = 1 thread per vector (0 shuffles!)
+     constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;  // 256 * 72 = 18,432 B (16-byte aligned!)
+     constexpr int N_U4             = CHUNK_BYTES / 16;       // 1,152 uint4 cp.async loads
+@@ -1930,7 +1999,7 @@ static __global__ void lightning_indexer_kernel_q4_dp4a(
+     if (tid < n_tok * 4) {
+         const int t = tid >> 2;
+         const int h = tid & 3;
+-        w_shared[t][h] = ((const float *) ((const char *) W + (start_batch + t) * nbw1 + i_stream * nbw3))[h];
++        w_shared[t][h] = li_apply_head_weight(((const float *) ((const char *) W + (start_batch + t) * nbw1 + i_stream * nbw3))[h], h, head_bonus);
+     }
+     if (M_bounds != nullptr && tid < n_tok) {
+         const int32_t * mb = (const int32_t *) ((const char *) M_bounds + (start_batch + tid) * nbm1 + (i_stream % nem3) * nbm3);
+@@ -2051,8 +2120,8 @@ static __global__ void lightning_indexer_kernel_q4_dp4a(
+                 const float v2 = (acc[t][2] > 0.0f ? acc[t][2] : 0.0f) * w_shared[t][2];
+                 const float v3 = (acc[t][3] > 0.0f ? acc[t][3] : 0.0f) * w_shared[t][3];
+                 float s = v0 + v1 + v2 + v3;
+-                if (head_bonus != 0.0f) {
+-                    s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
++                if (head_bonus.scalar != 0.0f) {
++                    s += head_bonus.scalar * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+                 }
+                 const int ib = start_batch + t;
+                 float * dst_base = (float *) ((char *) dst + ib * nb1 + i_stream * nb3);
+@@ -2089,7 +2158,7 @@ static __global__ void lightning_indexer_kernel_mma_tok_q4_multi(
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
+     ) {
+     constexpr int N_EMBD            = 128;
+     constexpr int N_HEAD            = 4;
+@@ -2129,7 +2198,7 @@ static __global__ void lightning_indexer_kernel_mma_tok_q4_multi(
+         const int h   = tid % N_HEAD;
+         const int ib  = start_batch + tok;
+         w_shared[tok][h] = ib < n_batch ?
+-            ((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h] : 0.0f;
++            li_apply_head_weight(((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
+     }
+     if (M_bounds != nullptr && tid < TOKENS_PER_BLOCK) {
+         const int ib = start_batch + tid;
+@@ -2280,11 +2349,11 @@ static __global__ void lightning_indexer_kernel_mma_tok_q4_multi(
+             float s = v;
+             s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+             s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+-            if (head_bonus != 0.0f) {
++            if (head_bonus.scalar != 0.0f) {
+                 float mx = v;
+                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
+                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
+-                s += head_bonus * mx;
++                s += head_bonus.scalar * mx;
+             }
+             r[l] = s;
+         }
+@@ -2360,7 +2429,7 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
+     ) {
+     constexpr int N_EMBD            = 128;
+     constexpr int N_HEAD            = 4;
+@@ -2400,7 +2469,7 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
+         const int h   = tid % N_HEAD;
+         const int ib  = start_batch + tok;
+         w_shared[tok][h] = ib < n_batch ?
+-            ((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h] : 0.0f;
++            li_apply_head_weight(((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
+     }
+     if (M_bounds != nullptr && tid < TOKENS_PER_BLOCK) {
+         const int ib = start_batch + tid;
+@@ -2556,11 +2625,11 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
+             float s = v;
+             s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+             s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+-            if (head_bonus != 0.0f) {
++            if (head_bonus.scalar != 0.0f) {
+                 float mx = v;
+                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
+                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
+-                s += head_bonus * mx;
++                s += head_bonus.scalar * mx;
+             }
+             r[l] = s;
+         }
+@@ -2635,7 +2704,7 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
+         size_t nbw1, size_t nbw2, size_t nbw3,
+         size_t nbm1, size_t nbm2, size_t nbm3,
+         int64_t nem3,
+-        float head_bonus = 0.0f
++        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
+     ) {
+     constexpr int MMA_DIM           = 16;
+     constexpr int WAVE_SIZE         = ggml_cuda_get_physical_warp_size();
+@@ -2825,7 +2894,7 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
+             const int h   = tid % N_HEAD;
+             const int ib  = start_batch + tok;
+             w_shared[tok][h] = ib < n_batch ?
+-                ((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h] : 0.0f;
++                li_apply_head_weight(((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
+         }
+ 
+         for (int i = tid; i < N_Q_VEC; i += THREADS_PER_BLOCK) {
+@@ -2880,8 +2949,8 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
+                     s += vh;
+                     if (vh > mx) mx = vh;
+                 }
+-                if (head_bonus != 0.0f) {
+-                    s += head_bonus * mx;
++                if (head_bonus.scalar != 0.0f) {
++                    s += head_bonus.scalar * mx;
+                 }
+                 float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
+                 if (M_bounds != nullptr) {
+@@ -2908,7 +2977,8 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
+             nbk1, nbk2, nbk3,                                                               \
+             nbw1, nbw2, nbw3,                                                               \
+             nbm1, nbm2, nbm3,                                                               \
+-            nem3                                                                            \
++            nem3,                                                                           \
++            get_li_head_bonus()                                                             \
+         );                                                                                  \
+     } else
+ 
+@@ -3086,7 +3156,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+         // Handles BOTH Q4_0 (nbk2=288) and Q8_0 (nbk2=544) strided K_fine while packing K_coarse contiguously at 136 B/row
+         // -> 16x-64x HBM2e traffic reduction (~1.5 ms/10L vs ~33 ms/10L!), 100% FP32 exact on refined windows & CUDA-Graph-safe!
+         const li_hier_cfg hcfg = get_li_hier_cfg();
+-        const float li_head_bonus = get_li_head_bonus();
++        const li_head_bonus_params li_head_bonus = get_li_head_bonus();
+         cudaStream_t stream = ctx.stream();
+         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+         cudaStreamIsCapturing(stream, &cap_status);
+@@ -3191,13 +3261,15 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+                 <<<grid_vec, block, 0, ctx.stream()>>>(
+                 q_d, k_d, w_d, m_d, mb_d, dst_d,
+                 n_stream, n_batch, n_kv,
+-                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
++                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
++                li_head_bonus);
+         } else {
+             lightning_indexer_kernel_vec<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, GGML_TYPE_Q4_0>
+                 <<<grid_vec, block, 0, ctx.stream()>>>(
+                 q_d, k_d, w_d, m_d, mb_d, dst_d,
+                 n_stream, n_batch, n_kv,
+-                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
++                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
++                li_head_bonus);
+         }
+     } else if (n_embd == 128 && n_head == 4 && n_batch == 1 && k->type == GGML_TYPE_Q4_0 && n_kv >= 512) {
+         // Patch 0043 opt-in __dp4a (GGML_CUDA_LI_DP4A=1) -> Patch 0044 Marlin LOP3 FP16x2 (__hfma2 78 TFLOPS, default for n_kv >= 65536)
+@@ -3247,7 +3319,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+     } else if (n_embd == 128 && n_head == 4 && n_batch >= 2 &&
+                (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) &&
+                k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+-        const float li_head_bonus = get_li_head_bonus();
++        const li_head_bonus_params li_head_bonus = get_li_head_bonus();
+ 
+         // Pack tokens * heads into MMA M-tiles (16 for <=4 tokens, 32 for <=8 tokens) so K is read ONCE from HBM
+         // with 8-warp parallel MMA for n_batch > 4 (1 tile per warp, 1 barrier!) and coalesced LDG.E.128 Q8_0 staging.
+@@ -3266,7 +3338,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+                 nbk1, nbk2, nbk3,                                                                        \
+                 nbw1, nbw2, nbw3,                                                                        \
+                 nbm1, nbm2, nbm3,                                                                        \
+-                nem3                                                                                     \
++                nem3,                                                                                    \
++                li_head_bonus                                                                            \
+             );                                                                                           \
+         } else
+ 
+@@ -3590,7 +3663,7 @@ static __global__ void li_seed_sample_q4_kernel(
+         size_t nbk2,
+         size_t nbw1,
+         size_t nbm1,
+-        float head_bonus) {
++        li_head_bonus_params head_bonus) {
+     const int tid = threadIdx.x;
+     const int j   = blockIdx.x * blockDim.x + tid;
+ 
+@@ -3609,7 +3682,7 @@ static __global__ void li_seed_sample_q4_kernel(
+     if (tid < n_batch * 4) {
+         const int ib = tid >> 2;
+         const int h  = tid & 3;
+-        w_s[ib][h] = ((const float *) ((const char *) W + ib * nbw1))[h];
++        w_s[ib][h] = li_apply_head_weight(((const float *) ((const char *) W + ib * nbw1))[h], h, head_bonus);
+     }
+     if (tid < n_batch) {
+         const int32_t * mb = (const int32_t *) ((const char *) M_bounds + tid * nbm1);
+@@ -3736,8 +3809,8 @@ static __global__ void li_seed_sample_q4_kernel(
+         const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w_s[0][2];
+         const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w_s[0][3];
+         float s = v0 + v1 + v2 + v3;
+-        if (head_bonus != 0.0f) {
+-            s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
++        if (head_bonus.scalar != 0.0f) {
++            s += head_bonus.scalar * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+         }
+         seed_scores[j] = (i_kv >= bnd0.x && i_kv < bnd0.y) ? s : -INFINITY;
+     } else {
+@@ -3782,8 +3855,8 @@ static __global__ void li_seed_sample_q4_kernel(
+                 sum += v;
+                 if (v > mx) mx = v;
+             }
+-            if (head_bonus != 0.0f) {
+-                sum += head_bonus * mx;
++            if (head_bonus.scalar != 0.0f) {
++                sum += head_bonus.scalar * mx;
+             }
+             seed_scores[(size_t) ib * m_seed + j] = sum;
+         }
+@@ -3955,11 +4028,23 @@ bool ggml_cuda_lightning_indexer_top_k_fused_supported(int device, const ggml_te
+         return -1;
+     }();
+     static const bool fuse_blocked = []() {
+-        // Keep opt-in hier / dp4a / stratified paths untouched (Patch 0055: EXPAND is now supported post-finalize!)
++        // Keep opt-in hier / dp4a / stratified / morse-shield / cvsa-stats paths untouched
++        // (Patch 0055: EXPAND is supported post-finalize; Morse/CVSA require the full score row).
+         const char * s = std::getenv("GGML_CUDA_TOP_K_STRATIFIED");
+         if (s && s[0] != '\0' && std::atoi(s) != 0) {
+             return true;
+         }
++        const char * ms = std::getenv("GGML_CUDA_TOP_K_MORSE_SHIELD");
++        if (!ms || ms[0] == '\0') {
++            ms = std::getenv("GGML_TOP_K_MORSE_SHIELD");
++        }
++        if (ms && ms[0] != '\0' && std::atoi(ms) > 0) {
++            return true;
++        }
++        const char * cv = std::getenv("GGML_TOP_K_CVSA_STATS");
++        if (cv && cv[0] != '\0' && std::atoi(cv) != 0) {
++            return true;
++        }
+         if (get_li_hier_cfg().stride >= 4 || get_li_dp4a_enabled()) {
+             return true;
+         }
+@@ -4034,7 +4119,7 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
+     constexpr int32_t MAX_CAND = 524288;
+ 
+     cudaStream_t stream = ctx.stream();
+-    const float head_bonus = get_li_head_bonus();
++    const li_head_bonus_params head_bonus = get_li_head_bonus();
+ 
+     ggml_cuda_pool_alloc<float>   seed_scores(ctx.pool(), (size_t) n_batch * M_SEED);
+     ggml_cuda_pool_alloc<int32_t> seed_top_idx(ctx.pool(), (size_t) n_batch * k_top);
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 3afe032..dfce95b 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -1,7 +1,10 @@
+ #include "argsort.cuh"
+ #include "top-k.cuh"
++#include <algorithm>
++#include <cmath>
+ #include <cstdlib>
+ #include <cstdio>
++#include <cstring>
+ 
+ // Adjusted implementation thresholds from #28547, can be overridden at build time
+ #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
+@@ -1697,6 +1700,788 @@ static __global__ void top_k_global_window_expand(
+     }
+ }
+ 
++// ============================================================================
++// Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided Robust
++// MAD Peak Shielding & Free CVSA-Style Proxy Coverage Telemetry (CUDA-Graph safe)
++// ============================================================================
++struct top_k_morse_cfg {
++    int  n_shield         = 0;
++    int  win_blocks       = 1;
++    int  n_peaks          = 0;
++    int  eff_shield       = 0;
++    int  min_cols         = 262145; // default GPU production guard: ncols > 262144
++    bool has_min_override = false;
++};
++
++static top_k_morse_cfg get_top_k_morse_cfg() {
++    static const top_k_morse_cfg cfg = []() {
++        top_k_morse_cfg c;
++        const char * env = getenv("GGML_CUDA_TOP_K_MORSE_SHIELD");
++        if (!env || env[0] == '\0') {
++            env = getenv("GGML_TOP_K_MORSE_SHIELD");
++        }
++        if (env && env[0] != '\0') {
++            int m = 0, w = 1;
++            if (std::strchr(env, ':') != nullptr) {
++                if (sscanf(env, "%d:%d", &m, &w) != 2) {
++                    m = 0;
++                    w = 1;
++                }
++            } else {
++                m = atoi(env);
++                w = 1;
++            }
++            if (m > 0 && m <= 512 && w >= 1 && w <= 16 && (m / w) >= 1) {
++                c.n_shield   = m;
++                c.win_blocks = w;
++                c.n_peaks    = m / w;
++                c.eff_shield = c.n_peaks * w;
++            }
++        }
++        const char * env_min = getenv("GGML_TOP_K_MORSE_MIN_COLS");
++        if (env_min && env_min[0] != '\0') {
++            const int mc = atoi(env_min);
++            if (mc > 0) {
++                c.min_cols         = mc;
++                c.has_min_override = true;
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++struct top_k_cvsa_cfg {
++    bool  enabled     = false;
++    float temp        = 1.0f;
++    float warn_thresh = 0.85f;
++};
++
++static top_k_cvsa_cfg get_top_k_cvsa_cfg() {
++    static const top_k_cvsa_cfg cfg = []() {
++        top_k_cvsa_cfg c;
++        const char * env = getenv("GGML_TOP_K_CVSA_STATS");
++        if (env && env[0] != '\0' && atoi(env) != 0) {
++            c.enabled = true;
++        }
++        const char * env_t = getenv("GGML_TOP_K_CVSA_TEMP");
++        if (env_t && env_t[0] != '\0') {
++            const float t = (float) atof(env_t);
++            if (std::isfinite(t) && t >= 1e-6f) {
++                c.temp = t;
++            }
++        }
++        const char * env_w = getenv("GGML_TOP_K_CVSA_WARN");
++        if (env_w && env_w[0] != '\0') {
++            const float w = (float) atof(env_w);
++            if (std::isfinite(w) && w >= 0.0f && w <= 1.0f) {
++                c.warn_thresh = w;
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++struct top_k_cvsa_dev_stats {
++    unsigned long long rows;
++    unsigned long long low_rows;
++    unsigned long long sum_cov_micro;
++    unsigned int       min_cov_u32;
++    unsigned int       max_cov_u32;
++};
++
++static top_k_cvsa_dev_stats * get_cuda_cvsa_stats_dev(const top_k_cvsa_cfg & cfg) {
++#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
++    GGML_UNUSED(cfg);
++    return nullptr;
++#else
++    static top_k_cvsa_dev_stats * d_ptr = nullptr;
++    static bool initialized = false;
++    static float s_warn = 0.85f;
++    static float s_temp = 1.0f;
++    if (!initialized) {
++        initialized = true;
++        s_warn = cfg.warn_thresh;
++        s_temp = cfg.temp;
++        if (cudaMalloc((void **) &d_ptr, sizeof(top_k_cvsa_dev_stats)) == cudaSuccess) {
++            top_k_cvsa_dev_stats init_st{};
++            init_st.rows          = 0ULL;
++            init_st.low_rows      = 0ULL;
++            init_st.sum_cov_micro = 0ULL;
++            init_st.min_cov_u32   = 0x3F800000u; // 1.0f
++            init_st.max_cov_u32   = 0u;          // 0.0f
++            if (cudaMemcpy(d_ptr, &init_st, sizeof(top_k_cvsa_dev_stats), cudaMemcpyHostToDevice) != cudaSuccess) {
++                cudaFree(d_ptr);
++                d_ptr = nullptr;
++            } else {
++                std::atexit([]() {
++                    if (d_ptr) {
++                        top_k_cvsa_dev_stats h{};
++                        if (cudaMemcpy(&h, d_ptr, sizeof(top_k_cvsa_dev_stats), cudaMemcpyDeviceToHost) == cudaSuccess && h.rows > 0ULL) {
++                            const double mean_cov = ((double) h.sum_cov_micro * 1e-6) / (double) h.rows;
++                            float min_c = 1.0f, max_c = 0.0f;
++                            std::memcpy(&min_c, &h.min_cov_u32, sizeof(float));
++                            std::memcpy(&max_c, &h.max_cov_u32, sizeof(float));
++                            std::fprintf(stderr,
++                                "[cvsa-cuda] summary: rows=%llu mean_cov=%.6f min_cov=%.6f max_cov=%.6f low(<%.2f)=%llu (%.2f%%) temp=%.4g\n",
++                                h.rows, mean_cov, min_c, max_c,
++                                s_warn, h.low_rows,
++                                100.0 * (double) h.low_rows / (double) h.rows, s_temp);
++                        }
++                    }
++                });
++            }
++        }
++    }
++    return d_ptr;
++#endif
++}
++
++static __device__ __forceinline__ void cvsa_online_add(float & m, float & s, float x) {
++    if (s == 0.0f) {
++        m = x;
++        s = 1.0f;
++    } else if (x > m) {
++        s = s * expf(m - x) + 1.0f;
++        m = x;
++    } else {
++        s += expf(x - m);
++    }
++}
++
++static __device__ __forceinline__ void cvsa_online_merge(float & m, float & s, float om, float os) {
++    if (os <= 0.0f) {
++        return;
++    }
++    if (s <= 0.0f) {
++        m = om;
++        s = os;
++    } else if (om > m) {
++        s = s * expf(m - om) + os;
++        m = om;
++    } else {
++        s += os * expf(om - m);
++    }
++}
++
++static __device__ __forceinline__ bool morse_cand_better_dev(
++        float za, float va, int ca, float zb, float vb, int cb) {
++    if (ca < 0) return false;
++    if (cb < 0) return true;
++    if (za != zb) return za > zb;
++    if (va != vb) return va > vb;
++    return ca < cb;
++}
++
++static __device__ __forceinline__ void cvsa_record_dev(
++        top_k_cvsa_dev_stats * stats, float cov, float warn_thresh) {
++    if (!stats) {
++        return;
++    }
++    float c = fminf(1.0f, fmaxf(0.0f, isnan(cov) ? 0.0f : cov));
++    c = (c == 0.0f) ? 0.0f : c; // normalize -0.0f to +0.0f before unsigned bit atomic
++    atomicAdd(&stats->rows, 1ULL);
++    if (c < warn_thresh) {
++        atomicAdd(&stats->low_rows, 1ULL);
++    }
++    atomicAdd(&stats->sum_cov_micro, (unsigned long long) llroundf(c * 1e6f));
++    const unsigned int bits = __float_as_uint(c);
++    atomicMin(&stats->min_cov_u32, bits);
++    atomicMax(&stats->max_cov_u32, bits);
++}
++
++// Kernel 1: 256-sample strided median/MAD + descending bitonic sort of k global winners
++template<int BLOCK_SIZE, int MAX_K>
++static __global__ void top_k_morse_mad_stats_kernel(
++        const float * __restrict__ src,
++        const int   * __restrict__ glb_in,
++        int         * __restrict__ glb_sorted,
++        float       * __restrict__ row_med,
++        float       * __restrict__ row_scale,
++        int         * __restrict__ row_valid,
++        int ncols,
++        int k) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++
++    const float * row_src = src + (size_t) row * ncols;
++    const int   * row_in  = glb_in + (size_t) row * k;
++    int         * row_out = glb_sorted + (size_t) row * k;
++
++    __shared__ float s_samp[256];
++    __shared__ float s_dev[256];
++    __shared__ float s_sum[256];
++    __shared__ int   s_n_samp;
++
++    if (tid == 0) {
++        s_n_samp = 0;
++    }
++    __syncthreads();
++
++    if (tid < 256) {
++        const int idx = (ncols >= 256) ? (int) (((int64_t) tid * ncols) / 256) : (tid % ncols);
++        const float v = row_src[idx];
++        if (isfinite(v) && v > -1e30f) {
++            s_samp[tid] = v;
++            atomicAdd(&s_n_samp, 1);
++        } else {
++            s_samp[tid] = INFINITY;
++        }
++    }
++    __syncthreads();
++
++    // 256-element ascending bitonic sort of s_samp (+INF sorts to end)
++    for (int size = 2; size <= 256; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < 128; i += BLOCK_SIZE) {
++                const int pos     = 2 * i - (i & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_asc = ((pos & size) == 0);
++                const float va = s_samp[pos];
++                const float vb = s_samp[partner];
++                if (dir_asc ? (va > vb) : (va < vb)) {
++                    s_samp[pos]     = vb;
++                    s_samp[partner] = va;
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    const int n_samp = s_n_samp;
++    const float med  = (n_samp > 0) ? s_samp[n_samp >> 1] : 0.0f;
++
++    if (tid < 256) {
++        if (tid < n_samp) {
++            const float d = fabsf(s_samp[tid] - med);
++            s_dev[tid] = d;
++            s_sum[tid] = d;
++        } else {
++            s_dev[tid] = INFINITY;
++            s_sum[tid] = 0.0f;
++        }
++    }
++    __syncthreads();
++
++    for (int size = 2; size <= 256; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < 128; i += BLOCK_SIZE) {
++                const int pos     = 2 * i - (i & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_asc = ((pos & size) == 0);
++                const float va = s_dev[pos];
++                const float vb = s_dev[partner];
++                if (dir_asc ? (va > vb) : (va < vb)) {
++                    s_dev[pos]     = vb;
++                    s_dev[partner] = va;
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if (tid < stride) {
++            s_sum[tid] += s_sum[tid + stride];
++        }
++        __syncthreads();
++    }
++
++    if (tid == 0) {
++        if (n_samp > 0) {
++            const float mad      = s_dev[n_samp >> 1];
++            const float mean_dev = s_sum[0] / (float) n_samp;
++            row_med[row]   = med;
++            row_scale[row] = (mad > 1e-6f) ? (1.4826f * mad) : fmaxf(mean_dev, 1e-6f);
++            row_valid[row] = 1;
++        } else {
++            row_med[row]   = 0.0f;
++            row_scale[row] = 1.0f;
++            row_valid[row] = 0;
++        }
++    }
++
++    // Sort k global winners descending by (score, -col) so G = [0..k_global-1] and F = [k_global..k-1]
++    const int n_pad = (k <= 512) ? 512 : ((k <= 1024) ? 1024 : 2048);
++    __shared__ float s_val[MAX_K];
++    __shared__ int   s_col[MAX_K];
++
++    for (int i = tid; i < n_pad; i += BLOCK_SIZE) {
++        if (i < k) {
++            const int c = row_in[i];
++            s_col[i] = c;
++            const float raw_v = (c >= 0 && c < ncols) ? row_src[c] : -INFINITY;
++            s_val[i] = isnan(raw_v) ? -INFINITY : raw_v;
++        } else {
++            s_col[i] = -1;
++            s_val[i] = -INFINITY;
++        }
++    }
++    __syncthreads();
++
++    for (int size = 2; size <= n_pad; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int idx = tid; idx < (n_pad >> 1); idx += BLOCK_SIZE) {
++                const int pos     = 2 * idx - (idx & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_desc = ((pos & size) == 0);
++                const float va = s_val[pos];
++                const float vb = s_val[partner];
++                const int   ca = s_col[pos];
++                const int   cb = s_col[partner];
++                const bool a_better = (va > vb) || (va == vb && (ca >= 0 && (cb < 0 || ca < cb)));
++                if (dir_desc ? !a_better : a_better) {
++                    s_val[pos]     = vb;
++                    s_col[pos]     = cb;
++                    s_val[partner] = va;
++                    s_col[partner] = ca;
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    for (int i = tid; i < k; i += BLOCK_SIZE) {
++        row_out[i] = s_col[i];
++    }
++}
++
++// Kernel 2: Multi-CTA local-detrended 3-point Discrete Morse peak scan + optional zero-extra-pass CVSA LSE
++template<int BLOCK_SIZE>
++static __global__ void top_k_morse_peak_scan_kernel(
++        const float * __restrict__ src,
++        const int   * __restrict__ glb_sorted,
++        const float * __restrict__ row_med,
++        const float * __restrict__ row_scale,
++        const int   * __restrict__ row_valid,
++        float       * __restrict__ part_z,
++        float       * __restrict__ part_v,
++        int         * __restrict__ part_c,
++        float       * __restrict__ chunk_m,
++        float       * __restrict__ chunk_s,
++        int ncols,
++        int k,
++        int k_global,
++        int win_blocks,
++        int n_chunks,
++        int do_cvsa,
++        float inv_temp) {
++    const int chunk = blockIdx.x;
++    const int row   = blockIdx.y;
++    const int tid   = threadIdx.x;
++
++    const float * row_src = src + (size_t) row * ncols;
++    const int   * row_glb = glb_sorted + (size_t) row * k;
++
++    const int c_lo = (int) (((int64_t) chunk * ncols) / n_chunks);
++    const int c_hi = (int) (((int64_t) (chunk + 1) * ncols) / n_chunks);
++
++    __shared__ int excl_cols[2048];
++    __shared__ int n_excl;
++    if (tid == 0) {
++        n_excl = 0;
++    }
++    __syncthreads();
++
++    for (int i = tid; i < k_global; i += BLOCK_SIZE) {
++        const int g = row_glb[i];
++        if (g >= 0 && g + win_blocks >= c_lo && g - win_blocks < c_hi) {
++            const int slot = atomicAdd(&n_excl, 1);
++            if (slot < 2048) {
++                excl_cols[slot] = g;
++            }
++        }
++    }
++    __syncthreads();
++
++    const int   excl_cnt  = min(n_excl, 2048);
++    const float med       = row_med[row];
++    const float scale     = row_scale[row];
++    const int   valid_row = row_valid[row];
++    const int   lead      = (win_blocks >= 2) ? ((win_blocks - 1) / 2) : 0;
++    const int   detrend_r = min(max(1, ncols / 4), max(4, win_blocks));
++
++    float best_z = -INFINITY;
++    float best_v = -INFINITY;
++    int   best_c = -1;
++
++    float lse_m = -INFINITY;
++    float lse_s = 0.0f;
++
++    for (int col = c_lo + tid; col < c_hi; col += BLOCK_SIZE) {
++        const float v = row_src[col];
++        const bool v_ok = isfinite(v) && v > -1e30f;
++        if (do_cvsa && v_ok) {
++            cvsa_online_add(lse_m, lse_s, v * inv_temp);
++        }
++        if (valid_row && v_ok && col >= 1 && col + 1 < ncols && v > med) {
++            const float vl = row_src[col - 1];
++            const float vr = row_src[col + 1];
++            if (isfinite(vl) && vl > -1e30f && isfinite(vr) && vr > -1e30f && v > vl && v > vr) {
++                float sL = vl;
++                if (col >= detrend_r) {
++                    const float cl = row_src[col - detrend_r];
++                    if (isfinite(cl) && cl > -1e30f) {
++                        sL = cl;
++                    }
++                }
++                float sR = vr;
++                if (col + detrend_r < ncols) {
++                    const float cr = row_src[col + detrend_r];
++                    if (isfinite(cr) && cr > -1e30f) {
++                        sR = cr;
++                    }
++                }
++                const float prom = v - fmaxf(sL, sR);
++                if (prom > 0.0f) {
++                    const float z = prom / scale;
++                    if (morse_cand_better_dev(z, v, col, best_z, best_v, best_c)) {
++                        int ws = col - lead;
++                        if (ws < 0) ws = 0;
++                        if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
++                        bool blocked = false;
++                        for (int e = 0; e < excl_cnt; ++e) {
++                            const int g = excl_cols[e];
++                            if (g >= ws && g < ws + win_blocks) {
++                                blocked = true;
++                                break;
++                            }
++                        }
++                        if (!blocked) {
++                            best_z = z;
++                            best_v = v;
++                            best_c = col;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    __shared__ float s_z[BLOCK_SIZE];
++    __shared__ float s_v[BLOCK_SIZE];
++    __shared__ int   s_c[BLOCK_SIZE];
++    s_z[tid] = best_z;
++    s_v[tid] = best_v;
++    s_c[tid] = best_c;
++    __syncthreads();
++
++    // 256-element bitonic sort descending by (z, v, -c) to extract top-4 peaks per chunk
++    for (int size = 2; size <= BLOCK_SIZE; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < (BLOCK_SIZE >> 1); i += BLOCK_SIZE) {
++                const int pos     = 2 * i - (i & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_desc = ((pos & size) == 0);
++                const float za = s_z[pos], zb = s_z[partner];
++                const float va = s_v[pos], vb = s_v[partner];
++                const int   ca = s_c[pos], cb = s_c[partner];
++                const bool a_better = morse_cand_better_dev(za, va, ca, zb, vb, cb);
++                if (dir_desc ? !a_better : a_better) {
++                    s_z[pos] = zb; s_v[pos] = vb; s_c[pos] = cb;
++                    s_z[partner] = za; s_v[partner] = va; s_c[partner] = ca;
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    if (tid < 4) {
++        const size_t out_idx = ((size_t) row * n_chunks + chunk) * 4 + tid;
++        part_z[out_idx] = s_z[tid];
++        part_v[out_idx] = s_v[tid];
++        part_c[out_idx] = s_c[tid];
++    }
++
++    if (do_cvsa) {
++        __syncthreads();
++        s_z[tid] = lse_m;
++        s_v[tid] = lse_s;
++        __syncthreads();
++        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++            if (tid < stride) {
++                float cm = s_z[tid];
++                float cs = s_v[tid];
++                cvsa_online_merge(cm, cs, s_z[tid + stride], s_v[tid + stride]);
++                s_z[tid] = cm;
++                s_v[tid] = cs;
++            }
++            __syncthreads();
++        }
++        if (tid == 0) {
++            const size_t cidx = (size_t) row * n_chunks + chunk;
++            chunk_m[cidx] = s_z[0];
++            chunk_s[cidx] = s_v[0];
++        }
++    }
++}
++
++// Kernel 3: Finalize disjoint Morse shield windows + exact pigeonhole fallback + optional CVSA stats update
++template<int BLOCK_SIZE>
++static __global__ void top_k_morse_window_fill_kernel(
++        const float * __restrict__ src,
++        const int   * __restrict__ glb_sorted,
++        const float * __restrict__ part_z,
++        const float * __restrict__ part_v,
++        const int   * __restrict__ part_c,
++        const float * __restrict__ chunk_m,
++        const float * __restrict__ chunk_s,
++        int         * __restrict__ dst,
++        top_k_cvsa_dev_stats * cvsa_stats,
++        int ncols,
++        int k,
++        int k_global,
++        int n_peaks,
++        int win_blocks,
++        int n_chunks,
++        int do_cvsa,
++        float inv_temp,
++        float warn_thresh) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++
++    const float * row_src = src + (size_t) row * ncols;
++    const int   * row_glb = glb_sorted + (size_t) row * k;
++    int         * row_dst = dst + (size_t) row * k;
++
++    const int n_cands = n_chunks * 4; // 128 * 4 = 512
++    const size_t pbase = (size_t) row * n_cands;
++
++    __shared__ float s_z[512];
++    __shared__ float s_v[512];
++    __shared__ int   s_c[512];
++    __shared__ int   win_start[512];
++    __shared__ int   n_selected;
++
++    for (int i = tid; i < 512; i += BLOCK_SIZE) {
++        if (i < n_cands) {
++            s_z[i] = part_z[pbase + i];
++            s_v[i] = part_v[pbase + i];
++            s_c[i] = part_c[pbase + i];
++        } else {
++            s_z[i] = -INFINITY;
++            s_v[i] = -INFINITY;
++            s_c[i] = -1;
++        }
++    }
++    __syncthreads();
++
++    for (int size = 2; size <= 512; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = tid; i < 256; i += BLOCK_SIZE) {
++                const int pos     = 2 * i - (i & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_desc = ((pos & size) == 0);
++                const float za = s_z[pos], zb = s_z[partner];
++                const float va = s_v[pos], vb = s_v[partner];
++                const int   ca = s_c[pos], cb = s_c[partner];
++                const bool a_better = morse_cand_better_dev(za, va, ca, zb, vb, cb);
++                if (dir_desc ? !a_better : a_better) {
++                    s_z[pos] = zb; s_v[pos] = vb; s_c[pos] = cb;
++                    s_z[partner] = za; s_v[partner] = va; s_c[partner] = ca;
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    const int lead = (win_blocks >= 2) ? ((win_blocks - 1) / 2) : 0;
++    if (tid == 0) {
++        int nw = 0;
++        for (int i = 0; i < 512 && nw < n_peaks; ++i) {
++            const int col = s_c[i];
++            if (col < 0) {
++                break;
++            }
++            int ws = col - lead;
++            if (ws < 0) ws = 0;
++            if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
++            bool overlap = false;
++            for (int w = 0; w < nw; ++w) {
++                if (ws < win_start[w] + win_blocks && win_start[w] < ws + win_blocks) {
++                    overlap = true;
++                    break;
++                }
++            }
++            if (!overlap) {
++                win_start[nw++] = ws;
++            }
++        }
++        n_selected = nw;
++    }
++    __syncthreads();
++
++    // Emit top k_global winners G
++    for (int i = tid; i < k_global; i += BLOCK_SIZE) {
++        row_dst[i] = row_glb[i];
++    }
++
++    const int nw          = n_selected;
++    const int shield_fill = nw * win_blocks;
++    for (int i = tid; i < shield_fill; i += BLOCK_SIZE) {
++        const int w = i / win_blocks;
++        const int j = i % win_blocks;
++        row_dst[k_global + i] = win_start[w] + j;
++    }
++    __syncthreads();
++
++    // Pigeonhole fallback from F \ S when fewer than eff_shield disjoint Morse slots found
++    if (tid == 0 && k_global + shield_fill < k) {
++        int out_pos = k_global + shield_fill;
++        for (int j = k_global; j < k && out_pos < k; ++j) {
++            const int f_idx = row_glb[j];
++            bool in_shield = false;
++            for (int w = 0; w < nw; ++w) {
++                if (f_idx >= win_start[w] && f_idx < win_start[w] + win_blocks) {
++                    in_shield = true;
++                    break;
++                }
++            }
++            if (!in_shield) {
++                row_dst[out_pos++] = f_idx;
++            }
++        }
++    }
++    __syncthreads();
++
++    if (do_cvsa && cvsa_stats != nullptr) {
++        float ma = -INFINITY, sa = 0.0f;
++        const size_t cbase = (size_t) row * n_chunks;
++        for (int c = tid; c < n_chunks; c += BLOCK_SIZE) {
++            cvsa_online_merge(ma, sa, chunk_m[cbase + c], chunk_s[cbase + c]);
++        }
++        s_z[tid] = ma;
++        s_v[tid] = sa;
++        __syncthreads();
++        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++            if (tid < stride) {
++                float cm = s_z[tid], cs = s_v[tid];
++                cvsa_online_merge(cm, cs, s_z[tid + stride], s_v[tid + stride]);
++                s_z[tid] = cm;
++                s_v[tid] = cs;
++            }
++            __syncthreads();
++        }
++        const float m_all = s_z[0];
++        const float s_all = s_v[0];
++        __syncthreads();
++
++        float ms = -INFINITY, ss = 0.0f;
++        for (int i = tid; i < k; i += BLOCK_SIZE) {
++            const int idx = row_dst[i];
++            if (idx >= 0 && idx < ncols) {
++                const float v = row_src[idx];
++                if (isfinite(v) && v > -1e30f) {
++                    cvsa_online_add(ms, ss, v * inv_temp);
++                }
++            }
++        }
++        s_z[tid] = ms;
++        s_v[tid] = ss;
++        __syncthreads();
++        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++            if (tid < stride) {
++                float cm = s_z[tid], cs = s_v[tid];
++                cvsa_online_merge(cm, cs, s_z[tid + stride], s_v[tid + stride]);
++                s_z[tid] = cm;
++                s_v[tid] = cs;
++            }
++            __syncthreads();
++        }
++        if (tid == 0) {
++            float cov = 1.0f;
++            if (s_all > 0.0f) {
++                if (s_v[0] <= 0.0f) {
++                    cov = 0.0f;
++                } else {
++                    const float lse_all = m_all + logf(s_all);
++                    const float lse_sel = s_z[0] + logf(s_v[0]);
++                    cov = expf(fminf(0.0f, lse_sel - lse_all));
++                }
++            }
++            cvsa_record_dev(cvsa_stats, cov, warn_thresh);
++        }
++    }
++}
++
++// Standalone 1-pass CVSA telemetry kernel (only runs when GGML_TOP_K_CVSA_STATS=1 without Morse Shield)
++template<int BLOCK_SIZE>
++static __global__ void top_k_cvsa_standalone_kernel(
++        const float * __restrict__ src,
++        const int   * __restrict__ dst,
++        top_k_cvsa_dev_stats * cvsa_stats,
++        int ncols,
++        int k,
++        float inv_temp,
++        float warn_thresh) {
++    const int row = blockIdx.x;
++    const int tid = threadIdx.x;
++    const float * row_src = src + (size_t) row * ncols;
++    const int   * row_dst = dst + (size_t) row * k;
++
++    float ma = -INFINITY, sa = 0.0f;
++    for (int col = tid; col < ncols; col += BLOCK_SIZE) {
++        const float v = row_src[col];
++        if (isfinite(v) && v > -1e30f) {
++            cvsa_online_add(ma, sa, v * inv_temp);
++        }
++    }
++    __shared__ float s_m[BLOCK_SIZE];
++    __shared__ float s_s[BLOCK_SIZE];
++    s_m[tid] = ma;
++    s_s[tid] = sa;
++    __syncthreads();
++    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++        if (tid < stride) {
++            float cm = s_m[tid], cs = s_s[tid];
++            cvsa_online_merge(cm, cs, s_m[tid + stride], s_s[tid + stride]);
++            s_m[tid] = cm;
++            s_s[tid] = cs;
++        }
++        __syncthreads();
++    }
++    const float m_all = s_m[0];
++    const float s_all = s_s[0];
++    __syncthreads();
++
++    float ms = -INFINITY, ss = 0.0f;
++    for (int i = tid; i < k; i += BLOCK_SIZE) {
++        const int idx = row_dst[i];
++        if (idx >= 0 && idx < ncols) {
++            const float v = row_src[idx];
++            if (isfinite(v) && v > -1e30f) {
++                cvsa_online_add(ms, ss, v * inv_temp);
++            }
++        }
++    }
++    s_m[tid] = ms;
++    s_s[tid] = ss;
++    __syncthreads();
++    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++        if (tid < stride) {
++            float cm = s_m[tid], cs = s_s[tid];
++            cvsa_online_merge(cm, cs, s_m[tid + stride], s_s[tid + stride]);
++            s_m[tid] = cm;
++            s_s[tid] = cs;
++        }
++        __syncthreads();
++    }
++    if (tid == 0) {
++        float cov = 1.0f;
++        if (s_all > 0.0f) {
++            if (s_s[0] <= 0.0f) {
++                cov = 0.0f;
++            } else {
++                const float lse_all = m_all + logf(s_all);
++                const float lse_sel = s_m[0] + logf(s_s[0]);
++                cov = expf(fminf(0.0f, lse_sel - lse_all));
++            }
++        }
++        cvsa_record_dev(cvsa_stats, cov, warn_thresh);
++    }
++}
++
+ void ggml_cuda_top_k_radix(ggml_cuda_pool & pool, const float * src0_d, int * dst_d, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+ }
+@@ -2092,6 +2877,66 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int64_t    k     = dst->ne[0];
+     ggml_cuda_pool & pool  = ctx.pool();
+ 
++    const top_k_cvsa_cfg cvsa_cfg = get_top_k_cvsa_cfg();
++    top_k_cvsa_dev_stats * cvsa_stats = cvsa_cfg.enabled ? get_cuda_cvsa_stats_dev(cvsa_cfg) : nullptr;
++
++    // Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided MAD Peak Shielding
++    // (+ zero-extra-pass CVSA proxy coverage telemetry when GGML_TOP_K_CVSA_STATS=1).
++    {
++        const top_k_morse_cfg mcfg = get_top_k_morse_cfg();
++        const bool do_morse = (mcfg.eff_shield > 0) && (k > mcfg.eff_shield) && (k <= 2048) && (ncols >= 4) &&
++            (mcfg.has_min_override ? (ncols >= mcfg.min_cols && k >= 4) : (ncols > 262144 && k >= 256));
++        if (do_morse) {
++            constexpr int MORSE_BLOCK  = 256;
++            constexpr int MORSE_CHUNKS = 128; // 128 CTAs/row -> saturates all 108 A100 SMs
++            const int k_global = (int) k - mcfg.eff_shield;
++
++            ggml_cuda_pool_alloc<int>   glb_raw(pool, (size_t) nrows * (size_t) k);
++            ggml_cuda_pool_alloc<int>   glb_srt(pool, (size_t) nrows * (size_t) k);
++            ggml_cuda_pool_alloc<float> r_med(pool, (size_t) nrows);
++            ggml_cuda_pool_alloc<float> r_scale(pool, (size_t) nrows);
++            ggml_cuda_pool_alloc<int>   r_valid(pool, (size_t) nrows);
++            ggml_cuda_pool_alloc<float> p_z(pool, (size_t) nrows * MORSE_CHUNKS * 4);
++            ggml_cuda_pool_alloc<float> p_v(pool, (size_t) nrows * MORSE_CHUNKS * 4);
++            ggml_cuda_pool_alloc<int>   p_c(pool, (size_t) nrows * MORSE_CHUNKS * 4);
++            ggml_cuda_pool_alloc<float> c_m(pool, cvsa_cfg.enabled ? (size_t) nrows * MORSE_CHUNKS : 1);
++            ggml_cuda_pool_alloc<float> c_s(pool, cvsa_cfg.enabled ? (size_t) nrows * MORSE_CHUNKS : 1);
++
++            top_k_radix_cuda(pool, src0_d, glb_raw.get(), (int) ncols, nrows, (int) k, stream);
++
++            if (k <= 1024) {
++                top_k_morse_mad_stats_kernel<MORSE_BLOCK, 1024><<<(unsigned) nrows, MORSE_BLOCK, 0, stream>>>(
++                        src0_d, glb_raw.get(), glb_srt.get(), r_med.get(), r_scale.get(), r_valid.get(),
++                        (int) ncols, (int) k);
++            } else {
++                top_k_morse_mad_stats_kernel<MORSE_BLOCK, 2048><<<(unsigned) nrows, MORSE_BLOCK, 0, stream>>>(
++                        src0_d, glb_raw.get(), glb_srt.get(), r_med.get(), r_scale.get(), r_valid.get(),
++                        (int) ncols, (int) k);
++            }
++
++            const dim3 grid_scan(MORSE_CHUNKS, (unsigned) nrows);
++            top_k_morse_peak_scan_kernel<MORSE_BLOCK><<<grid_scan, MORSE_BLOCK, 0, stream>>>(
++                    src0_d, glb_srt.get(), r_med.get(), r_scale.get(), r_valid.get(),
++                    p_z.get(), p_v.get(), p_c.get(), c_m.get(), c_s.get(),
++                    (int) ncols, (int) k, k_global, mcfg.win_blocks, MORSE_CHUNKS,
++                    cvsa_cfg.enabled ? 1 : 0, 1.0f / cvsa_cfg.temp);
++
++            top_k_morse_window_fill_kernel<MORSE_BLOCK><<<(unsigned) nrows, MORSE_BLOCK, 0, stream>>>(
++                    src0_d, glb_srt.get(), p_z.get(), p_v.get(), p_c.get(), c_m.get(), c_s.get(),
++                    dst_d, cvsa_stats, (int) ncols, (int) k, k_global, mcfg.n_peaks, mcfg.win_blocks, MORSE_CHUNKS,
++                    cvsa_cfg.enabled ? 1 : 0, 1.0f / cvsa_cfg.temp, cvsa_cfg.warn_thresh);
++            return;
++        }
++    }
++
++    auto maybe_record_cvsa = [&]() {
++        if (cvsa_cfg.enabled && cvsa_stats != nullptr && k >= 256) {
++            top_k_cvsa_standalone_kernel<256><<<(unsigned) nrows, 256, 0, stream>>>(
++                    src0_d, dst_d, cvsa_stats, (int) ncols, (int) k,
++                    1.0f / cvsa_cfg.temp, cvsa_cfg.warn_thresh);
++        }
++    };
++
+     // Patch 0036v2/v3b + Patch 0039 + Patch 0046:
+     // Global-Hit Window Expansion (GGML_CUDA_TOP_K_EXPAND), Temporal Stratification (GGML_CUDA_TOP_K_STRATIFIED),
+     // OR Composed EXPAND + STRATIFIED (expands global hits into contiguous sentence windows AND guarantees
+@@ -2142,6 +2987,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+             top_k_stratified_window_fill<<<(unsigned) nrows, STRAT_BLOCK, 0, stream>>>(
+                     glb_exp_d, pval_d, pcol_d, dst_d, (int) ncols, (int) k, k_global, scfg.n_strata, CHUNKS_PER_STRATUM, scfg.win_blocks);
++            maybe_record_cvsa();
+             return;
+         }
+ 
+@@ -2150,6 +2996,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+             int * glb_d = glb_alloc.get();
+             top_k_radix_cuda(pool, src0_d, glb_d, (int) ncols, nrows, (int) k, stream);
+             launch_expand(glb_d, dst_d, (int) k);
++            maybe_record_cvsa();
+             return;
+         }
+ 
+@@ -2174,6 +3021,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+             top_k_stratified_window_fill<<<(unsigned) nrows, STRAT_BLOCK, 0, stream>>>(
+                     glb_d, pval_d, pcol_d, dst_d, (int) ncols, (int) k, k_global, scfg.n_strata, CHUNKS_PER_STRATUM, scfg.win_blocks);
++            maybe_record_cvsa();
+             return;
+         }
+     }
+@@ -2204,6 +3052,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD && nrows <= ggml_cuda_info().devices[device].nsm &&
+         k >= 1 && k <= ncols) {
+         top_k_smem_radix_kernel<<<(unsigned) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
++        maybe_record_cvsa();
+         return;
+     }
+     const bool bitonic_few_rows = nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD &&
+@@ -2215,12 +3064,14 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         const int ncols_pad = next_power_of_2(ncols);
+         if (ncols_pad * sizeof(int) <= ggml_cuda_info().devices[device].smpb) {
+             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
++            maybe_record_cvsa();
+             return;
+         }
+     }
+ 
+     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
+         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
++        maybe_record_cvsa();
+         return;
+     }
+ 
+@@ -2238,4 +3089,5 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ #else                             // GGML_CUDA_USE_CUB
+     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+ #endif                            // CUB_TOP_K_AVAILABLE
++    maybe_record_cvsa();
+ }
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index ee8fef0..ca50f3a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -435,6 +435,13 @@ bool ggml_metal_device_li_fuse_acquire(
+         uint32_t max_cand,
+         struct ggml_metal_li_fuse_buffers * out);
+ 
++// Patch 0062: Lazy shared 64-byte CVSA proxy coverage telemetry buffer (zero overhead when unset)
++bool ggml_metal_device_cvsa_acquire(
++        ggml_metal_device_t dev,
++        float warn_thresh,
++        float temp,
++        struct ggml_metal_buffer_id * out);
++
+ //
+ // device buffers
+ //
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 043c6e2..c839185 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -950,6 +950,13 @@ struct ggml_metal_li_fuse_cache {
+     size_t        size;
+ };
+ 
++struct ggml_metal_cvsa_cache {
++    NSLock * lock;
++    id<MTLBuffer> buf; // 64-byte shared buffer: [0]=rows, [1]=low_rows, [2]=sum_cov_milli, [3]=min_cov_u32, [4]=max_cov_u32
++    float warn_thresh;
++    float temp;
++};
++
+ struct ggml_metal_device {
+     id<MTLDevice> mtl_device;
+ 
+@@ -973,6 +980,9 @@ struct ggml_metal_device {
+     // lazy private scratch buffer for fused LIGHTNING_INDEXER + TOP_K
+     struct ggml_metal_li_fuse_cache * li_fuse_cache;
+ 
++    // lazy shared telemetry buffer for opt-in CVSA proxy coverage stats (Patch 0062)
++    struct ggml_metal_cvsa_cache * cvsa_cache;
++
+     // virtual address for GPU memory allocations
+     atomic_uintptr_t addr_virt;
+ };
+@@ -1477,6 +1487,11 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+                 dev->li_fuse_cache = calloc(1, sizeof(struct ggml_metal_li_fuse_cache));
+                 dev->li_fuse_cache->lock = [[NSLock alloc] init];
+ 
++                dev->cvsa_cache = calloc(1, sizeof(struct ggml_metal_cvsa_cache));
++                dev->cvsa_cache->lock = [[NSLock alloc] init];
++                dev->cvsa_cache->warn_thresh = 0.85f;
++                dev->cvsa_cache->temp = 1.0f;
++
+                 dev->library = ggml_metal_library_init(dev);
+                 if (!dev->library) {
+                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
+@@ -1566,6 +1581,32 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
+             dev->li_fuse_cache = NULL;
+         }
+ 
++        if (dev->cvsa_cache) {
++            [dev->cvsa_cache->lock lock];
++            if (dev->cvsa_cache->buf) {
++                const uint32_t * st = (const uint32_t *) [dev->cvsa_cache->buf contents];
++                if (st && st[0] > 0u) {
++                    const uint32_t rows = st[0];
++                    const uint32_t low  = st[1];
++                    const double mean_cov = ((double) st[2] * 1e-3) / (double) rows;
++                    float min_c = 1.0f, max_c = 0.0f;
++                    memcpy(&min_c, &st[3], sizeof(float));
++                    memcpy(&max_c, &st[4], sizeof(float));
++                    fprintf(stderr,
++                        "[cvsa-metal] summary: rows=%u mean_cov=%.6f min_cov=%.6f max_cov=%.6f low(<%.2f)=%u (%.2f%%) temp=%.4g\n",
++                        rows, mean_cov, min_c, max_c,
++                        dev->cvsa_cache->warn_thresh, low,
++                        100.0 * (double) low / (double) rows, dev->cvsa_cache->temp);
++                }
++                [dev->cvsa_cache->buf release];
++                dev->cvsa_cache->buf = nil;
++            }
++            [dev->cvsa_cache->lock unlock];
++            [dev->cvsa_cache->lock release];
++            free(dev->cvsa_cache);
++            dev->cvsa_cache = NULL;
++        }
++
+         ggml_metal_fusion_info_free(dev->finfo);
+ 
+         ggml_metal_rsets_free(dev->rsets);
+@@ -1741,6 +1782,34 @@ bool ggml_metal_device_li_fuse_acquire(
+     return true;
+ }
+ 
++bool ggml_metal_device_cvsa_acquire(
++        ggml_metal_device_t dev,
++        float warn_thresh,
++        float temp,
++        struct ggml_metal_buffer_id * out) {
++    if (!dev || !dev->cvsa_cache || !out) {
++        return false;
++    }
++    struct ggml_metal_cvsa_cache * c = dev->cvsa_cache;
++    [c->lock lock];
++    if (c->buf == nil) {
++        c->buf = [dev->mtl_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
++        if (!c->buf) {
++            [c->lock unlock];
++            return false;
++        }
++        uint32_t * st = (uint32_t *) [c->buf contents];
++        memset(st, 0, 64);
++        st[3] = 0x3F800000u; // min_cov = 1.0f
++        st[4] = 0u;          // max_cov = 0.0f
++        c->warn_thresh = warn_thresh;
++        c->temp        = temp;
++    }
++    *out = (struct ggml_metal_buffer_id) { c->buf, 0 };
++    [c->lock unlock];
++    return true;
++}
++
+ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {
+     if (rset == nil) {
+         return;
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index 214d998..a367a52 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -1893,13 +1893,30 @@ static bool ggml_metal_fusion_check_lightning_indexer_top_k(
+         return -1;
+     }();
+     static const bool fuse_blocked = []() {
+-        // STRATIFIED scans the full score array across strata, so keep it on the unfused path.
++        // STRATIFIED, MORSE_SHIELD, and CVSA_STATS scan the full score array, so keep them on the unfused path.
+         // EXPAND=W IS composed in-place post-finalize with exact causal score marking!
+         const char * s = getenv("GGML_METAL_TOP_K_STRATIFIED");
+         if (!s || s[0] == '\0') {
+             s = getenv("GGML_CUDA_TOP_K_STRATIFIED");
+         }
+-        return s && s[0] != '\0' && atoi(s) != 0;
++        if (s && s[0] != '\0' && atoi(s) != 0) {
++            return true;
++        }
++        const char * ms = getenv("GGML_METAL_TOP_K_MORSE_SHIELD");
++        if (!ms || ms[0] == '\0') {
++            ms = getenv("GGML_CUDA_TOP_K_MORSE_SHIELD");
++        }
++        if (!ms || ms[0] == '\0') {
++            ms = getenv("GGML_TOP_K_MORSE_SHIELD");
++        }
++        if (ms && ms[0] != '\0' && atoi(ms) > 0) {
++            return true;
++        }
++        const char * cv = getenv("GGML_TOP_K_CVSA_STATS");
++        if (cv && cv[0] != '\0' && atoi(cv) != 0) {
++            return true;
++        }
++        return false;
+     }();
+     if (fuse_mode == 0 || fuse_blocked) {
+         return false;
+diff --git a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+index 5604d93..02a64ee 100644
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h
+@@ -1350,6 +1350,25 @@ typedef struct {
+     int32_t  strat_win;
+ } ggml_metal_kargs_top_k_post;
+ 
++// Patch 0062: Disjoint 3-Point Discrete Morse + Strided MAD Peak Shielding & CVSA Proxy Coverage
++typedef struct {
++    int32_t  ne00;
++    int32_t  ne01;
++    int32_t  ne02;
++    int32_t  ne03;
++    uint64_t nb01;
++    uint64_t nb02;
++    uint64_t nb03;
++    int32_t  k;
++    int32_t  k_global;
++    int32_t  n_peaks;
++    int32_t  win_blocks;
++    int32_t  n_chunks;
++    int32_t  do_cvsa;
++    float    inv_temp;
++    float    warn_thresh;
++} ggml_metal_kargs_top_k_morse;
++
+ // widths at or above this use the threadgroup FWHT kernel, one row per threadgroup
+ // with GGML_METAL_FWHT_TG_NT threads, instead of one row per simdgroup
+ #define GGML_METAL_FWHT_TG_MIN_N 512
+@@ -1399,9 +1418,12 @@ typedef struct {
+     uint64_t nbw3;
+     uint64_t nbm1;
+     uint64_t nbm3;
++    float    head_bonus_scalar;
++    float    head_bonus_vec[4];
++    int32_t  head_bonus_use_vec;
+ } ggml_metal_kargs_lightning_indexer;
+ 
+-// Patch 0057: Fused LIGHTNING_INDEXER + TOP_K + EXPAND (Wave 8 Metal port)
++// Patch 0057 + Patch 0062: Fused LIGHTNING_INDEXER + TOP_K + EXPAND + Per-Head LI_HEAD_BONUS
+ typedef struct {
+     int32_t  n_kv;
+     int32_t  n_batch;
+@@ -1416,6 +1438,9 @@ typedef struct {
+     uint64_t nbk2;
+     uint64_t nbw1;
+     uint64_t nbm1;
++    float    head_bonus_scalar;
++    float    head_bonus_vec[4];
++    int32_t  head_bonus_use_vec;
+ } ggml_metal_kargs_li_fuse;
+ 
+ typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index adc161f..703e217 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -14,6 +14,9 @@
+ #include <algorithm>
+ #include <limits>
+ #include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
+ 
+ // threadgroups needed to fill the GPU
+ // TODO: dedup
+@@ -1611,6 +1614,137 @@ struct ggml_metal_top_k_post_cfg {
+     int strat_win  = 0;
+ };
+ 
++// Patch 0062: Per-Head LI_HEAD_BONUS Vector (backward-compatible with single-float Patch 0036)
++struct ggml_metal_li_head_bonus_cfg {
++    float scalar  = 0.0f;
++    float vec[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
++    int32_t use_vec = 0;
++};
++
++static ggml_metal_li_head_bonus_cfg ggml_metal_get_li_head_bonus_cfg() {
++    static const ggml_metal_li_head_bonus_cfg cfg = []() {
++        ggml_metal_li_head_bonus_cfg c;
++        const char * env = getenv("GGML_METAL_LI_HEAD_BONUS");
++        if (!env || env[0] == '\0') {
++            env = getenv("GGML_CUDA_LI_HEAD_BONUS");
++        }
++        if (!env || env[0] == '\0') {
++            env = getenv("GGML_LI_HEAD_BONUS");
++        }
++        if (env && env[0] != '\0') {
++            if (std::strchr(env, ',') != nullptr) {
++                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
++                if (std::sscanf(env, "%f,%f,%f,%f", &b0, &b1, &b2, &b3) == 4) {
++                    c.vec[0]  = b0;
++                    c.vec[1]  = b1;
++                    c.vec[2]  = b2;
++                    c.vec[3]  = b3;
++                    c.use_vec = (b0 != 0.0f || b1 != 0.0f || b2 != 0.0f || b3 != 0.0f) ? 1 : 0;
++                }
++            } else {
++                c.scalar = (float) std::atof(env);
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++// Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided MAD Peak Shielding & CVSA Telemetry
++struct ggml_metal_top_k_morse_cfg {
++    int  n_shield         = 0;
++    int  win_blocks       = 1;
++    int  n_peaks          = 0;
++    int  eff_shield       = 0;
++    int  min_cols         = 262145; // default GPU production guard: ncols > 262144
++    bool has_min_override = false;
++};
++
++static ggml_metal_top_k_morse_cfg ggml_metal_get_top_k_morse_cfg() {
++    static const ggml_metal_top_k_morse_cfg cfg = []() {
++        ggml_metal_top_k_morse_cfg c;
++        const char * env = getenv("GGML_METAL_TOP_K_MORSE_SHIELD");
++        if (!env || env[0] == '\0') {
++            env = getenv("GGML_CUDA_TOP_K_MORSE_SHIELD");
++        }
++        if (!env || env[0] == '\0') {
++            env = getenv("GGML_TOP_K_MORSE_SHIELD");
++        }
++        if (env && env[0] != '\0') {
++            int m = 0, w = 1;
++            if (std::strchr(env, ':') != nullptr) {
++                if (std::sscanf(env, "%d:%d", &m, &w) != 2) {
++                    m = 0;
++                    w = 1;
++                }
++            } else {
++                m = std::atoi(env);
++                w = 1;
++            }
++            if (m > 0 && m <= 512 && w >= 1 && w <= 16 && (m / w) >= 1) {
++                c.n_shield   = m;
++                c.win_blocks = w;
++                c.n_peaks    = m / w;
++                c.eff_shield = c.n_peaks * w;
++            }
++        }
++        const char * env_min = getenv("GGML_TOP_K_MORSE_MIN_COLS");
++        if (env_min && env_min[0] != '\0') {
++            const int mc = std::atoi(env_min);
++            if (mc > 0) {
++                c.min_cols         = mc;
++                c.has_min_override = true;
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++static bool ggml_metal_top_k_morse_active(const ggml_tensor * op, const ggml_metal_top_k_morse_cfg & mcfg) {
++    if (mcfg.eff_shield <= 0) {
++        return false;
++    }
++    const int64_t ncols = op->src[0]->ne[0];
++    const int64_t k     = op->ne[0];
++    if (k <= mcfg.eff_shield || k > 2048 || ncols < 4) {
++        return false;
++    }
++    return mcfg.has_min_override ? (ncols >= mcfg.min_cols && k >= 4) : (ncols > 262144 && k >= 256);
++}
++
++struct ggml_metal_top_k_cvsa_cfg {
++    bool  enabled     = false;
++    float temp        = 1.0f;
++    float warn_thresh = 0.85f;
++};
++
++static ggml_metal_top_k_cvsa_cfg ggml_metal_get_top_k_cvsa_cfg() {
++    static const ggml_metal_top_k_cvsa_cfg cfg = []() {
++        ggml_metal_top_k_cvsa_cfg c;
++        const char * env = getenv("GGML_TOP_K_CVSA_STATS");
++        if (env && env[0] != '\0' && std::atoi(env) != 0) {
++            c.enabled = true;
++        }
++        const char * env_t = getenv("GGML_TOP_K_CVSA_TEMP");
++        if (env_t && env_t[0] != '\0') {
++            const float t = (float) std::atof(env_t);
++            if (std::isfinite(t) && t >= 1e-6f) {
++                c.temp = t;
++            }
++        }
++        const char * env_w = getenv("GGML_TOP_K_CVSA_WARN");
++        if (env_w && env_w[0] != '\0') {
++            const float w = (float) std::atof(env_w);
++            if (std::isfinite(w) && w >= 0.0f && w <= 1.0f) {
++                c.warn_thresh = w;
++            }
++        }
++        return c;
++    }();
++    return cfg;
++}
++
+ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+     ggml_tensor * op = ctx->node(idx);
+ 
+@@ -1666,20 +1800,24 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+             constexpr int k_chunks = 4;
+             constexpr int nkptg    = nsg * 8 * k_chunks; // 128 keys/TG
+ 
++            const ggml_metal_li_head_bonus_cfg hb = ggml_metal_get_li_head_bonus_cfg();
+             ggml_metal_kargs_li_fuse fargs = {
+-                /*.n_kv     =*/ n_kv,
+-                /*.n_batch  =*/ n_batch,
+-                /*.mask_ne3 =*/ (int32_t) m->ne[3],
+-                /*.m_seed   =*/ m_seed,
+-                /*.k_top    =*/ k_top,
+-                /*.max_cand =*/ max_cand,
+-                /*.nb1      =*/ op->nb[1],
+-                /*.nb_tk1   =*/ top_k_op->nb[1],
+-                /*.nbq1     =*/ q->nb[1],
+-                /*.nbq2     =*/ q->nb[2],
+-                /*.nbk2     =*/ k->nb[2],
+-                /*.nbw1     =*/ w->nb[1],
+-                /*.nbm1     =*/ m->nb[1],
++                /*.n_kv               =*/ n_kv,
++                /*.n_batch            =*/ n_batch,
++                /*.mask_ne3           =*/ (int32_t) m->ne[3],
++                /*.m_seed             =*/ m_seed,
++                /*.k_top              =*/ k_top,
++                /*.max_cand           =*/ max_cand,
++                /*.nb1                =*/ op->nb[1],
++                /*.nb_tk1             =*/ top_k_op->nb[1],
++                /*.nbq1               =*/ q->nb[1],
++                /*.nbq2               =*/ q->nb[2],
++                /*.nbk2               =*/ k->nb[2],
++                /*.nbw1               =*/ w->nb[1],
++                /*.nbm1               =*/ m->nb[1],
++                /*.head_bonus_scalar  =*/ hb.scalar,
++                /*.head_bonus_vec     =*/ { hb.vec[0], hb.vec[1], hb.vec[2], hb.vec[3] },
++                /*.head_bonus_use_vec =*/ hb.use_vec,
+             };
+ 
+             const ggml_metal_buffer_id bid_q   = ggml_metal_get_buffer_id(q);
+@@ -1803,22 +1941,26 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
+         }
+     }
+ 
++    const ggml_metal_li_head_bonus_cfg hb = ggml_metal_get_li_head_bonus_cfg();
+     ggml_metal_kargs_lightning_indexer args = {
+-        /*.n_kv         =*/ (int32_t) k->ne[2],
+-        /*.n_batch      =*/ (int32_t) q->ne[2],
+-        /*.mask_ne3     =*/ (int32_t) m->ne[3],
+-        /*.mask_compact =*/ mask_compact ? 1 : 0,
+-        /*.nb1          =*/ op->nb[1],
+-        /*.nb3       =*/ op->nb[3],
+-        /*.nbq1      =*/ q->nb[1],
+-        /*.nbq2      =*/ q->nb[2],
+-        /*.nbq3      =*/ q->nb[3],
+-        /*.nbk2      =*/ k->nb[2],
+-        /*.nbk3      =*/ k->nb[3],
+-        /*.nbw1      =*/ w->nb[1],
+-        /*.nbw3      =*/ w->nb[3],
+-        /*.nbm1      =*/ m->nb[1],
+-        /*.nbm3      =*/ m->nb[3],
++        /*.n_kv               =*/ (int32_t) k->ne[2],
++        /*.n_batch            =*/ (int32_t) q->ne[2],
++        /*.mask_ne3           =*/ (int32_t) m->ne[3],
++        /*.mask_compact       =*/ mask_compact ? 1 : 0,
++        /*.nb1                =*/ op->nb[1],
++        /*.nb3                =*/ op->nb[3],
++        /*.nbq1               =*/ q->nb[1],
++        /*.nbq2               =*/ q->nb[2],
++        /*.nbq3               =*/ q->nb[3],
++        /*.nbk2               =*/ k->nb[2],
++        /*.nbk3               =*/ k->nb[3],
++        /*.nbw1               =*/ w->nb[1],
++        /*.nbw3               =*/ w->nb[3],
++        /*.nbm1               =*/ m->nb[1],
++        /*.nbm3               =*/ m->nb[3],
++        /*.head_bonus_scalar  =*/ hb.scalar,
++        /*.head_bonus_vec     =*/ { hb.vec[0], hb.vec[1], hb.vec[2], hb.vec[3] },
++        /*.head_bonus_use_vec =*/ hb.use_vec,
+     };
+ 
+     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
+@@ -8052,6 +8194,20 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
+         }
+     }
+ 
++    const ggml_metal_top_k_morse_cfg mcfg = ggml_metal_get_top_k_morse_cfg();
++    if (ggml_metal_top_k_morse_active(op, mcfg)) {
++        constexpr int n_chunks = 128;
++        const size_t base_pad = GGML_PAD(tensor_bytes, 16);
++        const size_t sz_glb   = GGML_PAD((size_t) nrows * (size_t) op->ne[0] * sizeof(int32_t), 16);
++        const size_t sz_stats = GGML_PAD((size_t) nrows * 3 * sizeof(float), 16);
++        const size_t sz_part  = GGML_PAD((size_t) nrows * (size_t) n_chunks * 4 * sizeof(float), 16);
++        const size_t sz_lse   = GGML_PAD((size_t) nrows * (size_t) n_chunks * 2 * sizeof(float), 16);
++        const size_t morse_total = base_pad + sz_glb + sz_stats + 3 * sz_part + sz_lse;
++        if (morse_total > total) {
++            total = morse_total;
++        }
++    }
++
+     return total - tensor_bytes;
+ }
+ 
+@@ -8070,6 +8226,106 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
+         ggml_metal_op_top_k_bitonic(ctx, idx);
+     }
+ 
++    // Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided MAD Peak Shielding
++    // (+ zero-extra-pass CVSA proxy coverage telemetry when GGML_TOP_K_CVSA_STATS=1).
++    const ggml_metal_top_k_morse_cfg mcfg = ggml_metal_get_top_k_morse_cfg();
++    const ggml_metal_top_k_cvsa_cfg  ccfg = ggml_metal_get_top_k_cvsa_cfg();
++    ggml_metal_buffer_id bid_cvsa = { nullptr, 0 };
++    const bool cvsa_ready = ccfg.enabled && ggml_metal_device_cvsa_acquire(ctx->dev, ccfg.warn_thresh, ccfg.temp, &bid_cvsa);
++
++    if (ggml_metal_top_k_morse_active(op, mcfg)) {
++        const ggml_tensor * src0 = op->src[0];
++        const ggml_tensor * dst  = op;
++        GGML_TENSOR_UNARY_OP_LOCALS;
++        GGML_UNUSED(ne0); GGML_UNUSED(ne1); GGML_UNUSED(ne2); GGML_UNUSED(ne3);
++        GGML_UNUSED(nb0); GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(nb3);
++        GGML_UNUSED(nb00);
++        ggml_metal_library_t lib = ctx->lib;
++        ggml_metal_encoder_t enc = ctx->enc;
++
++        constexpr int n_chunks = 128;
++        const int64_t nrows    = ggml_nrows(src0);
++        const int k            = (int) op->ne[0];
++        const int k_global     = k - mcfg.eff_shield;
++
++        ggml_metal_kargs_top_k_morse margs = {
++            /*.ne00        =*/ (int32_t) ne00,
++            /*.ne01        =*/ (int32_t) ne01,
++            /*.ne02        =*/ (int32_t) ne02,
++            /*.ne03        =*/ (int32_t) ne03,
++            /*.nb01        =*/ nb01,
++            /*.nb02        =*/ nb02,
++            /*.nb03        =*/ nb03,
++            /*.k           =*/ k,
++            /*.k_global    =*/ k_global,
++            /*.n_peaks     =*/ mcfg.n_peaks,
++            /*.win_blocks  =*/ mcfg.win_blocks,
++            /*.n_chunks    =*/ n_chunks,
++            /*.do_cvsa     =*/ cvsa_ready ? 1 : 0,
++            /*.inv_temp    =*/ 1.0f / ccfg.temp,
++            /*.warn_thresh =*/ ccfg.warn_thresh,
++        };
++
++        ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
++        ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
++
++        const size_t sz_glb   = GGML_PAD((size_t) nrows * (size_t) k * sizeof(int32_t), 16);
++        const size_t sz_stats = GGML_PAD((size_t) nrows * 3 * sizeof(float), 16);
++        const size_t sz_part  = GGML_PAD((size_t) nrows * (size_t) n_chunks * 4 * sizeof(float), 16);
++
++        size_t offs = bid_dst.offs + GGML_PAD(ggml_nbytes(op), 16);
++        ggml_metal_buffer_id bid_glb   = { bid_dst.metal, offs }; offs += sz_glb;
++        ggml_metal_buffer_id bid_stats = { bid_dst.metal, offs }; offs += sz_stats;
++        ggml_metal_buffer_id bid_pz    = { bid_dst.metal, offs }; offs += sz_part;
++        ggml_metal_buffer_id bid_pv    = { bid_dst.metal, offs }; offs += sz_part;
++        ggml_metal_buffer_id bid_pc    = { bid_dst.metal, offs }; offs += sz_part;
++        ggml_metal_buffer_id bid_lse   = { bid_dst.metal, offs };
++        ggml_metal_buffer_id bid_cv    = cvsa_ready ? bid_cvsa : bid_stats;
++
++        ggml_metal_op_concurrency_reset(ctx);
++        {
++            auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_morse_mad_stats");
++            ggml_metal_encoder_set_pipeline(enc, p);
++            ggml_metal_encoder_set_bytes   (enc, &margs, sizeof(margs), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_src0,  1);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst,   2);
++            ggml_metal_encoder_set_buffer  (enc, bid_glb,   3);
++            ggml_metal_encoder_set_buffer  (enc, bid_stats, 4);
++            ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
++        }
++        ggml_metal_op_concurrency_reset(ctx);
++        {
++            auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_morse_peak_scan");
++            ggml_metal_encoder_set_pipeline(enc, p);
++            ggml_metal_encoder_set_bytes   (enc, &margs, sizeof(margs), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_src0,  1);
++            ggml_metal_encoder_set_buffer  (enc, bid_glb,   2);
++            ggml_metal_encoder_set_buffer  (enc, bid_stats, 3);
++            ggml_metal_encoder_set_buffer  (enc, bid_pz,    4);
++            ggml_metal_encoder_set_buffer  (enc, bid_pv,    5);
++            ggml_metal_encoder_set_buffer  (enc, bid_pc,    6);
++            ggml_metal_encoder_set_buffer  (enc, bid_lse,   7);
++            ggml_metal_encoder_dispatch_threadgroups(enc, n_chunks * ne01, ne02, ne03, 256, 1, 1);
++        }
++        ggml_metal_op_concurrency_reset(ctx);
++        {
++            auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_morse_window_fill");
++            ggml_metal_encoder_set_pipeline(enc, p);
++            ggml_metal_encoder_set_bytes   (enc, &margs, sizeof(margs), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++            ggml_metal_encoder_set_buffer  (enc, bid_glb,  2);
++            ggml_metal_encoder_set_buffer  (enc, bid_pz,   3);
++            ggml_metal_encoder_set_buffer  (enc, bid_pv,   4);
++            ggml_metal_encoder_set_buffer  (enc, bid_pc,   5);
++            ggml_metal_encoder_set_buffer  (enc, bid_lse,  6);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
++            ggml_metal_encoder_set_buffer  (enc, bid_cv,   8);
++            ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
++        }
++
++        return 1;
++    }
++
+     // Patch 0051: Opt-in Global-Hit Window Expansion (EXPAND=W) and/or Temporal Stratification (STRATIFIED=S:W), composable!
+     const ggml_metal_top_k_post_cfg cfg = ggml_metal_get_top_k_post_cfg();
+     if (ggml_metal_top_k_post_active(op, cfg)) {
+@@ -8143,6 +8399,41 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
+         }
+     }
+ 
++    // Patch 0062: Standalone CVSA telemetry when GGML_TOP_K_CVSA_STATS=1 without Morse Shield
++    if (cvsa_ready && op->ne[0] >= 256) {
++        const ggml_tensor * src0 = op->src[0];
++        const ggml_tensor * dst  = op;
++        GGML_TENSOR_UNARY_OP_LOCALS;
++        GGML_UNUSED(ne0); GGML_UNUSED(ne1); GGML_UNUSED(ne2); GGML_UNUSED(ne3);
++        GGML_UNUSED(nb0); GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(nb3);
++        GGML_UNUSED(nb00);
++        ggml_metal_kargs_top_k_morse cargs = {
++            /*.ne00        =*/ (int32_t) ne00,
++            /*.ne01        =*/ (int32_t) ne01,
++            /*.ne02        =*/ (int32_t) ne02,
++            /*.ne03        =*/ (int32_t) ne03,
++            /*.nb01        =*/ nb01,
++            /*.nb02        =*/ nb02,
++            /*.nb03        =*/ nb03,
++            /*.k           =*/ (int32_t) op->ne[0],
++            /*.k_global    =*/ (int32_t) op->ne[0],
++            /*.n_peaks     =*/ 0,
++            /*.win_blocks  =*/ 1,
++            /*.n_chunks    =*/ 1,
++            /*.do_cvsa     =*/ 1,
++            /*.inv_temp    =*/ 1.0f / ccfg.temp,
++            /*.warn_thresh =*/ ccfg.warn_thresh,
++        };
++        ggml_metal_op_concurrency_reset(ctx);
++        auto p = ggml_metal_library_get_pipeline_top_k_pradix(ctx->lib, "kernel_top_k_cvsa_standalone");
++        ggml_metal_encoder_set_pipeline(ctx->enc, p);
++        ggml_metal_encoder_set_bytes   (ctx->enc, &cargs, sizeof(cargs), 0);
++        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 1);
++        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op),         2);
++        ggml_metal_encoder_set_buffer  (ctx->enc, bid_cvsa,                             3);
++        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, ne01, ne02, ne03, 256, 1, 1);
++    }
++
+     return 1;
+ }
+ 
+diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
+index 090ba50..26f90d7 100644
+--- a/ggml/src/ggml-metal/kernels/argsort.metal
++++ b/ggml/src/ggml-metal/kernels/argsort.metal
+@@ -2221,3 +2221,655 @@ kernel void kernel_top_k_mark_expanded_scores(
+         }
+     }
+ }
++
++// ============================================================================
++// Patch 0062: DarkSnail Disjoint 3-Point Discrete Morse + Strided Robust MAD
++// Peak Shielding & Free CVSA-Style Proxy Coverage Telemetry (Metal 3)
++// ============================================================================
++static inline void metal_cvsa_online_add(thread float & m, thread float & s, float x) {
++    if (s == 0.0f) {
++        m = x;
++        s = 1.0f;
++    } else if (x > m) {
++        s = s * exp(m - x) + 1.0f;
++        m = x;
++    } else {
++        s += exp(x - m);
++    }
++}
++
++static inline void metal_cvsa_online_merge(thread float & m, thread float & s, float om, float os) {
++    if (os <= 0.0f) {
++        return;
++    }
++    if (s <= 0.0f) {
++        m = om;
++        s = os;
++    } else if (om > m) {
++        s = s * exp(m - om) + os;
++        m = om;
++    } else {
++        s += os * exp(om - m);
++    }
++}
++
++static inline bool metal_morse_cand_better(
++        float za, float va, int32_t ca, float zb, float vb, int32_t cb) {
++    if (ca < 0) return false;
++    if (cb < 0) return true;
++    if (za != zb) return za > zb;
++    if (va != vb) return va > vb;
++    return ca < cb;
++}
++
++static inline void metal_cvsa_record(
++        device atomic_uint * stats, float cov, float warn_thresh) {
++    float c = clamp(isnan(cov) ? 0.0f : cov, 0.0f, 1.0f);
++    c = (c == 0.0f) ? 0.0f : c; // normalize -0.0f to +0.0f before unsigned bit atomic
++    atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);
++    if (c < warn_thresh) {
++        atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);
++    }
++    const uint32_t milli = (uint32_t) rint(c * 1000.0f);
++    atomic_fetch_add_explicit(&stats[2], milli, memory_order_relaxed);
++    const uint32_t bits = as_type<uint32_t>(c);
++    atomic_fetch_min_explicit(&stats[3], bits, memory_order_relaxed);
++    atomic_fetch_max_explicit(&stats[4], bits, memory_order_relaxed);
++}
++
++// Kernel 1: 256-sample strided median/MAD + descending bitonic sort of k global winners
++kernel void kernel_top_k_morse_mad_stats(
++        constant ggml_metal_kargs_top_k_morse & args,
++        device const char    * src0,
++        device const int32_t * dst_in,
++        device       int32_t * glb_sorted,
++        device       float   * row_stats,
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int BLOCK_SIZE = 256;
++    constexpr int MAX_K      = 2048;
++
++    const int i01 = (int) tgpig.x;
++    const int i02 = (int) tgpig.y;
++    const int i03 = (int) tgpig.z;
++    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
++
++    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
++    device const int32_t * row_in  = dst_in + (size_t) row * args.k;
++    device       int32_t * row_out = glb_sorted + (size_t) row * args.k;
++
++    const int ncols = args.ne00;
++    const int k     = args.k;
++
++    threadgroup float       s_samp[256];
++    threadgroup float       s_dev[256];
++    threadgroup float       s_sum[256];
++    threadgroup atomic_uint s_n_samp;
++
++    if (tiitg == 0) {
++        atomic_store_explicit(&s_n_samp, 0u, memory_order_relaxed);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    {
++        const int idx = (ncols >= 256) ? (int) (((int64_t) tiitg * ncols) / 256) : ((int) tiitg % ncols);
++        const float v = row_src[idx];
++        if (isfinite(v) && v > -1e30f) {
++            s_samp[tiitg] = v;
++            atomic_fetch_add_explicit(&s_n_samp, 1u, memory_order_relaxed);
++        } else {
++            s_samp[tiitg] = INFINITY;
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int size = 2; size <= 256; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = (int) tiitg; i < 128; i += BLOCK_SIZE) {
++                const int pos     = 2 * i - (i & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_asc = ((pos & size) == 0);
++                const float va = s_samp[pos];
++                const float vb = s_samp[partner];
++                if (dir_asc ? (va > vb) : (va < vb)) {
++                    s_samp[pos]     = vb;
++                    s_samp[partner] = va;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    const int n_samp = (int) atomic_load_explicit(&s_n_samp, memory_order_relaxed);
++    const float med  = (n_samp > 0) ? s_samp[n_samp >> 1] : 0.0f;
++
++    if ((int) tiitg < n_samp) {
++        const float d = fabs(s_samp[tiitg] - med);
++        s_dev[tiitg] = d;
++        s_sum[tiitg] = d;
++    } else {
++        s_dev[tiitg] = INFINITY;
++        s_sum[tiitg] = 0.0f;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int size = 2; size <= 256; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = (int) tiitg; i < 128; i += BLOCK_SIZE) {
++                const int pos     = 2 * i - (i & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_asc = ((pos & size) == 0);
++                const float va = s_dev[pos];
++                const float vb = s_dev[partner];
++                if (dir_asc ? (va > vb) : (va < vb)) {
++                    s_dev[pos]     = vb;
++                    s_dev[partner] = va;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    for (int stride = 128; stride > 0; stride >>= 1) {
++        if ((int) tiitg < stride) {
++            s_sum[tiitg] += s_sum[tiitg + stride];
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    if (tiitg == 0) {
++        if (n_samp > 0) {
++            const float mad      = s_dev[n_samp >> 1];
++            const float mean_dev = s_sum[0] / (float) n_samp;
++            row_stats[row * 3 + 0] = med;
++            row_stats[row * 3 + 1] = (mad > 1e-6f) ? (1.4826f * mad) : max(mean_dev, 1e-6f);
++            row_stats[row * 3 + 2] = 1.0f;
++        } else {
++            row_stats[row * 3 + 0] = 0.0f;
++            row_stats[row * 3 + 1] = 1.0f;
++            row_stats[row * 3 + 2] = 0.0f;
++        }
++    }
++
++    const int n_pad = (k <= 512) ? 512 : ((k <= 1024) ? 1024 : 2048);
++    threadgroup float   s_val[MAX_K];
++    threadgroup int32_t s_col[MAX_K];
++
++    for (int i = (int) tiitg; i < n_pad; i += BLOCK_SIZE) {
++        if (i < k) {
++            const int32_t c = row_in[i];
++            s_col[i] = c;
++            const float raw_v = (c >= 0 && c < ncols) ? row_src[c] : -INFINITY;
++            s_val[i] = isnan(raw_v) ? -INFINITY : raw_v;
++        } else {
++            s_col[i] = -1;
++            s_val[i] = -INFINITY;
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int size = 2; size <= n_pad; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int idx = (int) tiitg; idx < (n_pad >> 1); idx += BLOCK_SIZE) {
++                const int pos     = 2 * idx - (idx & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_desc = ((pos & size) == 0);
++                const float   va = s_val[pos];
++                const float   vb = s_val[partner];
++                const int32_t ca = s_col[pos];
++                const int32_t cb = s_col[partner];
++                const bool a_better = (va > vb) || (va == vb && (ca >= 0 && (cb < 0 || ca < cb)));
++                if (dir_desc ? !a_better : a_better) {
++                    s_val[pos]     = vb;
++                    s_col[pos]     = cb;
++                    s_val[partner] = va;
++                    s_col[partner] = ca;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    for (int i = (int) tiitg; i < k; i += BLOCK_SIZE) {
++        row_out[i] = s_col[i];
++    }
++}
++
++// Kernel 2: Multi-TG local-detrended 3-point Discrete Morse peak scan + optional zero-extra-pass CVSA LSE
++kernel void kernel_top_k_morse_peak_scan(
++        constant ggml_metal_kargs_top_k_morse & args,
++        device const char    * src0,
++        device const int32_t * glb_sorted,
++        device const float   * row_stats,
++        device       float   * part_z,
++        device       float   * part_v,
++        device       int32_t * part_c,
++        device       float   * chunk_ms,
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int BLOCK_SIZE = 256;
++
++    const int n_chunks = args.n_chunks;
++    const int chunk    = (int) tgpig.x % n_chunks;
++    const int i01      = (int) tgpig.x / n_chunks;
++    const int i02      = (int) tgpig.y;
++    const int i03      = (int) tgpig.z;
++    const int row      = i01 + args.ne01 * (i02 + args.ne02 * i03);
++
++    const int ncols      = args.ne00;
++    const int k_global   = args.k_global;
++    const int win_blocks = args.win_blocks;
++
++    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
++    device const int32_t * row_glb = glb_sorted + (size_t) row * args.k;
++
++    const int c_lo = (int) (((int64_t) chunk * ncols) / n_chunks);
++    const int c_hi = (int) (((int64_t) (chunk + 1) * ncols) / n_chunks);
++
++    threadgroup int32_t     excl_cols[2048];
++    threadgroup atomic_uint n_excl;
++    if (tiitg == 0) {
++        atomic_store_explicit(&n_excl, 0u, memory_order_relaxed);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int i = (int) tiitg; i < k_global; i += BLOCK_SIZE) {
++        const int g = row_glb[i];
++        if (g >= 0 && g + win_blocks >= c_lo && g - win_blocks < c_hi) {
++            const uint slot = atomic_fetch_add_explicit(&n_excl, 1u, memory_order_relaxed);
++            if (slot < 2048u) {
++                excl_cols[slot] = g;
++            }
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const int   excl_cnt  = (int) min(atomic_load_explicit(&n_excl, memory_order_relaxed), 2048u);
++    const float med       = row_stats[row * 3 + 0];
++    const float scale     = row_stats[row * 3 + 1];
++    const bool  valid_row = (row_stats[row * 3 + 2] > 0.5f);
++    const int   lead      = (win_blocks >= 2) ? ((win_blocks - 1) / 2) : 0;
++    const int   detrend_r = min(max(1, ncols / 4), max(4, win_blocks));
++
++    float   best_z = -INFINITY;
++    float   best_v = -INFINITY;
++    int32_t best_c = -1;
++
++    float lse_m = -INFINITY;
++    float lse_s = 0.0f;
++
++    for (int col = c_lo + (int) tiitg; col < c_hi; col += BLOCK_SIZE) {
++        const float v = row_src[col];
++        const bool v_ok = isfinite(v) && v > -1e30f;
++        if (args.do_cvsa && v_ok) {
++            metal_cvsa_online_add(lse_m, lse_s, v * args.inv_temp);
++        }
++        if (valid_row && v_ok && col >= 1 && col + 1 < ncols && v > med) {
++            const float vl = row_src[col - 1];
++            const float vr = row_src[col + 1];
++            if (isfinite(vl) && vl > -1e30f && isfinite(vr) && vr > -1e30f && v > vl && v > vr) {
++                float sL = vl;
++                if (col >= detrend_r) {
++                    const float cl = row_src[col - detrend_r];
++                    if (isfinite(cl) && cl > -1e30f) {
++                        sL = cl;
++                    }
++                }
++                float sR = vr;
++                if (col + detrend_r < ncols) {
++                    const float cr = row_src[col + detrend_r];
++                    if (isfinite(cr) && cr > -1e30f) {
++                        sR = cr;
++                    }
++                }
++                const float prom = v - max(sL, sR);
++                if (prom > 0.0f) {
++                    const float z = prom / scale;
++                    if (metal_morse_cand_better(z, v, col, best_z, best_v, best_c)) {
++                        int ws = col - lead;
++                        if (ws < 0) ws = 0;
++                        if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
++                        bool blocked = false;
++                        for (int e = 0; e < excl_cnt; ++e) {
++                            const int g = excl_cols[e];
++                            if (g >= ws && g < ws + win_blocks) {
++                                blocked = true;
++                                break;
++                            }
++                        }
++                        if (!blocked) {
++                            best_z = z;
++                            best_v = v;
++                            best_c = col;
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    threadgroup float   s_z[BLOCK_SIZE];
++    threadgroup float   s_v[BLOCK_SIZE];
++    threadgroup int32_t s_c[BLOCK_SIZE];
++    s_z[tiitg] = best_z;
++    s_v[tiitg] = best_v;
++    s_c[tiitg] = best_c;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int size = 2; size <= BLOCK_SIZE; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = (int) tiitg; i < (BLOCK_SIZE >> 1); i += BLOCK_SIZE) {
++                const int pos     = 2 * i - (i & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_desc = ((pos & size) == 0);
++                const float   za = s_z[pos], zb = s_z[partner];
++                const float   va = s_v[pos], vb = s_v[partner];
++                const int32_t ca = s_c[pos], cb = s_c[partner];
++                const bool a_better = metal_morse_cand_better(za, va, ca, zb, vb, cb);
++                if (dir_desc ? !a_better : a_better) {
++                    s_z[pos] = zb; s_v[pos] = vb; s_c[pos] = cb;
++                    s_z[partner] = za; s_v[partner] = va; s_c[partner] = ca;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    if (tiitg < 4) {
++        const size_t out_idx = ((size_t) row * n_chunks + chunk) * 4 + (size_t) tiitg;
++        part_z[out_idx] = s_z[tiitg];
++        part_v[out_idx] = s_v[tiitg];
++        part_c[out_idx] = s_c[tiitg];
++    }
++
++    if (args.do_cvsa) {
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        s_z[tiitg] = lse_m;
++        s_v[tiitg] = lse_s;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++            if ((int) tiitg < stride) {
++                float cm = s_z[tiitg];
++                float cs = s_v[tiitg];
++                metal_cvsa_online_merge(cm, cs, s_z[tiitg + stride], s_v[tiitg + stride]);
++                s_z[tiitg] = cm;
++                s_v[tiitg] = cs;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        if (tiitg == 0) {
++            const size_t cidx = ((size_t) row * n_chunks + chunk) * 2;
++            chunk_ms[cidx + 0] = s_z[0];
++            chunk_ms[cidx + 1] = s_v[0];
++        }
++    }
++}
++
++// Kernel 3: Finalize disjoint Morse shield windows + exact pigeonhole fallback + optional CVSA stats update
++kernel void kernel_top_k_morse_window_fill(
++        constant ggml_metal_kargs_top_k_morse & args,
++        device const char       * src0,
++        device const int32_t    * glb_sorted,
++        device const float      * part_z,
++        device const float      * part_v,
++        device const int32_t    * part_c,
++        device const float      * chunk_ms,
++        device       int32_t    * dst,
++        device       atomic_uint * cvsa_stats,
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int BLOCK_SIZE = 256;
++
++    const int i01 = (int) tgpig.x;
++    const int i02 = (int) tgpig.y;
++    const int i03 = (int) tgpig.z;
++    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
++
++    const int ncols      = args.ne00;
++    const int k          = args.k;
++    const int k_global   = args.k_global;
++    const int win_blocks = args.win_blocks;
++    const int n_chunks   = args.n_chunks;
++    const int n_cands    = n_chunks * 4;
++
++    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
++    device const int32_t * row_glb = glb_sorted + (size_t) row * k;
++    device       int32_t * row_dst = dst + (size_t) row * k;
++    const size_t pbase = (size_t) row * n_cands;
++
++    threadgroup float   s_z[512];
++    threadgroup float   s_v[512];
++    threadgroup int32_t s_c[512];
++    threadgroup int32_t win_start[512];
++    threadgroup int32_t n_selected;
++
++    for (int i = (int) tiitg; i < 512; i += BLOCK_SIZE) {
++        if (i < n_cands) {
++            s_z[i] = part_z[pbase + i];
++            s_v[i] = part_v[pbase + i];
++            s_c[i] = part_c[pbase + i];
++        } else {
++            s_z[i] = -INFINITY;
++            s_v[i] = -INFINITY;
++            s_c[i] = -1;
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int size = 2; size <= 512; size <<= 1) {
++        for (int stride = size >> 1; stride > 0; stride >>= 1) {
++            for (int i = (int) tiitg; i < 256; i += BLOCK_SIZE) {
++                const int pos     = 2 * i - (i & (stride - 1));
++                const int partner = pos ^ stride;
++                const bool dir_desc = ((pos & size) == 0);
++                const float   za = s_z[pos], zb = s_z[partner];
++                const float   va = s_v[pos], vb = s_v[partner];
++                const int32_t ca = s_c[pos], cb = s_c[partner];
++                const bool a_better = metal_morse_cand_better(za, va, ca, zb, vb, cb);
++                if (dir_desc ? !a_better : a_better) {
++                    s_z[pos] = zb; s_v[pos] = vb; s_c[pos] = cb;
++                    s_z[partner] = za; s_v[partner] = va; s_c[partner] = ca;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++    }
++
++    const int lead = (win_blocks >= 2) ? ((win_blocks - 1) / 2) : 0;
++    if (tiitg == 0) {
++        int nw = 0;
++        for (int i = 0; i < 512 && nw < args.n_peaks; ++i) {
++            const int col = s_c[i];
++            if (col < 0) {
++                break;
++            }
++            int ws = col - lead;
++            if (ws < 0) ws = 0;
++            if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
++            bool overlap = false;
++            for (int w = 0; w < nw; ++w) {
++                if (ws < win_start[w] + win_blocks && win_start[w] < ws + win_blocks) {
++                    overlap = true;
++                    break;
++                }
++            }
++            if (!overlap) {
++                win_start[nw++] = ws;
++            }
++        }
++        n_selected = nw;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    for (int i = (int) tiitg; i < k_global; i += BLOCK_SIZE) {
++        row_dst[i] = row_glb[i];
++    }
++
++    const int nw          = n_selected;
++    const int shield_fill = nw * win_blocks;
++    for (int i = (int) tiitg; i < shield_fill; i += BLOCK_SIZE) {
++        const int w = i / win_blocks;
++        const int j = i % win_blocks;
++        row_dst[k_global + i] = win_start[w] + j;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiitg == 0 && k_global + shield_fill < k) {
++        int out_pos = k_global + shield_fill;
++        for (int j = k_global; j < k && out_pos < k; ++j) {
++            const int f_idx = row_glb[j];
++            bool in_shield = false;
++            for (int w = 0; w < nw; ++w) {
++                if (f_idx >= win_start[w] && f_idx < win_start[w] + win_blocks) {
++                    in_shield = true;
++                    break;
++                }
++            }
++            if (!in_shield) {
++                row_dst[out_pos++] = f_idx;
++            }
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (args.do_cvsa) {
++        float ma = -INFINITY, sa = 0.0f;
++        const size_t cbase = (size_t) row * n_chunks;
++        for (int c = (int) tiitg; c < n_chunks; c += BLOCK_SIZE) {
++            const size_t off = (cbase + c) * 2;
++            metal_cvsa_online_merge(ma, sa, chunk_ms[off + 0], chunk_ms[off + 1]);
++        }
++        s_z[tiitg] = ma;
++        s_v[tiitg] = sa;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++            if ((int) tiitg < stride) {
++                float cm = s_z[tiitg], cs = s_v[tiitg];
++                metal_cvsa_online_merge(cm, cs, s_z[tiitg + stride], s_v[tiitg + stride]);
++                s_z[tiitg] = cm;
++                s_v[tiitg] = cs;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        const float m_all = s_z[0];
++        const float s_all = s_v[0];
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        float ms = -INFINITY, ss = 0.0f;
++        for (int i = (int) tiitg; i < k; i += BLOCK_SIZE) {
++            const int idx = row_dst[i];
++            if (idx >= 0 && idx < ncols) {
++                const float v = row_src[idx];
++                if (isfinite(v) && v > -1e30f) {
++                    metal_cvsa_online_add(ms, ss, v * args.inv_temp);
++                }
++            }
++        }
++        s_z[tiitg] = ms;
++        s_v[tiitg] = ss;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++            if ((int) tiitg < stride) {
++                float cm = s_z[tiitg], cs = s_v[tiitg];
++                metal_cvsa_online_merge(cm, cs, s_z[tiitg + stride], s_v[tiitg + stride]);
++                s_z[tiitg] = cm;
++                s_v[tiitg] = cs;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        if (tiitg == 0) {
++            float cov = 1.0f;
++            if (s_all > 0.0f) {
++                if (s_v[0] <= 0.0f) {
++                    cov = 0.0f;
++                } else {
++                    const float lse_all = m_all + log(s_all);
++                    const float lse_sel = s_z[0] + log(s_v[0]);
++                    cov = exp(min(0.0f, lse_sel - lse_all));
++                }
++            }
++            metal_cvsa_record(cvsa_stats, cov, args.warn_thresh);
++        }
++    }
++}
++
++// Standalone 1-pass CVSA telemetry kernel (when GGML_TOP_K_CVSA_STATS=1 without Morse Shield)
++kernel void kernel_top_k_cvsa_standalone(
++        constant ggml_metal_kargs_top_k_morse & args,
++        device const char        * src0,
++        device const int32_t     * dst,
++        device       atomic_uint * cvsa_stats,
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiitg [[thread_index_in_threadgroup]]) {
++    constexpr int BLOCK_SIZE = 256;
++    const int i01 = (int) tgpig.x;
++    const int i02 = (int) tgpig.y;
++    const int i03 = (int) tgpig.z;
++    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
++
++    const int ncols = args.ne00;
++    const int k     = args.k;
++    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
++    device const int32_t * row_dst = dst + (size_t) row * k;
++
++    float ma = -INFINITY, sa = 0.0f;
++    for (int col = (int) tiitg; col < ncols; col += BLOCK_SIZE) {
++        const float v = row_src[col];
++        if (isfinite(v) && v > -1e30f) {
++            metal_cvsa_online_add(ma, sa, v * args.inv_temp);
++        }
++    }
++    threadgroup float s_m[BLOCK_SIZE];
++    threadgroup float s_s[BLOCK_SIZE];
++    s_m[tiitg] = ma;
++    s_s[tiitg] = sa;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++        if ((int) tiitg < stride) {
++            float cm = s_m[tiitg], cs = s_s[tiitg];
++            metal_cvsa_online_merge(cm, cs, s_m[tiitg + stride], s_s[tiitg + stride]);
++            s_m[tiitg] = cm;
++            s_s[tiitg] = cs;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    const float m_all = s_m[0];
++    const float s_all = s_s[0];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    float ms = -INFINITY, ss = 0.0f;
++    for (int i = (int) tiitg; i < k; i += BLOCK_SIZE) {
++        const int idx = row_dst[i];
++        if (idx >= 0 && idx < ncols) {
++            const float v = row_src[idx];
++            if (isfinite(v) && v > -1e30f) {
++                metal_cvsa_online_add(ms, ss, v * args.inv_temp);
++            }
++        }
++    }
++    s_m[tiitg] = ms;
++    s_s[tiitg] = ss;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
++        if ((int) tiitg < stride) {
++            float cm = s_m[tiitg], cs = s_s[tiitg];
++            metal_cvsa_online_merge(cm, cs, s_m[tiitg + stride], s_s[tiitg + stride]);
++            s_m[tiitg] = cm;
++            s_s[tiitg] = cs;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++    if (tiitg == 0) {
++        float cov = 1.0f;
++        if (s_all > 0.0f) {
++            if (s_s[0] <= 0.0f) {
++                cov = 0.0f;
++            } else {
++                const float lse_all = m_all + log(s_all);
++                const float lse_sel = s_m[0] + log(s_s[0]);
++                cov = exp(min(0.0f, lse_sel - lse_all));
++            }
++        }
++        metal_cvsa_record(cvsa_stats, cov, args.warn_thresh);
++    }
++}
+diff --git a/ggml/src/ggml-metal/kernels/fa_aux.metal b/ggml/src/ggml-metal/kernels/fa_aux.metal
+index 52ef5ec..c8379e8 100644
+--- a/ggml/src/ggml-metal/kernels/fa_aux.metal
++++ b/ggml/src/ggml-metal/kernels/fa_aux.metal
+@@ -514,6 +514,7 @@ kernel void kernel_lightning_indexer(
+         device const char * pw = w + i_batch*args.nbw1 + i_stream*args.nbw3;
+ 
+         float score = 0.0f;
++        float mx    = 0.0f;
+ 
+         FOR_UNROLL (short i_head = 0; i_head < NH; i_head += NHPTG) {
+             // stage the Q tile [DK, NHPTG] and the (prescaled) head weights, heads past NH are zero
+@@ -531,7 +532,12 @@ kernel void kernel_lightning_indexer(
+             }
+ 
+             if (tiitg < NHPTG) {
+-                sw[tiitg] = i_head + tiitg < NH ? ((device const float *) pw)[i_head + tiitg] : 0.0f;
++                const int gh = i_head + (int) tiitg;
++                float wh = gh < NH ? ((device const float *) pw)[gh] : 0.0f;
++                if (args.head_bonus_use_vec && gh < 4) {
++                    wh *= (1.0f + args.head_bonus_vec[gh]);
++                }
++                sw[tiitg] = wh;
+             }
+ 
+             threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -553,7 +559,9 @@ kernel void kernel_lightning_indexer(
+             // one lane per key: ReLU, apply the head weight and accumulate over the head tile
+             if (tiisg < NKPSG) {
+                 FOR_UNROLL (short ih = 0; ih < NHPTG; ++ih) {
+-                    score += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[ih];
++                    const float vh = max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[ih];
++                    score += vh;
++                    mx = max(mx, vh);
+                 }
+             }
+ 
+@@ -561,6 +569,9 @@ kernel void kernel_lightning_indexer(
+         }
+ 
+         if (tiisg < NKPSG) {
++            if (args.head_bonus_scalar != 0.0f) {
++                score += args.head_bonus_scalar * mx;
++            }
+             const int ik = i_kv + tiisg;
+             if (ik < args.n_kv) {
+                 device const char  * pm_c = m + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3;
+@@ -632,7 +643,11 @@ kernel void kernel_lightning_indexer_vec(
+         device const char * pw = w + (int64_t) i_stream * args.nbw3;
+         FOR_UNROLL (short h = 0; h < NH; ++h) {
+             qv[h] = ((device const float4 *) (pq + (int64_t) h * args.nbq1))[tiisg];
+-            wv[h] = ((device const float  *) pw)[h];
++            float wh = ((device const float  *) pw)[h];
++            if (args.head_bonus_use_vec && h < 4) {
++                wh *= (1.0f + args.head_bonus_vec[h]);
++            }
++            wv[h] = wh;
+         }
+ 
+         device const char  * pm_c = m   + (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
+@@ -651,9 +666,15 @@ kernel void kernel_lightning_indexer_vec(
+             deq_k(kr + tiisg / nl_k, tiisg % nl_k, kv);
+ 
+             float score = 0.0f;
++            float mx = 0.0f;
+             FOR_UNROLL (short h = 0; h < NH; ++h) {
+                 const float d = simd_sum(dot(qv[h], kv));
+-                score += max(d, 0.0f) * wv[h];
++                const float vh = max(d, 0.0f) * wv[h];
++                score += vh;
++                mx = max(mx, vh);
++            }
++            if (args.head_bonus_scalar != 0.0f) {
++                score += args.head_bonus_scalar * mx;
+             }
+             if (tiisg == 0) {
+                 pd[ik] = args.mask_compact
+@@ -686,10 +707,20 @@ kernel void kernel_lightning_indexer_vec(
+             for (short ib = 0; ib < NB; ++ib) {
+                 device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + (int64_t) i_stream * args.nbw3);
+                 float score = 0.0f;
++                float mx = 0.0f;
+                 FOR_UNROLL (short h = 0; h < NH; ++h) {
+                     const float4 qh = float4(sq[(ib * NH + h) * 32 + tiisg]);
+                     const float d = simd_sum(dot(qh, kv));
+-                    score += max(d, 0.0f) * pw[h];
++                    float wh = pw[h];
++                    if (args.head_bonus_use_vec && h < 4) {
++                        wh *= (1.0f + args.head_bonus_vec[h]);
++                    }
++                    const float vh = max(d, 0.0f) * wh;
++                    score += vh;
++                    mx = max(mx, vh);
++                }
++                if (args.head_bonus_scalar != 0.0f) {
++                    score += args.head_bonus_scalar * mx;
+                 }
+                 if (tiisg == 0) {
+                     device const char  * pm_c = m + (int64_t) ib * args.nbm1 + (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
+@@ -810,8 +841,8 @@ kernel void kernel_lightning_indexer_mma_q8_0(
+         const int ib = min(ib_real[rt], args.n_batch - 1);
+ 
+         device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + w_stream_off);
+-        w0[rt] = pw[h0];
+-        w1[rt] = pw[h1];
++        w0[rt] = args.head_bonus_use_vec ? (pw[h0] * (1.0f + args.head_bonus_vec[h0])) : pw[h0];
++        w1[rt] = args.head_bonus_use_vec ? (pw[h1] * (1.0f + args.head_bonus_vec[h1])) : pw[h1];
+ 
+         if (args.mask_compact) {
+             device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1 + m_stream_off);
+@@ -890,8 +921,15 @@ kernel void kernel_lightning_indexer_mma_q8_0(
+ 
+         // Reduce 4 heads per token in ONE shuffle (flips bit 0: pairs h={0,1} with h={2,3})
+         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+-            float score = max(acc[rt][0], 0.0f) * w0[rt] + max(acc[rt][1], 0.0f) * w1[rt];
++            const float v0 = max(acc[rt][0], 0.0f) * w0[rt];
++            const float v1 = max(acc[rt][1], 0.0f) * w1[rt];
++            float score = v0 + v1;
+             score += simd_shuffle_xor(score, 1);
++            if (args.head_bonus_scalar != 0.0f) {
++                float mx = max(v0, v1);
++                mx = max(mx, simd_shuffle_xor(mx, 1));
++                score += args.head_bonus_scalar * mx;
++            }
+ 
+             if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_real[rt] < args.n_batch) {
+                 device float * pd = (device float *) (dst + (int64_t) ib_real[rt] * args.nb1 + d_stream_off);
+@@ -1091,8 +1129,17 @@ kernel void kernel_lightning_indexer_mma_prefill_q8_0(
+             const int ib_cl = min(ib_r, args.n_batch - 1);
+             device const float * pw = (device const float *) (w + (int64_t) ib_cl * args.nbw1 + w_stream_off);
+ 
+-            float score = max(acc[rt][0], 0.0f) * pw[h0] + max(acc[rt][1], 0.0f) * pw[h1];
++            const float wh0 = args.head_bonus_use_vec ? (pw[h0] * (1.0f + args.head_bonus_vec[h0])) : pw[h0];
++            const float wh1 = args.head_bonus_use_vec ? (pw[h1] * (1.0f + args.head_bonus_vec[h1])) : pw[h1];
++            const float v0  = max(acc[rt][0], 0.0f) * wh0;
++            const float v1  = max(acc[rt][1], 0.0f) * wh1;
++            float score = v0 + v1;
+             score += simd_shuffle_xor(score, 1);
++            if (args.head_bonus_scalar != 0.0f) {
++                float mx = max(v0, v1);
++                mx = max(mx, simd_shuffle_xor(mx, 1));
++                score += args.head_bonus_scalar * mx;
++            }
+ 
+             if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
+                 device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
+@@ -1170,10 +1217,10 @@ kernel void kernel_lightning_indexer_mma_q4_0(
+     if (tiitg < 2 * RT) {
+         const int ib = min(i_batch_0 + (int) tiitg, args.n_batch - 1);
+         device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + w_stream_off);
+-        sw[tiitg][0] = pw[0];
+-        sw[tiitg][1] = pw[1];
+-        sw[tiitg][2] = pw[2];
+-        sw[tiitg][3] = pw[3];
++        sw[tiitg][0] = args.head_bonus_use_vec ? (pw[0] * (1.0f + args.head_bonus_vec[0])) : pw[0];
++        sw[tiitg][1] = args.head_bonus_use_vec ? (pw[1] * (1.0f + args.head_bonus_vec[1])) : pw[1];
++        sw[tiitg][2] = args.head_bonus_use_vec ? (pw[2] * (1.0f + args.head_bonus_vec[2])) : pw[2];
++        sw[tiitg][3] = args.head_bonus_use_vec ? (pw[3] * (1.0f + args.head_bonus_vec[3])) : pw[3];
+         if (args.mask_compact) {
+             device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1 + m_stream_off);
+             smb[tiitg] = int2(mb[0], mb[1]);
+@@ -1258,8 +1305,15 @@ kernel void kernel_lightning_indexer_mma_q4_0(
+         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+             const short loc_t = 2 * rt + tok_in_tile;
+             const int   ib_r  = i_batch_0 + (int) loc_t;
+-            float score = max(acc[rt][0], 0.0f) * sw[loc_t][h0] + max(acc[rt][1], 0.0f) * sw[loc_t][h1];
++            const float v0 = max(acc[rt][0], 0.0f) * sw[loc_t][h0];
++            const float v1 = max(acc[rt][1], 0.0f) * sw[loc_t][h1];
++            float score = v0 + v1;
+             score += simd_shuffle_xor(score, 1);
++            if (args.head_bonus_scalar != 0.0f) {
++                float mx = max(v0, v1);
++                mx = max(mx, simd_shuffle_xor(mx, 1));
++                score += args.head_bonus_scalar * mx;
++            }
+ 
+             if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
+                 device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
+@@ -1456,8 +1510,17 @@ kernel void kernel_lightning_indexer_mma_prefill_q4_0(
+             const int ib_cl = min(ib_r, args.n_batch - 1);
+             device const float * pw = (device const float *) (w + (int64_t) ib_cl * args.nbw1 + w_stream_off);
+ 
+-            float score = max(acc[rt][0], 0.0f) * pw[h0] + max(acc[rt][1], 0.0f) * pw[h1];
++            const float wh0 = args.head_bonus_use_vec ? (pw[h0] * (1.0f + args.head_bonus_vec[h0])) : pw[h0];
++            const float wh1 = args.head_bonus_use_vec ? (pw[h1] * (1.0f + args.head_bonus_vec[h1])) : pw[h1];
++            const float v0  = max(acc[rt][0], 0.0f) * wh0;
++            const float v1  = max(acc[rt][1], 0.0f) * wh1;
++            float score = v0 + v1;
+             score += simd_shuffle_xor(score, 1);
++            if (args.head_bonus_scalar != 0.0f) {
++                float mx = max(v0, v1);
++                mx = max(mx, simd_shuffle_xor(mx, 1));
++                score += args.head_bonus_scalar * mx;
++            }
+ 
+             if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
+                 device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
+@@ -1547,10 +1610,10 @@ kernel void kernel_li_seed_sample_mma(
+     if (tiitg < 8) {
+         const int ib = min((int) tiitg, args.n_batch - 1);
+         device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1);
+-        sw[tiitg][0] = pw[0];
+-        sw[tiitg][1] = pw[1];
+-        sw[tiitg][2] = pw[2];
+-        sw[tiitg][3] = pw[3];
++        sw[tiitg][0] = args.head_bonus_use_vec ? (pw[0] * (1.0f + args.head_bonus_vec[0])) : pw[0];
++        sw[tiitg][1] = args.head_bonus_use_vec ? (pw[1] * (1.0f + args.head_bonus_vec[1])) : pw[1];
++        sw[tiitg][2] = args.head_bonus_use_vec ? (pw[2] * (1.0f + args.head_bonus_vec[2])) : pw[2];
++        sw[tiitg][3] = args.head_bonus_use_vec ? (pw[3] * (1.0f + args.head_bonus_vec[3])) : pw[3];
+         device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1);
+         smb[tiitg] = int2(mb[0], mb[1]);
+     }
+@@ -1659,8 +1722,15 @@ kernel void kernel_li_seed_sample_mma(
+ 
+         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+             const int ib_r = 2 * rt + tok_in_tile;
+-            float score = max(acc[rt][0], 0.0f) * sw[ib_r][h0] + max(acc[rt][1], 0.0f) * sw[ib_r][h1];
++            const float v0 = max(acc[rt][0], 0.0f) * sw[ib_r][h0];
++            const float v1 = max(acc[rt][1], 0.0f) * sw[ib_r][h1];
++            float score = v0 + v1;
+             score += simd_shuffle_xor(score, 1);
++            if (args.head_bonus_scalar != 0.0f) {
++                float mx = max(v0, v1);
++                mx = max(mx, simd_shuffle_xor(mx, 1));
++                score += args.head_bonus_scalar * mx;
++            }
+ 
+             if ((tiisg & 1) == 0 && j_real < args.m_seed && ib_r < args.n_batch) {
+                 const int2 bnd = smb[ib_r];
+@@ -1778,10 +1848,10 @@ kernel void kernel_lightning_indexer_mma_pruned(
+     if (tiitg < 8) {
+         const int ib = min((int) tiitg, args.n_batch - 1);
+         device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1);
+-        sw[tiitg][0] = pw[0];
+-        sw[tiitg][1] = pw[1];
+-        sw[tiitg][2] = pw[2];
+-        sw[tiitg][3] = pw[3];
++        sw[tiitg][0] = args.head_bonus_use_vec ? (pw[0] * (1.0f + args.head_bonus_vec[0])) : pw[0];
++        sw[tiitg][1] = args.head_bonus_use_vec ? (pw[1] * (1.0f + args.head_bonus_vec[1])) : pw[1];
++        sw[tiitg][2] = args.head_bonus_use_vec ? (pw[2] * (1.0f + args.head_bonus_vec[2])) : pw[2];
++        sw[tiitg][3] = args.head_bonus_use_vec ? (pw[3] * (1.0f + args.head_bonus_vec[3])) : pw[3];
+         device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1);
+         smb[tiitg] = int2(mb[0], mb[1]);
+         sth[tiitg] = g_thresh[ib];
+@@ -1862,8 +1932,15 @@ kernel void kernel_lightning_indexer_mma_pruned(
+ 
+         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+             const int ib_r = 2 * rt + tok_in_tile;
+-            float score = max(acc[rt][0], 0.0f) * sw[ib_r][h0] + max(acc[rt][1], 0.0f) * sw[ib_r][h1];
++            const float v0 = max(acc[rt][0], 0.0f) * sw[ib_r][h0];
++            const float v1 = max(acc[rt][1], 0.0f) * sw[ib_r][h1];
++            float score = v0 + v1;
+             score += simd_shuffle_xor(score, 1);
++            if (args.head_bonus_scalar != 0.0f) {
++                float mx = max(v0, v1);
++                mx = max(mx, simd_shuffle_xor(mx, 1));
++                score += args.head_bonus_scalar * mx;
++            }
+ 
+             const bool valid_lane = ((tiisg & 1) == 0) && (ik_real < args.n_kv) && (ib_r < args.n_batch);
+             const int2 bnd        = smb[ib_r];
+-- 
+2.52.0.windows.1
+

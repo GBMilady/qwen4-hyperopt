@@ -1,0 +1,11 @@
+name = "qwen4-hyperopt-exactness"
+version = "0.1.0"
+defaultTargets = ["HyperoptExactness"]
+
+[lean_options]
+pp.unicode.fun = true
+autoImplicit = false
+
+[[lean_lib]]
+name = "HyperoptExactness"
+srcDir = "."
