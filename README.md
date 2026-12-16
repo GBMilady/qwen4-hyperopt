@@ -6,7 +6,7 @@
 >
 > **Apple M3 Pro Laptop (`36 GB` Unified · `150 GB/s`):** `82.59 t/s` `0K` (`3.21×` stock) · `80.68 t/s` `-np 4` · `48.31 t/s` (`82.72` peak) @ `1M` · **`21.32 t/s` Lossless / `26.75 t/s` Shared at live `8,388,641` tokens (`8×` native!)**
 
-This repository is the inference R&D workspace, reproducible patch overlay ([`patches/`](patches/)), cross-platform kernel playbook ([`docs/architecture/`](docs/architecture/)), benchmarking/splicing suite ([`scripts/`](scripts/)), and quantitative keep/reject ledger ([`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md), `E001–E045`) for our **`m3pro-hyperopt`** fork of `llama.cpp`, anchored on **`Qwen4-35B-A3B-Cyber-Q4_K_M` (`qwen4exp`) + lossless `DFlash2` speculative decoding**.
+This repository is the inference R&D workspace, reproducible patch overlay ([`patches/`](patches/)), cross-platform kernel playbook ([`docs/architecture/`](docs/architecture/)), benchmarking/splicing suite ([`scripts/`](scripts/)), and quantitative keep/reject ledger ([`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md), `E001–E045`) for our **[`GBMilady/llama.cpp` (`m3pro-hyperopt`)](https://github.com/GBMilady/llama.cpp/tree/m3pro-hyperopt)** fork of `llama.cpp`, anchored on **`Qwen4-35B-A3B-Cyber-Q4_K_M` (`qwen4exp`) + lossless `DFlash2` speculative decoding**.
 
 ---
 
