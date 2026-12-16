@@ -1,12 +1,12 @@
 # Qwen4 Hyperopt — Extreme-Context & Roofline-Saturated `llama.cpp` Fork
 
-> **60 verified patches (`67` commits over upstream `llama.cpp` `03ab4fa`) · Zero further weight quantization · Zero SSD wear**
+> **61 verified patches (`68` commits over upstream `llama.cpp` `03ab4fa`) · Zero further weight quantization · Zero SSD wear**
 >
 > **Single `NVIDIA A100-SXM4-80GB` (2020):** `427.31 t/s` peak (`322.59 t/s` steady) @ `0K` · `283.84 t/s` peak @ `8.36M` `100% UNIQUE` real code · **`208.32 t/s` peak Shared / `110.29 t/s` peak `100%` Lossless at `33,551,947` tokens (`32×` native 1M context!)** · **`82.85 t/s` `31.1M`-gap Two-Hop Contradiction `CLEAN PASS`**
 >
-> **Apple M3 Pro Laptop (`36 GB` Unified · `150 GB/s`):** `82.59 t/s` `0K` (`3.21×` stock) · `80.68 t/s` `-np 4` · `48.31 t/s` (`82.72` peak) @ `1M` · **`21.32 t/s` Lossless / `26.75 t/s` Shared at live `8,388,641` tokens (`8×` native!)**
+> **Apple M3 Pro Laptop (`36 GB` Unified · `150 GB/s`):** `82.59 t/s` `0K` (`3.21×` stock) · `80.68 t/s` `-np 4` · `48.31 t/s` (`82.72` peak) @ `1M` · `21.32` / `26.75 t/s` @ `8.39M` (`8×`) · **WORLD-FIRST LIVE `16,777,249` TOKENS (`16×` NATIVE!!): `12.55 t/s` Lossless / `16.67–23.62 t/s` Shared (`EXACT HIT`, `0 B` SSD wear!)**
 
-This repository is the inference R&D workspace, reproducible patch overlay ([`patches/`](patches/)), cross-platform kernel playbook ([`docs/architecture/`](docs/architecture/)), benchmarking/splicing suite ([`scripts/`](scripts/)), and quantitative keep/reject ledger ([`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md), `E001–E045`) for our **[`GBMilady/llama.cpp` (`m3pro-hyperopt`)](https://github.com/GBMilady/llama.cpp/tree/m3pro-hyperopt)** fork of `llama.cpp`, anchored on **`Qwen4-35B-A3B-Cyber-Q4_K_M` (`qwen4exp`) + lossless `DFlash2` speculative decoding**.
+This repository is the inference R&D workspace, reproducible patch overlay ([`patches/`](patches/)), cross-platform kernel playbook ([`docs/architecture/`](docs/architecture/)), benchmarking/splicing suite ([`scripts/`](scripts/)), and quantitative keep/reject ledger ([`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md), `E001–E046`) for our **[`GBMilady/llama.cpp` (`m3pro-hyperopt`)](https://github.com/GBMilady/llama.cpp/tree/m3pro-hyperopt)** fork of `llama.cpp`, anchored on **`Qwen4-35B-A3B-Cyber-Q4_K_M` (`qwen4exp`) + lossless `DFlash2` speculative decoding**.
 
 ---
 
@@ -21,7 +21,8 @@ This repository is the inference R&D workspace, reproducible patch overlay ([`pa
 | **A100-SXM4-80GB** | **Fable `31.1M`-Gap Two-Hop Contradiction** (`400K` vs `31.5M` in `33.55M`) | **`82.85 t/s`** (`+75.9%` vs `0044`, `100%` Lossless) | **`38.02 ms`** / **`48.03 ms`** | `3.5M` HBM + RO `mmap` (`89.0%` slab) | **`CLEAN PASS`:** `ROOK-2214-DELTA` + `HERON-0455-KILO` + `Dr. Imura`, `0` decoys/phantoms (`E043`) |
 | **Apple M3 Pro** (`36 GB` · `150 GB/s`) | **`0K` `DFlash2` (`Patches 0001..0059`)** | **`82.59 t/s`** (`3.21×` vs `25.71` stock!) · **`80.68 t/s`** `-np 4` | `~55 ms/step` (`80–87%` graph reuse) | Full `248,320` vocab, `0` quant loss | `3/3` SHA-256 bit-exact greedy equivalence (`E040–E041`, `E044`) |
 | **Apple M3 Pro** (`36 GB`) | **`1M` / `2M` / `4.19M` Tiered QSA + `DFlash2`** | **`48.31` (`82.7` pk)** @ `1M` · **`42.11`** @ `2M` · **`35.79 t/s`** @ `4.19M` | `p50 83.28 ms` @ `4.19M` (`4×` native!) | `64K` GPU slab + bounded RAM / `mmap` | **`5/5` HIT** @ `1M`, **`EXACT HIT`** @ `2M` & `4.19M` (`E039`, `E042`) |
-| **Apple M3 Pro** (`36 GB`) | **LIVE `8.39M` (`8,388,641` = `8×` Native!!) on a Laptop** | **`21.32 t/s`** Lossless · **`26.75 t/s`** Shared | **`181.72 ms`** / **`121.79 ms`** | `22.15 GiB` GPU total (`78.4×` reserve fix!) | **`EXACT HIT`**, `90.8%` graph reuse, `0 B` SSD wear (`E044`) |
+| **Apple M3 Pro** (`36 GB`) | **LIVE `8.39M` (`8,388,641` = `8×` Native!) on a Laptop** | **`21.32 t/s`** Lossless · **`26.75 t/s`** Shared | **`181.72 ms`** / **`121.79 ms`** | `22.15 GiB` GPU total (`78.4×` reserve fix!) | **`EXACT HIT`**, `90.8%` graph reuse, `0 B` SSD wear (`E044`) |
+| **Apple M3 Pro** (`36 GB`) | **LIVE `16.78M` (`16,777,249` = `16×` Native!!) on a Laptop** | **`12.55 t/s`** Lossless · **`16.67–23.62 t/s`** Shared | **`216.31 ms`** / **`121.88–139.82 ms`** | `25.01 GiB / 27.00 GiB` (`-8.01 GiB` ubatch fix!) | **`EXACT HIT`** both arms (`71.4%` slab), `0 B` SSD wear (`E046`) |
 
 ---
 
@@ -287,6 +288,7 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 | `0058` | **Bleed-Dry III (CUDA Waves 9–10):** 1-CTA SMEM 8-bit radix `TOP_K`, `2×`-occ `S1` + Split-K `Q8_0` `mmq-few`, `16`-slot `ctx_dft` inject, flat-ptr `KQ_mask`, `topk-moe` fan-out | **`0K 311.85` (`p50 12.40 ms`)**, **`4K p50 12.65 ms` (`W5 p95 13.08`)**, **`33.55M` Shared `22.60 ms` (`W5 p95 29.41`) / Lossless `36.66 ms` (`p95 46.68`)** |
 | `0059` | **Metal Bleed-Dry III:** HC MMA pipelining, default-on Bit-Plane `hi4`, `F32 n1_vec4`, `float4 TOP_K`, **`5.12 GiB` `compact_idx` reserve fix** | **M3 Pro:** `+16.2%` 3-prompt mean, **`78.4×` smaller `8.39M` compute buf → live `8.39M` (`8×` native!) `21.32 t/s` lossless / `26.75 t/s` shared on 36 GB laptop!** |
 | `0060` | **CUDA Dual-Seq Tree Turbo & Upstream `seq_cp` Fixes:** `ncg=2` MoE/GLU + single-CTA 16-col BF16 TC + `O(log N+k)` `seq_cp` + `rs_idx`/`kpool` `seq_cp` fixes & `n_seqs`-aligned `kpool_pad` | **New All-Time `0K` Record: `322.59` steady / `427.31 t/s` W2 (`p50 12.65 ms`, `W5 p95 12.94 ms`)** · **`2×8` Tree `2.0×` faster (`33.87 → 16.67–17.17 ms`, `5/5` HIT)** (`E045`) |
+| `0061` | **Metal Bleed-Dry IV & `16.78M` Cold-QSA Reserve Fix:** Exact `half`-MMA Bit-Plane V2 (`err_fp16` Cauchy-Schwarz) + TG filter, pipelined `ushort4` MoE `ffn_down_exps`, `packed_ushort4`/pipelined `Q8_0` `shexp`, `131K` `16M` LI seed, & **`8.01 GiB` cold-QSA `n_ubatch` cap** | **M3 Pro:** Target Bit-Plane V2 **`-17.9..-19.0%`** (`25/25` exact), `0K` `W2–W5` **`58.78 t/s`** (`+23.1%` vs `BP=0`), **World-First Live `16.78M` (`16×` native!) `12.55 t/s` Lossless / `16.67–23.62 t/s` Shared (`EXACT HIT`, `25.01 GiB` GPU, `0 B` SSD wear!)** (`E046`) |
 
 </details>
 

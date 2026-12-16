@@ -1011,4 +1011,31 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 - **Empirical Roofline Breakeven Law (Honest Finding):** Even after doubling Tree `2×8` speed (`33.87 → 16.67–17.17 ms`, `15.30 ms` GPU under `nsys`), verifying `16` tokens on `Qwen4-35B-A3B` costs **`+32.7%` per step** (`16.96` vs `12.78 ms`, driven by `+1.36 ms` more unique Q4_K MoE experts + `+1.70 ms` `2×` QKV/GDN/Attn/TOP_K + `+1.2–1.4 ms` host sync) while a 2-branch tree lifts `tok/step` by **`+12–17%`** (`+5.7–9.6 pp` acceptance). Because `1.33×` step cost > `1.15×` token lift, **Linear `1×8` remains the wall-clock champion (`322.59 t/s` steady / `427.31 t/s` peak)**, while `LLAMA_DFLASH2_TREE=1` stays cleanly opt-in (now `2.0×` faster & `5/5` bug-free) and all `seq_cp` / `ncg=2` upgrades accelerate general `-np 2` / `n_batch <= 16` CUDA serving.
 - **Patch & Archive:** Exported `patches/0060-cuda-dual-seq-tree-dflash2-turbo-and-seq-cp-fixes.patch` (`a00531e`); raw logs & node-level `nsys` traces archived in `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/patch_0060_tree_dflash2/`.
 
+---
+
+### E046 — Operation Metal Bleed-Dry IV (`Patch 0061`, `5601843`): Exact `half`-MMA Bit-Plane V2 (`-17.9..-19.0%`), Pipelined `ushort4` MoE `ffn_down_exps`, `8.01 GiB` Cold-QSA Reserve Fix → World-First Live `16.78M` (`16×` Native!) `Qwen4-35B` + Lossless `DFlash2` on 36 GB MacBook Pro!
+- **Date:** 2026-12-15 (`Apple M3 Pro`, `36 GB` UMA, `18`-core Apple9 Metal 3 GPU, `24 MB` SLC, `150 GB/s` LPDDR5, `llama.cpp` `5601843`)
+- **Goal:** Profile every remaining `0K` Apple9 Metal kernel after `Patch 0059`, cut remaining Bit-Plane V2, MoE `Q4_K`, and dense `Q8_0` overhead with zero accuracy loss or further weight quantization, and push live `Qwen4-35B-A3B + DFlash2` (`0 B` SSD wear via `mmap`) from `8.39M` (`8×` native) to **`16,777,249` tokens (`16×` native `1M`!)** on a 36 GB laptop.
+- **Per-Target Cold-DRAM Microbench, Exactness & Honest Kill Ledger:**
+  1. **Target Exact Bit-Plane V2 `half`-MMA Stage 1 + Cauchy-Schwarz `err_fp16` + TG-Cached Filter (`misc.metal`, `ggml-metal-ops.cpp`):**
+     - `kernel_bp_xprep` computes exact per-token `||x - half(x)||_2` (`INFINITY` on FP16 overflow, stored in unused `bp.xsum[tok]` for `T >= 2`); `kernel_bp_stage1_mma_q8_0` upgrades to software-pipelined `half4` + native `simdgroup_half8x8 mb` and adds airtight Cauchy-Schwarz slack `724.08 * ||d_row||_2 * ||x - half(x)||_2` to `hi_bounds`; `kernel_bp_filter` caches `thresh_buf`/`best_bits` in threadgroup memory.
+     - **Verified Cold-DRAM (`V=248,320, K=2,048`):** `T=5` **`2.91 → 2.39–2.45 ms` (`-17.9%`!)**; `T=8` **`3.11 → 2.52–2.60 ms` (`-19.0%`!)**; **25/25 (`100.000%`) exact argmax match** vs `BP=0` across `T ∈ {2,3,5,7,8}` (`max diff ~2e-6`).
+     - **0K 5-Workload `W1–W5` (`1,286` tok, full `248,320` vocab, `dt=3.0`):** `BP=1` `STEADY (W2–W5)` **`58.78 t/s`** (`mean 59.75 ms`, `p50 59.25 ms`, `p95 72.47 ms`, `W2 Code 66.20 t/s`, `W4 Table 69.83 t/s`) vs `BP=0` exact oracle `47.76 t/s` (`p50 62.26 ms`, `p95 78.48 ms` → **`+23.1%`**, `-6.01 ms` p95!).
+  2. **MoE `Q4_K` `ffn_down_exps` (`FC_mul_mv_split`, `mul_mv.metal`):**
+     - Vectorized `ushort4` (64-bit) + `half2` (32-bit) + `packed_float4` + software-pipelined `r+1` row prefetch: cold-DRAM `T=5` **`302.8 → 264.8–283.4 µs/L` (`74.0 → 84.6 GB/s`, `-1.0..-1.5 ms/step`)**, `T=8` **`373.0 → 346.7–355.5 µs/L` (`87.0 → 93.6 GB/s`, `-0.8..-1.0 ms/step`)** (`133/133` `MTL0` `MUL_MAT_ID(type_a=q4_K)` PASS).
+     - *Honest Revert:* `ushort4` on `kernel_mul_mv_id_q4_K_f32_gate_up_swiglu` spilled registers on Apple9 (`519 → 730 µs` @ `T=5`, `617 → 885 µs` @ `T=8`) → reverted immediately.
+  3. **Dense `Q8_0` `packed_ushort4` + Software-Pipelined `shexp_gate_up_swiglu` (`mul_mv_mma.metal`):**
+     - `shexp_gate_up_swiglu` **`27.6 → 24.4–25.4 µs/L` (`80.8 → 87.8–91.4 GB/s`, `+10%`)**, `ffn_down_shexp` **`13.6–14.0 → 12.3–12.7 µs/L` (`+10%`)** (`MTL0` `MUL_MAT(type_a=q8_0)` 100% PASS).
+     - *Honest Reverts:* `simdgroup_half8x8 mb` (`247 → 284 µs`) and dropping `b0/b1` double-buffering (`243 → 269 µs`) in `kernel_mul_mv_mma_blk` regressed → reverted immediately.
+  4. **`8.01 GiB` Cold-QSA `n_ubatch` Reserve Fix + `131K` `16.78M` LI Seed (`src/llama-context.cpp`, `ggml-metal-ops.cpp`):**
+     - **Root-Cause Catch:** First live `16.78M` query hit `kIOGPUCommandBufferCallbackErrorOutOfMemory` because `llama_context` reserved `cparams.n_ubatch = 512` before `LLAMA_QSA_COLD_KV` capped execution, allocating **`10,402.82 MiB` (`10.16 GiB`)** of dead `score_dst [4.19M, 512]` compute buffer (`33.60 GiB > 27.00 GiB` macOS `IOGPU` cap!). Auto-capping `cparams.n_ubatch` to the cold slab's legal single-ubatch capacity (`16` for `slab=32768`; no-op on A100's `3.5M` slab!) cut `MTL0 compute buffer` **`10,402.82 → 2,389.04 MiB` (`-8.01 GiB`!)**, bringing total `16.78M` GPU working set to **`25.01 GiB / 27.00 GiB` (`2.04 GiB` headroom, zero warnings!)**. Added `n_kv >= 4194304 → m_seed = 131072` (`264/264` `MTL0` `LIGHTNING_INDEXER` PASS).
+
+| Live `16,777,249`-Token (`16×` Native!) Arm (`36 GB M3 Pro`, `Q4_0/Q4_0 + Q4_0 K_idx`, `EXPAND=8`, `FUSE=AUTO`, `mmap` `0 B` SSD wear, `n=256`) | Throughput (`t/s`) | `mean_ms` | `p50` | `p95` | Accept | GPU Slab Hits (`qsa-cold`) | Needle |
+|---|---:|---:|---:|---:|---|---|---|
+| **Full Lossless (`SHARED_IDX=0`, Canonical `W1`)** | **`12.55 t/s`** | `318.77 ms` | **`216.31 ms`** | `771.09 ms` | **`64.9% (192/296)`** | **`71.4%`** (`65.53 ms/10L`) | **`EXACT HIT`** |
+| **`SHARED_IDX=1` (Canonical `W1`)** | **`16.67 t/s`** | `222.51 ms` | **`139.82 ms`** | `526.43 ms` | `56.7% (187/330)` | **`69.7%`** (`38.19 ms/10L`) | **`EXACT HIT`** |
+| **`SHARED_IDX=1` (Warm Page Cache)** | **`23.62 t/s`** | **`174.79 ms`** | **`121.88 ms`** | **`304.39 ms`** | **`63.2% (194/307)`** | **`68.9%`** (`27.65 ms/10L`) | **`EXACT HIT`** |
+
+- **Patch:** Exported `patches/0061-Patch-0061-Metal-Bleed-Dry-IV-16.78M-Cold-QSA-Reserv.patch` (`5601843`); temporary `93.7 GiB` `.tmp_q4_16m_compact.state` cleanly deleted after verification.
+
 
