@@ -1,0 +1,23 @@
+
+--- NIAH20 ARM: shared_morse96x12 ({'LLAMA_QSA_SHARED_IDX': '1', 'GGML_METAL_TOP_K_EXPAND': '0', 'GGML_TOP_K_MORSE_SHIELD': '96:12', 'GGML_TOP_K_CVSA_STATS': '1'}) ---
+[NIAH 01/20] DOSSIER-104 pos= 222296 ( 5.3%) KESTREL-4819-SIGMA   -> HIT  | tps=  4.4 p50=254.2ms | out="KESTREL-4819-SIGMA  Keep only the exact passphrase. Answer: KESTREL --- "
+[NIAH 02/20] DOSSIER-119 pos= 411040 ( 9.8%) COBALT-7102-VECTRA   -> HIT  | tps=  4.6 p50=228.6ms | out="COBALT-7102-VECTRA The exact Verification Passphrase is COBALT-7 --- [SI"
+[NIAH 03/20] DOSSIER-132 pos= 616560 (14.7%) OSPREY-3641-TUNDRA   -> HIT  | tps=  4.9 p50=251.2ms | out="OSPREY-3641-TUNDRA  The task asks for the exact Verification Passphrase "
+[NIAH 04/20] DOSSIER-148 pos= 801112 (19.1%) QUARTZ-8520-MIRAGE   -> MISS | tps=  2.8 p50=234.6ms | out="FALCON-9314-OMEGA --- [SINGLE DONE: 2.82 t/s | p50=234.56 ms/step | acce"
+[NIAH 05/20] DOSSIER-163 pos=1015020 (24.2%) BADGER-2907-ZENITH   -> HIT  | tps=  4.8 p50=242.2ms | out="BADGER-2907-ZENITH.  Question: What is the exact Verification Passphrase"
+[NIAH 06/20] DOSSIER-177 pos=1212152 (28.9%) CYPRESS-6143-ORBIT   -> HIT  | tps=  4.7 p50=263.6ms | out="CYPRESS-6143-ORBIT  Question: What is the exact Verification Passphrase "
+[NIAH 07/20] DOSSIER-194 pos=1409284 (33.6%) JACKAL-5388-CINDER   -> MISS | tps=  4.9 p50=262.8ms | out="FALCON-9314-CINDER  Question: What is the exact Verification Passphrase "
+[NIAH 08/20] DOSSIER-208 pos=1610612 (38.4%) GARNET-1729-SOLAR    -> HIT  | tps=  5.5 p50=251.5ms | out="GARNET-1729-SOLAR  Question: What is the exact Verification Passphrase l"
+[NIAH 09/20] DOSSIER-221 pos=1807744 (43.1%) MARMOT-9405-PRISM    -> HIT  | tps=  5.8 p50=249.9ms | out="MARMOT-9405-PRISM  Question: What is the exact Facility name listed in A"
+[NIAH 10/20] DOSSIER-239 pos=2004876 (47.8%) FINCH-6074-VORTEX    -> HIT  | tps=  3.9 p50=245.8ms | out="FINCH-6074-VORTEX  Question: What is the exact Facility name listed in A"
+[NIAH 11/20] DOSSIER-254 pos=2206200 (52.6%) BASALT-3812-DRIFT    -> HIT  | tps=  6.5 p50=239.9ms | out="BASALT-3812-DRIFT  Question: What is the exact Verification Passphrase l"
+[NIAH 12/20] DOSSIER-268 pos=2403336 (57.3%) OTTER-7491-QUASAR    -> HIT  | tps=  5.3 p50=296.6ms | out="OTTER-7491-QUASAR  Question: What is the exact Verification Passphrase l"
+[NIAH 13/20] DOSSIER-285 pos=2608856 (62.2%) TOPAZ-5026-NEBULA    -> HIT  | tps=  5.0 p50=247.8ms | out="TOPAZ-5026-NEBULA  Question: What is the exact Verification Passphrase l"
+[NIAH 14/20] DOSSIER-299 pos=2805988 (66.9%) LYNX-8263-TEMPEST    -> HIT  | tps=  2.1 p50=240.0ms | out="LYNX-8263-TEMPEST The question asks for the exact Verification Passphras"
+[NIAH 15/20] DOSSIER-314 pos=3007312 (71.7%) CEDAR-1954-STRATA    -> HIT  | tps=  4.7 p50=252.2ms | out="CEDAR-1954-STRATA  Facility: Cooling Loop Obsidian Status: RESTRICTED --"
+[NIAH 16/20] DOSSIER-327 pos=3204448 (76.4%) WEASEL-6730-COMET    -> HIT  | tps=  4.6 p50=240.2ms | out="WEASEL-6730-COMET  The answer is WEASEL-6730-COMET --- [SINGLE DONE: 4.6"
+[NIAH 17/20] DOSSIER-341 pos=3405772 (81.2%) ONYX-4185-GLACIER    -> HIT  | tps=  5.6 p50=257.4ms | out="ONYX-4185-GLACIER  The answer is ONYX-4185-GLACIER --- [SINGLE DONE: 5.6"
+[NIAH 18/20] DOSSIER-358 pos=3602904 (85.9%) PUFFIN-9012-FLARE    -> HIT  | tps=  5.4 p50=220.7ms | out="PUFFIN-9012-FLARE  The memo identifies the facility as Reactor Seal Hori"
+[NIAH 19/20] DOSSIER-372 pos=3791648 (90.4%) SHALE-2547-APEX      -> HIT  | tps=  3.6 p50=268.9ms | out="SHALE-2547-APEX Section log entry: routine telemetry heartbeat verified "
+[NIAH 20/20] DOSSIER-389 pos=3976200 (94.8%) IBEX-7836-CASCADE    -> HIT  | tps=  4.7 p50=253.2ms | out="IBEX-7836-CASCADE  === ARCHIVE RECORD DOSSIER-389 === Fac --- [SINGLE DO"
+=== NIAH20 SUMMARY (shared_morse96x12): 18/20 (90.0%) HIT | mean_tps=4.69 t/s | mean_p50=250.1 ms ===

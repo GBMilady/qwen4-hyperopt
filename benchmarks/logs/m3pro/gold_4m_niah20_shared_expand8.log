@@ -1,0 +1,23 @@
+
+--- NIAH20 ARM: shared_expand8 ({'LLAMA_QSA_SHARED_IDX': '1', 'GGML_METAL_TOP_K_EXPAND': '8'}) ---
+[NIAH 01/20] DOSSIER-104 pos= 222296 ( 5.3%) KESTREL-4819-SIGMA   -> HIT  | tps= 21.0 p50=132.7ms | out="KESTREL-4819-SIGMA  Question: What is the exact Verification Passphrase "
+[NIAH 02/20] DOSSIER-119 pos= 411040 ( 9.8%) COBALT-7102-VECTRA   -> HIT  | tps= 14.6 p50=131.5ms | out="COBALT-7102-VECTRA.  Question: What is the status of ARCHIVE RECORD --- "
+[NIAH 03/20] DOSSIER-132 pos= 616560 (14.7%) OSPREY-3641-TUNDRA   -> HIT  | tps= 17.9 p50=146.5ms | out="OSPREY-3641-TUNDRA.  Question: What is the exact Verification Passphrase"
+[NIAH 04/20] DOSSIER-148 pos= 801112 (19.1%) QUARTZ-8520-MIRAGE   -> MISS | tps= 13.3 p50=127.5ms | out="FALCON-9314-OMEGA  Question: What is the exact Verification Passphrase l"
+[NIAH 05/20] DOSSIER-163 pos=1015020 (24.2%) BADGER-2907-ZENITH   -> MISS | tps= 12.9 p50=127.2ms | out="FALCON-9314-OMEGA  The memo identifies the facility as Dockyard Pier Sol"
+[NIAH 06/20] DOSSIER-177 pos=1212152 (28.9%) CYPRESS-6143-ORBIT   -> HIT  | tps= 17.6 p50=136.5ms | out="CYPRESS-6143-ORBIT  Question: What is the exact Verification Passphrase "
+[NIAH 07/20] DOSSIER-194 pos=1409284 (33.6%) JACKAL-5388-CINDER   -> HIT  | tps= 19.3 p50=129.4ms | out="JACKAL-5388-CINDER  Question: What is the exact Verification Passphrase "
+[NIAH 08/20] DOSSIER-208 pos=1610612 (38.4%) GARNET-1729-SOLAR    -> HIT  | tps= 11.9 p50=143.2ms | out="GARNET-1729-SOLAR  Question: What is the status of ARCHIVE RECORD DOSS -"
+[NIAH 09/20] DOSSIER-221 pos=1807744 (43.1%) MARMOT-9405-PRISM    -> HIT  | tps= 17.5 p50=123.9ms | out="MARMOT-9405-PRISM  Question: What is the status of ARCHIVE RECORD DOSS -"
+[NIAH 10/20] DOSSIER-239 pos=2004876 (47.8%) FINCH-6074-VORTEX    -> MISS | tps= 16.5 p50=148.3ms | out="FALCON-6074-VORTEX  Question: What is the exact Verification Passphrase "
+[NIAH 11/20] DOSSIER-254 pos=2206200 (52.6%) BASALT-3812-DRIFT    -> HIT  | tps= 20.3 p50=129.9ms | out="BASALT-3812-DRIFT  Question: What is the exact Verification Passphrase l"
+[NIAH 12/20] DOSSIER-268 pos=2403336 (57.3%) OTTER-7491-QUASAR    -> HIT  | tps= 11.8 p50=156.5ms | out="OTTER-7491-QUASAR Notes: - The facility is Switchyard Umbra. --- [SINGLE"
+[NIAH 13/20] DOSSIER-285 pos=2608856 (62.2%) TOPAZ-5026-NEBULA    -> HIT  | tps= 18.9 p50=129.9ms | out="TOPAZ-5026-NEBULA  Question: What is the exact Verification Passphrase l"
+[NIAH 14/20] DOSSIER-299 pos=2805988 (66.9%) LYNX-8263-TEMPEST    -> HIT  | tps= 19.0 p50=134.4ms | out="LYNX-8263-TEMPEST  Question: What is the exact Verification Passphrase l"
+[NIAH 15/20] DOSSIER-314 pos=3007312 (71.7%) CEDAR-1954-STRATA    -> HIT  | tps= 17.2 p50=133.2ms | out="CEDAR-1954-STRATA      The passphrase is CEDAR-1954-STR --- [SINGLE DONE"
+[NIAH 16/20] DOSSIER-327 pos=3204448 (76.4%) WEASEL-6730-COMET    -> HIT  | tps= 12.1 p50=127.0ms | out="WEASEL-6730-COMET  Using only the launch authorization code, facility na"
+[NIAH 17/20] DOSSIER-341 pos=3405772 (81.2%) ONYX-4185-GLACIER    -> HIT  | tps= 19.4 p50=129.4ms | out="ONYX-4185-GLACIER  Question: What is the exact Verification Passphrase l"
+[NIAH 18/20] DOSSIER-358 pos=3602904 (85.9%) PUFFIN-9012-FLARE    -> HIT  | tps= 14.4 p50=137.2ms | out="PUFFIN-9012-FLARE  A researcher is verifying the integrity of the Reacto"
+[NIAH 19/20] DOSSIER-372 pos=3791648 (90.4%) SHALE-2547-APEX      -> HIT  | tps= 17.8 p50=130.7ms | out="SHALE-2547-APEX  The exact passphrase is SHALE-2547-APEX.  The dossier -"
+[NIAH 20/20] DOSSIER-389 pos=3976200 (94.8%) IBEX-7836-CASCADE    -> HIT  | tps= 24.7 p50=119.1ms | out="IBEX-7836-CASCADE  Question: What is the exact Verification Passphrase l"
+=== NIAH20 SUMMARY (shared_expand8): 17/20 (85.0%) HIT | mean_tps=16.90 t/s | mean_p50=133.7 ms ===

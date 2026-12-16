@@ -1,0 +1,23 @@
+
+--- NIAH20 ARM: lossless_expand8 ({'LLAMA_QSA_SHARED_IDX': '0', 'GGML_METAL_TOP_K_EXPAND': '8'}) ---
+[NIAH 01/20] DOSSIER-104 pos= 222296 ( 5.3%) KESTREL-4819-SIGMA   -> HIT  | tps=  9.8 p50=262.8ms | out="KESTREL-4819-SIGMA  Question: What is the exact Verification Passphrase "
+[NIAH 02/20] DOSSIER-119 pos= 411040 ( 9.8%) COBALT-7102-VECTRA   -> HIT  | tps=  8.7 p50=229.6ms | out="COBALT-7102-VECTRA  Reply with only the exact passphrase. Correct.  What"
+[NIAH 03/20] DOSSIER-132 pos= 616560 (14.7%) OSPREY-3641-TUNDRA   -> HIT  | tps= 11.9 p50=282.8ms | out="OSPREY-3641-TUNDRA  Short answer: OSPREY-3641-T --- [SINGLE DONE: 11.91 "
+[NIAH 04/20] DOSSIER-148 pos= 801112 (19.1%) QUARTZ-8520-MIRAGE   -> HIT  | tps=  8.0 p50=279.8ms | out="QUARTZ-8520-MIRAGE  Question: What is the status of ARCHIVE RECORD DOSS "
+[NIAH 05/20] DOSSIER-163 pos=1015020 (24.2%) BADGER-2907-ZENITH   -> MISS | tps=  6.4 p50=209.3ms | out="FALCON-9314-OMEGA  Short answer with confidence score: The confidence sc"
+[NIAH 06/20] DOSSIER-177 pos=1212152 (28.9%) CYPRESS-6143-ORBIT   -> HIT  | tps=  9.7 p50=275.6ms | out="CYPRESS-6143-ORBIT  Question: What is the exact Verification Passphrase "
+[NIAH 07/20] DOSSIER-194 pos=1409284 (33.6%) JACKAL-5388-CINDER   -> HIT  | tps= 12.2 p50=289.7ms | out="JACKAL-5388-CINDER  Question: What is the exact Verification Passphrase "
+[NIAH 08/20] DOSSIER-208 pos=1610612 (38.4%) GARNET-1729-SOLAR    -> HIT  | tps= 11.1 p50=249.9ms | out="GARNET-1729-SOLAR  Question: What is the exact Verification Passphrase l"
+[NIAH 09/20] DOSSIER-221 pos=1807744 (43.1%) MARMOT-9405-PRISM    -> HIT  | tps=  7.1 p50=251.6ms | out="MARMOT-9405-PRISM  Copy the exact Verification Passphrase from the heade"
+[NIAH 10/20] DOSSIER-239 pos=2004876 (47.8%) FINCH-6074-VORTEX    -> HIT  | tps=  5.7 p50=255.2ms | out="FINCH-6074-VORTEX  ---  CONFIDENTIAL MEMO-0002: The --- [SINGLE DONE: 5."
+[NIAH 11/20] DOSSIER-254 pos=2206200 (52.6%) BASALT-3812-DRIFT    -> HIT  | tps= 11.1 p50=282.7ms | out="BASALT-3812-DRIFT  Question: What is the exact Verification Passphrase l"
+[NIAH 12/20] DOSSIER-268 pos=2403336 (57.3%) OTTER-7491-QUASAR    -> HIT  | tps=  8.2 p50=261.8ms | out="OTTER-7491-QUASAR  Short answer: OTTER-7491-QU --- [SINGLE DONE: 8.15 t/"
+[NIAH 13/20] DOSSIER-285 pos=2608856 (62.2%) TOPAZ-5026-NEBULA    -> HIT  | tps=  5.8 p50=370.1ms | out="TOPAZ-5026-NEBULA  Question: What is the exact Verification Passphrase l"
+[NIAH 14/20] DOSSIER-299 pos=2805988 (66.9%) LYNX-8263-TEMPEST    -> HIT  | tps=  6.4 p50=239.3ms | out="LYNX-8263-TEMPEST  The log repeats the same nominal heartbeat line over "
+[NIAH 15/20] DOSSIER-314 pos=3007312 (71.7%) CEDAR-1954-STRATA    -> HIT  | tps= 11.3 p50=264.2ms | out="CEDAR-1954-STRATA  Question: What is the exact Verification Passphrase l"
+[NIAH 16/20] DOSSIER-327 pos=3204448 (76.4%) WEASEL-6730-COMET    -> HIT  | tps= 10.4 p50=241.8ms | out="WEASEL-6730-COMET Reply with only the exact passphrase.  Question: What "
+[NIAH 17/20] DOSSIER-341 pos=3405772 (81.2%) ONYX-4185-GLACIER    -> HIT  | tps=  9.3 p50=257.2ms | out="ONYX-4185-GLACIER  The exact Verification Passphrase listed in ARCHIVE R"
+[NIAH 18/20] DOSSIER-358 pos=3602904 (85.9%) PUFFIN-9012-FLARE    -> HIT  | tps=  6.0 p50=300.9ms | out="PUFFIN-9012-FLARE  Input: Section log entry: routine telemetry heartbeat"
+[NIAH 19/20] DOSSIER-372 pos=3791648 (90.4%) SHALE-2547-APEX      -> HIT  | tps=  8.1 p50=240.2ms | out="SHALE-2547-APEX  === ARCHIVE RECORD DOSSIER-372 ===  --- [SINGLE DONE: 8"
+[NIAH 20/20] DOSSIER-389 pos=3976200 (94.8%) IBEX-7836-CASCADE    -> HIT  | tps=  8.2 p50=275.8ms | out="IBEX-7836-CASCADE  Short answer: IBEX-7836-CASCADE.   --- [SINGLE DONE: "
+=== NIAH20 SUMMARY (lossless_expand8): 19/20 (95.0%) HIT | mean_tps=8.75 t/s | mean_p50=266.0 ms ===

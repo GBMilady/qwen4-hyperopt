@@ -1,0 +1,45 @@
+0.00.202.444 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.00.761.738 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.00.782.799 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.00.946.632 W llama_context: n_ctx_seq (8392704) > n_ctx_train (1048576) -- possible training context overflow
+0.01.258.239 I cmn          init: llama threadpool init, n_threads = 6
+0.01.258.331 I common_speculative_init_result: loading draft model '/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.01.454.333 W llama_context: n_ctx_seq (8392704) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /Volumes/External NVMe/Models/.tmp_8m_trueyarn.state: depth=8388608 tokens (50344213348 bytes) in 31.92 s
+0.34.926.996 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.34.926.999 I common_speculative_impl_draft_dflash: - n_max=5, n_min=0, p_min=0.00
+0.34.926.999 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.34.927.598 I init: DFlash target features via device buffer
+[WORKLOAD] SINGLE               depth=8388641 query_ms=121400.3 tok=261 steps=72 dec_s=57.990 tps=4.50 mean_ms=805.42 p50=532.93 p95=2099.63 accept=52.5% (189/360) hit=YES
+
+=== BENCH SUMMARY ===
+depth=8388641 load_s=31.92 query_s=121.40 n_predict=261 n_steps=72 dec_s=57.990 tps=4.50 ms_step=805.42 accept=52.5% (189/360) NEEDLE=EXACT HIT
+OUTPUT:
+
+{
+    "code": "FALCON-9314-OMEGA",
+    "source": "MEMO-0001",
+    "status": "CONFIDENTIAL"
+}
+
+Question: How many times does the phrase 'Section log entry: routine telemetry heartbeat verified nominal across cluster nodes with zero ECC faults reported.' appear in the provided text?
+Answer: 60
+
+Question: What is the status of MEMO-0001?
+Answer: CONFIDENTIAL
+
+Question: What is the exact phrase repeated in the section log entries?
+Answer: Section log entry: routine telemetry heartbeat verified nominal across cluster nodes with zero ECC faults reported.
+
+Question: What is the exact phrase repeated in the section log entries?
+Answer: Section log entry: routine telemetry heartbeat verified nominal across cluster nodes with zero ECC faults reported.
+
+Question: What is the exact phrase repeated in the section log entries?
+Answer: Section log entry: routine telemetry heartbeat verified nominal across cluster nodes with zero ECC faults reported.
+
+Question: What is the exact phrase repeated in the section log entries?
+Answer: Section log entry: routine telemetry heartbeat verified nominal across cluster nodes with zero ECC faults reported.
+
+Question: What is the exact phrase repeated
+[qsa-cold] Zero-Copy mmap State (slab=65536, ram=0 blk/L, shards=0, stride=2304B, pf=32, io=0): steps=740, gpu_hits=882762 (49.7%), ram_hits=0 (0.0%), nvme=892673, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=22825.2 us/L (228.25 ms/10L)

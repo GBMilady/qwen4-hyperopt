@@ -1,0 +1,25 @@
+0.00.194.160 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.00.641.742 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.00.655.169 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.00.797.307 W llama_context: n_ctx_seq (8392704) > n_ctx_train (1048576) -- possible training context overflow
+0.01.071.645 I cmn          init: llama threadpool init, n_threads = 6
+0.01.071.722 I common_speculative_init_result: loading draft model '/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.01.212.016 W llama_context: n_ctx_seq (8392704) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /Volumes/External NVMe/Models/.tmp_8m_trueyarn.state: depth=8388608 tokens (50344213348 bytes) in 27.88 s
+0.30.182.052 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.30.182.056 I common_speculative_impl_draft_dflash: - n_max=5, n_min=0, p_min=0.00
+0.30.182.514 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.30.188.853 I init: DFlash target features via device buffer
+[WORKLOAD] SINGLE               depth=8388641 query_ms=85909.6 tok=47 steps=14 dec_s=3.876 tps=12.13 mean_ms=276.82 p50=136.29 p95=145.58 accept=47.1% (33/70) hit=YES
+
+=== BENCH SUMMARY ===
+depth=8388641 load_s=27.88 query_s=85.91 n_predict=47 n_steps=14 dec_s=3.876 tps=12.13 ms_step=276.82 accept=47.1% (33/70) NEEDLE=EXACT HIT
+OUTPUT:
+
+{
+    "code": "FALCON-9314-OMEGA",
+    "source": "MEMO-0001",
+    "status": "CONFIDENTIAL"
+}
+[qsa-cold] Zero-Copy mmap State (slab=65536, ram=0 blk/L, shards=0, stride=2304B, pf=32, io=0): steps=160, gpu_hits=39626 (23.9%), ram_hits=0 (0.0%), nvme=125916, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=13750.7 us/L (137.51 ms/10L)

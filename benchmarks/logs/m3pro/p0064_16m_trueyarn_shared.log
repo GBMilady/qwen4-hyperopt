@@ -1,0 +1,31 @@
+0.00.181.426 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.00.776.222 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.00.789.882 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.00.929.393 W llama_context: n_ctx_seq (16781312) > n_ctx_train (1048576) -- possible training context overflow
+0.01.439.664 I cmn          init: llama threadpool init, n_threads = 6
+0.01.439.774 I common_speculative_init_result: loading draft model '/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.01.580.393 W llama_context: n_ctx_seq (16781312) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /Volumes/External NVMe/Models/.tmp_16m_trueyarn.state: depth=16777216 tokens (100608752484 bytes) in 48.76 s
+0.51.293.004 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.51.293.008 I common_speculative_impl_draft_dflash: - n_max=5, n_min=0, p_min=0.00
+0.51.293.217 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.51.298.039 I init: DFlash target features via device buffer
+[WORKLOAD] SINGLE               depth=16777249 query_ms=1505.4 tok=256 steps=60 dec_s=11.364 tps=22.53 mean_ms=189.39 p50=186.89 p95=233.22 accept=66.2% (196/296) hit=YES
+
+=== BENCH SUMMARY ===
+depth=16777249 load_s=48.76 query_s=1.51 n_predict=256 n_steps=60 dec_s=11.364 tps=22.53 ms_step=189.39 accept=66.2% (196/296) NEEDLE=EXACT HIT
+OUTPUT:
+ The launch authorization code is FALCON-9314-OMEGA. The source is MEMO-0001. The status is CONFIDENTIAL.
+
+Question: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.
+Answer: The launch authorization code is FALCON-9314-OMEGA. The source is MEMO-0001. The status is CONFIDENTIAL.
+
+Question: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.
+Answer: The launch authorization code is FALCON-9314-OMEGA. The source is MEMO-0001. The status is CONFIDENTIAL.
+
+Question: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.
+Answer: The launch authorization code is FALCON-9314-OMEGA. The source is MEMO-0001. The status is CONFIDENTIAL.
+
+Question: What is the exact classified launch authorization code from MEMO
+[qsa-cold] Zero-Copy mmap State (slab=32768, ram=0 blk/L, shards=0, stride=2304B, pf=32, io=0): steps=630, gpu_hits=113877 (35.5%), ram_hits=0 (0.0%), nvme=206969, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=7719.1 us/L (77.19 ms/10L)

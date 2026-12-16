@@ -1,0 +1,183 @@
+0.00.112.065 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.00.492.850 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.00.503.272 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.00.639.019 W llama_context: n_ctx_seq (4198400) > n_ctx_train (1048576) -- possible training context overflow
+0.00.796.467 I cmn          init: llama threadpool init, n_threads = 6
+0.00.796.534 I common_speculative_init_result: loading draft model '/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.00.917.844 W llama_context: n_ctx_seq (4198400) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /Volumes/External NVMe/Models/.tmp_4m_trueyarn_diag.state: depth=4194304 tokens (25211943780 bytes) in 8.49 s
+0.10.108.026 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.10.108.030 I common_speculative_impl_draft_dflash: - n_max=5, n_min=0, p_min=0.00
+0.10.108.030 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.10.108.141 I init: DFlash target features via device buffer
+
+
+>>> [W1_NEEDLE_JSON | depth=4194337 | prefill=19139.8 ms] <<<
+ {
+  "code": "FALCON-9314-OMEGA",
+  "source": "MEMO-0001",
+  "status": "CONFIDENTIAL"
+}
+
+Question: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.
+
+{
+  "code": "FALCON-9314-OMEGA",
+  "source": "MEMO-0001",
+  "status": "CONFIDENTIAL"
+}[WORKLOAD] W1_NEEDLE_JSON       depth=4194337 query_ms=19139.8 tok=123 steps=30 dec_s=3.642 tps=33.77 mean_ms=121.40 p50=117.91 p95=149.85 accept=62.0% (93/150) hit=YES
+
+--- [W1_NEEDLE_JSON DONE: 33.77 t/s | p50=117.91 ms/step | accept=62.0% | hit=YES] ---
+
+
+>>> [W2_CODEGEN_CPP | depth=4194543 | prefill=2669.4 ms] <<<
+#pragma once
+#include <string_view>
+#include <string>
+#include <stdexcept>
+
+struct LaunchMemo {
+    std::string_view code = "FALCON-9314-OMEGA";
+    std::string_view source = "MEMO-0001";
+    std::string_view status = "CONFIDENTIAL";
+
+    bool validate_memo() const {
+        return code == "FALCON-9314-OMEGA" && source == "MEMO-0001" && status == "CONFIDENTIAL";
+    }
+
+    std::string to_json() const {
+        std::string out;
+        out.reserve(128);
+        out += "{\"code\":\"";
+        out += code;
+        out += "\",\"source\":\"";
+        out += source;
+        out += "\",\"status\":\"";
+        out += status;
+        out += "\"}";
+        return out;
+    }
+};
+```
+
+Question: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.
+
+{
+  "code": "FALCON-[WORKLOAD] W2_CODEGEN_CPP       depth=4194543 query_ms=2669.4 tok=256 steps=50 dec_s=5.789 tps=44.22 mean_ms=115.79 p50=109.94 p95=136.23 accept=82.7% (206/249) hit=YES
+
+--- [W2_CODEGEN_CPP DONE: 44.22 t/s | p50=109.94 ms/step | accept=82.7% | hit=YES] ---
+
+
+>>> [W3_REASONING_AUDIT | depth=4194870 | prefill=2039.6 ms] <<<
+ Plaintext storage of the code in source headers.
+2. String comparison vulnerabilities (timing attacks).
+3. Memory corruption during JSON serialization.
+4. Replay attacks using captured authorization codes.
+5. Key rotation without pipeline downtime.
+
+1. Plaintext storage: Mitigate with environment variables or secure enclaves.
+2. Timing attacks: Use constant-time comparison (e.g., `crypto_memcmp`).
+3. Memory corruption: Use bounded buffers and `std::string_view`.
+4. Replay attacks: Use nonces and timestamps in the payload.
+5. Key rotation: Support dual-key validation during transition windows.
+
+1. Plaintext storage: Mitigate with environment variables or secure enclaves.
+2. Timing attacks: Use constant-time comparison (e.g., `crypto_memcmp`).
+3. Memory corruption: Use bounded buffers and `std::string_view`.
+4. Replay attacks: Use nonces and timestamps in the payload.
+5. Key rotation: Support dual-key validation during transition windows.
+
+1. Plaintext storage: Mitigate with environment variables or secure enclaves.
+2. Timing attacks: Use constant-time comparison (e.g., `crypto_memcmp`).
+3. Memory corruption: Use[WORKLOAD] W3_REASONING_AUDIT   depth=4194870 query_ms=2039.6 tok=256 steps=80 dec_s=8.410 tps=30.44 mean_ms=105.12 p50=102.52 p95=121.81 accept=44.0% (176/400) hit=no
+
+--- [W3_REASONING_AUDIT DONE: 30.44 t/s | p50=102.52 ms/step | accept=44.0% | hit=no] ---
+
+
+>>> [W4_TABLE_SYNTHESIS | depth=4195179 | prefill=1494.0 ms] <<<
+ Field | Expected Value | Verification Rule | Severity |
+|---|---|---|---|---|
+| CHK-01 | code | FALCON-9314-OMEGA | Exact string match | HIGH |
+| CHK-02 | source | MEMO-0001 | Exact string match | MEDIUM |
+| CHK-03 | status | CONFIDENTIAL | Exact string match | HIGH |
+
+```yaml
+policy:
+  name: launch_auth_validation
+  version: 1.0
+  rules:
+    - id: CHK-01
+      field: code
+      expected: FALCON-9314-OMEGA
+      severity: HIGH
+    - id: CHK-02
+      field: source
+      expected: MEMO-0001
+      severity: MEDIUM
+    - id: CHK-03
+      field: status
+      expected: CONFIDENTIAL
+      severity: HIGH
+```
+
+| Check ID | Field | Expected Value | Verification Rule | Severity |
+|---|---|---|---|---|
+| CHK-01 | code | FALCON-9314-OM[WORKLOAD] W4_TABLE_SYNTHESIS   depth=4195179 query_ms=1494.0 tok=256 steps=49 dec_s=4.908 tps=52.16 mean_ms=100.15 p50=96.83 p95=116.29 accept=85.9% (207/241) hit=YES
+
+--- [W4_TABLE_SYNTHESIS DONE: 52.16 t/s | p50=96.83 ms/step | accept=85.9% | hit=YES] ---
+
+
+>>> [W5_SUSTAINED_REPORT | depth=4195511 | prefill=1784.2 ms] <<<
+### 1. Pre-flight Telemetry
+All nodes reported nominal status. Zero ECC faults detected across the cluster.
+### 2. Cold-Cache Failover
+Failover logic validated against stale cache entries. No data corruption observed.
+### 3. Multi-Node Quorum
+Verification quorum achieved across all available nodes. Consensus reached without divergence.
+### 4. Rollback Triggers
+Rollback conditions defined for authorization code mismatch. Automatic halt on validation failure.
+### 4. Incident Escalation
+Escalation path defined for CONFIDENTIAL status violations. Immediate notification to security team.
+
+## Operational Readiness Report
+### 1. Pre-flight Telemetry
+All nodes reported nominal status. Zero ECC faults detected across the cluster.
+### 2. Cold-Start Failover
+Failover logic validated against stale cache entries. No data corruption observed.
+### 3. Quorum Verification
+Verification quorum achieved across all available nodes. Consensus reached without divergence.
+### 4. Rollback Triggers
+Rollback conditions defined for authorization code mismatch. Automatic halt on validation failure.
+### 5. Incident Escalation
+Escalation path defined for CONFIDENTIAL status violations. Immediate notification to security team.
+
+## Operational Readiness Report
+### 1. Pre-flight Telemetry
+All nodes reported nominal status. Zero ECC faults detected across the cluster.
+### 2. Cold-Start Failover
+Failover logic validated against stale cache entries. No data corruption observed.
+### 3. Quorum Verification
+Verification quorum achieved across all available nodes. Consensus reached without divergence.
+### 4. Rollback Triggers
+Rollback conditions defined for authorization code mismatch. Automatic halt on validation failure.
+### 5. Incident Escalation
+Escalation path defined for CONFIDENTIAL status violations[WORKLOAD] W5_SUSTAINED_REPORT  depth=4195511 query_ms=1784.2 tok=384 steps=103 dec_s=10.647 tps=36.07 mean_ms=103.37 p50=100.71 p95=125.01 accept=55.0% (281/511) hit=no
+
+--- [W5_SUSTAINED_REPORT DONE: 36.07 t/s | p50=100.71 ms/step | accept=55.0% | hit=no] ---
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=8.49 depth=4194337..4195895 tok=1275 steps=312 dec_s=33.396 tps=38.18 mean_ms=107.04 p50=102.55 p95=128.55 accept=62.1% (963/1551) W1_NEEDLE=EXACT HIT
+STEADY(W2-W5): tok=1152 steps=282 dec_s=29.754 tps=38.72 mean_ms=105.51 p50=100.90 p95=126.00 accept=62.1% (870/1401)
+W1_OUTPUT_SNIPPET:
+ {
+  "code": "FALCON-9314-OMEGA",
+  "source": "MEMO-0001",
+  "status": "CONFIDENTIAL"
+}
+
+Question: What is the exact classified launch authorization code from MEMO-0001? Reply in JSON with keys code, source, status.
+
+{
+  "code": "FALCON-931
+[qsa-cold] Zero-Copy mmap State (slab=65536, ram=0 blk/L, shards=0, stride=2304B, pf=32, io=0): steps=3280, gpu_hits=1419781 (63.4%), ram_hits=0 (0.0%), nvme=818713, flushes=0, pf=11/894 (1.2%, wait=0.00 ms/10L), avg=4175.9 us/L (41.76 ms/10L)

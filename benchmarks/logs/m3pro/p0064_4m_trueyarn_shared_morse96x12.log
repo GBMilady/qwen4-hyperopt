@@ -1,0 +1,146 @@
+0.00.171.630 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.00.546.616 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.00.557.818 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.00.700.175 W llama_context: n_ctx_seq (4198400) > n_ctx_train (1048576) -- possible training context overflow
+0.00.845.705 I cmn          init: llama threadpool init, n_threads = 6
+0.00.845.768 I common_speculative_init_result: loading draft model '/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.00.963.832 W llama_context: n_ctx_seq (4198400) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /Volumes/External NVMe/Models/.tmp_4m_trueyarn_diag.state: depth=4194304 tokens (25211943780 bytes) in 11.67 s
+0.13.259.867 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.13.259.871 I common_speculative_impl_draft_dflash: - n_max=5, n_min=0, p_min=0.00
+0.13.259.872 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.13.260.534 I init: DFlash target features via device buffer
+
+
+>>> [W1_NEEDLE_JSON | depth=4194337 | prefill=4715.3 ms] <<<
+ {"code":"FALCON-9314-OMEGA","source":"MEMO-0001","status":"CONFIDENTIAL"}
+
+Short answer: FALCON-9314-OMEGA.
+
+Confidence: high.
+
+Source: MEMO-0001.
+
+Evidence: The memo header states the code is FALCON-9314-OMEGA.
+
+The repeated log lines are identical and do not change the code.
+
+Short answer: The code is FALCON-9314-OMEGA.
+
+Confidence: high.
+
+Source: MEMO-00[WORKLOAD] W1_NEEDLE_JSON       depth=4194337 query_ms=4715.3 tok=133 steps=40 dec_s=8.335 tps=15.96 mean_ms=208.37 p50=196.84 p95=268.62 accept=46.5% (93/200) hit=YES
+
+--- [W1_NEEDLE_JSON DONE: 15.96 t/s | p50=196.84 ms/step | accept=46.5% | hit=YES] ---
+
+
+>>> [W2_CODEGEN_CPP | depth=4194554 | prefill=5779.0 ms] <<<
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <string_view>
+
+namespace launch_auth {
+
+struct LaunchMemo {
+    std::string_view code;
+    std::string_view source;
+    std::string_view status;
+};
+
+inline constexpr LaunchMemo kMemo0001{
+    "FALCON-9314-OMEGA",
+    "MEMO-0001",
+    "CONFIDENTIAL"
+};
+
+inline bool validate_memo(const LaunchMemo& memo) {
+    return memo.code == "FALCON-9314-OMEGA" &&
+           memo.source == "MEMO-0001" &&
+           memo.status == "CONFIDENTIAL";
+}
+
+inline std::size_t to_json(const LaunchMemo& memo, char* out, std::size_t capacity) {
+    static constexpr std::string_view kTemplate =
+        R"({"code":"FALCON-9314-OMEGA","source":"MEMO-0001","status":"CONFIDENTIAL"})";
+
+    if (capacity < kTemplate.size()) {
+        return 0;
+    }
+
+    for (std::size[WORKLOAD] W2_CODEGEN_CPP       depth=4194554 query_ms=5779.0 tok=261 steps=64 dec_s=13.283 tps=19.65 mean_ms=207.55 p50=164.46 p95=220.06 accept=61.8% (197/319) hit=YES
+
+--- [W2_CODEGEN_CPP DONE: 19.65 t/s | p50=164.46 ms/step | accept=61.8% | hit=YES] ---
+
+
+>>> [W3_REASONING_AUDIT | depth=4194886 | prefill=4601.5 ms] <<<
+ Integrity of the code string in memory.
+2. Replay protection for the authorization token.
+3. Confidentiality of the `CONFIDENTIAL` status label.
+4. Constant-time comparison during validation.
+5. Audit trail completeness for the repeated telemetry heartbeats.
+
+1. Integrity of the code string in memory
+
+Threat vector: An attacker with write access to process memory, a shared configuration file, or a build artifact can modify the authorization code string after it has been loaded. If the pipeline trusts the mutated value, it may authorize a launch with a different code.
+
+Failure mode: The code `FALCON-9314-OMEGA` is stored as a mutable string or is reconstructed from untrusted input. A single-byte change, encoding corruption, or memory overwrite causes the validator to compare against a tampered value. If validation is not bound to the original memo, the pipeline can accept a forged or stale authorization.
+
+Mitigation: Store the expected code as a compile-time constant or immutable value and verify it against a signed manifest. Compute a cryptographic hash of the canonical memo record, including the code, source memo ID, and classification status, then compare that hash to a value signed by the issuing authority. Use a MAC[WORKLOAD] W3_REASONING_AUDIT   depth=4194886 query_ms=4601.5 tok=256 steps=109 dec_s=17.395 tps=14.72 mean_ms=159.59 p50=142.12 p95=194.98 accept=27.2% (147/540) hit=YES
+
+--- [W3_REASONING_AUDIT DONE: 14.72 t/s | p50=142.12 ms/step | accept=27.2% | hit=YES] ---
+
+
+>>> [W4_TABLE_SYNTHESIS | depth=4195195 | prefill=3592.1 ms] <<<
+ Field | Expected Value | Verification Rule | Severity |
+|---|---|---|---|---|
+| MEMO-0001-01 | Authorization code | FALCON-9314-OMEGA | Exact string match after trimming whitespace | Critical |
+| MEMO-0001-02 | Source memo ID | MEMO-0001 | Exact match to the referenced memo identifier | High |
+| MEMO-0001-03 | Classification status | CONFIDENTIAL | Exact match to the declared classification status | High |
+| MEMO-0001-04 | Memo status | CONFIDENTIAL | Status must match the classification status | Medium |
+| MEMO-0001-05 | Code format | FALCON-9314-OMEGA | Must match the expected alphanumeric launch-code pattern | Medium |
+| MEMO-0001-06 | Source reference | MEMO-0001 | Source must resolve to the memo record containing the code | High |
+| MEMO-0001-07 | Integrity | Signed or hashed value | Verify the memo using the approved integrity mechanism[WORKLOAD] W4_TABLE_SYNTHESIS   depth=4195195 query_ms=3592.1 tok=257 steps=75 dec_s=11.434 tps=22.48 mean_ms=152.45 p50=144.71 p95=196.15 accept=49.6% (182/367) hit=YES
+
+--- [W4_TABLE_SYNTHESIS DONE: 22.48 t/s | p50=144.71 ms/step | accept=49.6% | hit=YES] ---
+
+
+>>> [W5_SUSTAINED_REPORT | depth=4195528 | prefill=4520.7 ms] <<<
+**Reference:** MEMO-0001  
+**Authorization code:** FALCON-9314-OMEGA  
+**Classification:** CONFIDENTIAL
+
+### 1. Executive Summary
+MEMO-0001 establishes the authorization basis for the launch-readiness review. The authorization code FALCON-9314-OMEGA is the controlling reference for validating that the system configuration, telemetry pipeline, and operational procedures are aligned before release. This report summarizes the readiness checks performed, the evidence reviewed, and the conditions that must remain satisfied during deployment.
+
+The review confirms that the authorization reference is recorded consistently across the operational documentation. The readiness assessment covers pre-flight telemetry, cache behavior, failover readiness, quorum validation, rollback criteria, and incident escalation. Any discrepancy in the authorization code, memo reference, or classification handling should be treated as a configuration or documentation defect until resolved.
+
+### 2. Scope and Assumptions
+This report covers the operational readiness of the launch pipeline associated with MEMO-0001. It assumes that the authorization code FALCON-9314-OMEGA is the authoritative reference for the release package and that the CONFIDENTIAL classification applies to the supporting operational records. The assessment does not re-evaluate the underlying authorization decision; it verifies that the implementation and procedures are consistent with that decision.
+
+The review includes configuration artifacts, telemetry checks, cache and failover procedures, quorum validation, rollback triggers, and escalation paths. It also includes documentation consistency checks for the memo reference and authorization code. Any evidence not available at the time of review is identified as an open item rather than assumed to be compliant.
+
+### 3. Authorization and Documentation Controls
+The authorization code FALCON-9314-OMEGA must appear in the release manifest, deployment checklist, and operational runbook without transcription errors.[WORKLOAD] W5_SUSTAINED_REPORT  depth=4195528 query_ms=4520.7 tok=384 steps=162 dec_s=23.007 tps=16.69 mean_ms=142.02 p50=132.36 p95=191.40 accept=27.7% (222/802) hit=YES
+
+--- [W5_SUSTAINED_REPORT DONE: 16.69 t/s | p50=132.36 ms/step | accept=27.7% | hit=YES] ---
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=11.67 depth=4194337..4195912 tok=1291 steps=450 dec_s=73.454 tps=17.58 mean_ms=163.23 p50=144.39 p95=220.06 accept=37.7% (841/2228) W1_NEEDLE=EXACT HIT
+STEADY(W2-W5): tok=1158 steps=410 dec_s=65.119 tps=17.78 mean_ms=158.83 p50=141.64 p95=199.97 accept=36.9% (748/2028)
+W1_OUTPUT_SNIPPET:
+ {"code":"FALCON-9314-OMEGA","source":"MEMO-0001","status":"CONFIDENTIAL"}
+
+Short answer: FALCON-9314-OMEGA.
+
+Confidence: high.
+
+Source: MEMO-0001.
+
+Evidence: The memo header states the code is FALCON-9314-OMEGA.
+
+The repeated log lines are
+[qsa-cold] Zero-Copy mmap State (slab=65536, ram=0 blk/L, shards=0, stride=2304B, pf=32, io=0): steps=4670, gpu_hits=1990137 (66.4%), ram_hits=0 (0.0%), nvme=1007722, flushes=0, pf=8/998 (0.8%, wait=0.00 ms/10L), avg=10377.4 us/L (103.77 ms/10L)
+[cvsa-metal] summary: rows=7470 mean_cov=0.071962 min_cov=0.004390 max_cov=0.654297 low(<0.85)=7470 (100.00%) temp=1

@@ -1,0 +1,20 @@
+0.00.099.044 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.00.731.516 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.00.747.157 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.00.904.803 W llama_context: n_ctx_seq (16781312) > n_ctx_train (1048576) -- possible training context overflow
+0.01.389.099 I cmn          init: llama threadpool init, n_threads = 6
+0.01.389.190 I common_speculative_init_result: loading draft model '/Volumes/External NVMe/Models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.01.523.927 W llama_context: n_ctx_seq (16781312) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /Volumes/External NVMe/Models/.tmp_16m_trueyarn.state: depth=16777216 tokens (100608752484 bytes) in 57.01 s
+0.59.781.502 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.59.781.505 I common_speculative_impl_draft_dflash: - n_max=5, n_min=0, p_min=0.00
+0.59.781.906 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.59.788.146 I init: DFlash target features via device buffer
+[WORKLOAD] SINGLE               depth=16777249 query_ms=18928.6 tok=32 steps=11 dec_s=8.759 tps=3.65 mean_ms=796.30 p50=492.53 p95=3653.45 accept=38.2% (21/55) hit=YES
+
+=== BENCH SUMMARY ===
+depth=16777249 load_s=57.01 query_s=18.93 n_predict=32 n_steps=11 dec_s=8.759 tps=3.65 ms_step=796.30 accept=38.2% (21/55) NEEDLE=EXACT HIT
+OUTPUT:
+ {"code":"FALCON-9314-OMEGA","source":"MEMO-0001","status":"CONFIDENTIAL"}
+[qsa-cold] Zero-Copy mmap State (slab=32768, ram=0 blk/L, shards=0, stride=2304B, pf=32, io=0): steps=140, gpu_hits=110018 (28.8%), ram_hits=0 (0.0%), nvme=271649, flushes=0, pf=0/288 (0.0%, wait=0.00 ms/10L), avg=34967.1 us/L (349.67 ms/10L)

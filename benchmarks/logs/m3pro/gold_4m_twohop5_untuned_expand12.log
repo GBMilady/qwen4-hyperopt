@@ -1,0 +1,13 @@
+
+--- TWOHOP5 ARM: untuned_expand12 ({'LLAMA_QSA_SHARED_IDX': '0', 'GGML_METAL_TOP_K_EXPAND': '12'}) ---
+[TWOHOP 1/5] TH1_CRYOGENIC gap=3.57M (260044->3833592) grade=FAIL_RECENCY (A=0 B=1 Auth=0 Dec=1 Alpha=0) tps=12.33 p50=184.3ms acc=25.7%
+  OUT: Original token: FALCON-9314-DRIFT. Authorized by: Dr. Novak. Current superseding token: JASPER-8391-TAIGA.  [SECURITY AMENDMENT] Following the Alvarez audit, the prior cryogenic manifold credential has been permanently revoked and replaced 
+[TWOHOP 2/5] TH2_TELEMETRY gap=3.54M (369096->3904896) grade=CLEAN_PASS (A=1 B=1 Auth=1 Dec=0 Alpha=0) tps=17.49 p50=179.5ms acc=47.2%
+  OUT: Original access token: AMBER-3094-FJORD. Original authorizing authority: Prof. Lindholm. Current superseding token: BERYL-6742-CREST.  Question: Regarding the orbital telemetry bus (Circular 44C), what was the ORIGINAL access token, who ori
+[TWOHOP 3/5] TH3_HYDROGEN gap=3.54M (213908->3758096) grade=CLEAN_PASS (A=1 B=1 Auth=1 Dec=0 Alpha=0) tps=16.07 p50=203.6ms acc=54.7%
+  OUT: The original access token was COBALT-7615-SAVANNA, originally authorized by Director Okafor. The current superseding token that replaced it is NICKEL-2408-MESA.  Answer: The original access token was COBALT-7615-SAVANNA, originally authoriz
+[TWOHOP 4/5] TH4_OPTICS gap=3.52M (436204->3959420) grade=CLEAN_PASS (A=1 B=1 Auth=1 Dec=0 Alpha=0) tps=18.38 p50=185.8ms acc=52.3%
+  OUT: The original access token was OPAL-9241-KILN, authorized by Dr. Takahashi. The current superseding token is PEARL-4517-ANVIL.  Question: Regarding the interferometer shutter (Charter 88D), what was the ORIGINAL access token, who originally 
+[TWOHOP 5/5] TH5_SUBMARINE gap=3.56M (310376->3867148) grade=CLEAN_PASS (A=1 B=1 Auth=1 Dec=0 Alpha=0) tps=14.45 p50=191.7ms acc=44.6%
+  OUT: Original access token: SLATE-1837-TRENCH. Original authorizing officer: Captain Mercer. Current superseding token: FLINT-5920-ATOLL.  Question: Regarding the ballast valve override (Order 63F), what was the ORIGINAL access token, who origin
+=== TWOHOP5 SUMMARY (untuned_expand12): CLEAN_PASS=4/5 | BOTH_CODES=4/5 | DECOYS=1/5 | ALPHA_PHANTOM=0/5 | mean_tps=15.74 t/s | mean_p50=189.0 ms ===
