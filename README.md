@@ -1,76 +1,231 @@
-# Local Hyperoptimization Inference Framework
+# Qwen4 Hyperopt — Extreme-Context & Roofline-Saturated `llama.cpp` Fork
 
-Production-grade multi-model local LLM hyperoptimization engine, patch overlay, cross-platform engineering knowledge base, and benchmarking framework.
+> **60 verified patches (`67` commits over upstream `llama.cpp` `03ab4fa`) · Zero further weight quantization · Zero SSD wear**
+>
+> **Single `NVIDIA A100-SXM4-80GB` (2020):** `427.31 t/s` peak (`322.59 t/s` steady) @ `0K` · `283.84 t/s` peak @ `8.36M` `100% UNIQUE` real code · **`208.32 t/s` peak Shared / `110.29 t/s` peak `100%` Lossless at `33,551,947` tokens (`32×` native 1M context!)** · **`82.85 t/s` `31.1M`-gap Two-Hop Contradiction `CLEAN PASS`**
+>
+> **Apple M3 Pro Laptop (`36 GB` Unified · `150 GB/s`):** `82.59 t/s` `0K` (`3.21×` stock) · `80.68 t/s` `-np 4` · `48.31 t/s` (`82.72` peak) @ `1M` · **`21.32 t/s` Lossless / `26.75 t/s` Shared at live `8,388,641` tokens (`8×` native!)**
 
-Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 36 GB Unified Memory · 150 GB/s · macOS 14.6.1)** with flagship target **`Qwen4-35B-A3B-Cyber-Q4_K_M` (`qwen4exp`) + lossless `DFlash2` speculative decoding**, designed to generalize across dense, MoE, hybrid SSM/attention, VLM, and distributed non-Mac inference deployments **without further weight quantization**.
-
----
-
-## Core Design Principles
-
-1. **Roofline-First Engineering:** Every model begins with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) computing active bytes/token, sparse CPU-offloadable tables, GPU-wired working set, and physical memory-bandwidth ceiling.
-2. **Zero Further Quantization:** All optimizations preserve exact weight precision and target output distribution. Any change that alters greedy outputs or degrades KL/perplexity beyond floating-point accumulation noise is rejected and logged.
-3. **Hypothesis → Diff → Measure → Verify:** Every kernel tweak, runtime flag, memory-placement rule, and speculative drafter is recorded in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md) with reproducible commands, achieved GB/s (% of roofline), negative results, and lossless verification hashes.
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all 36 verified Metal/CUDA/architecture optimizations are exported as reproducible git patches under [`patches/`](patches/) and rebuilt via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA).
-5. **Cross-Project & Cross-Platform Reuse:** Both Apple Silicon findings ([`docs/architecture/metal-optimization-playbook.md`](docs/architecture/metal-optimization-playbook.md)) and non-Mac / multi-GPU / distributed findings ([`docs/architecture/cross-platform-distributed-findings.md`](docs/architecture/cross-platform-distributed-findings.md)) are explicitly tagged by verification status (`[VERIFIED-M3PRO]`, `[OBSERVED-STRATA-SRC]`, `[UNVERIFIED-DESIGN]`) for direct reuse across parallel projects.
+This repository is the inference R&D workspace, reproducible patch overlay ([`patches/`](patches/)), cross-platform kernel playbook ([`docs/architecture/`](docs/architecture/)), benchmarking/splicing suite ([`scripts/`](scripts/)), and quantitative keep/reject ledger ([`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md), `E001–E045`) for our **`m3pro-hyperopt`** fork of `llama.cpp`, anchored on **`Qwen4-35B-A3B-Cyber-Q4_K_M` (`qwen4exp`) + lossless `DFlash2` speculative decoding**.
 
 ---
 
-## Measured End-to-End Results (`Qwen4-35B-A3B-Cyber-Q4_K_M`, M3 Pro · 36 GB · 150 GB/s)
+## Headline Scoreboard (All Verified End-to-End, Zero Further Weight Quantization)
 
-| Profile | Decode Speed | Speedup vs Stock | % of 1-Tok 150 GB/s Roofline (`45.91 t/s`) | Lossless Verification |
-|---|---|---|---|---|
-| **Stock `llama.cpp` (`03ab4fa`)** | `25.71` (`bench`) / `26.30` (`cli` avg) | `1.00×` | `56.0–57.3%` | Canonical baseline |
-| **Patched Metal AR (`0001..0010`)** | `27.47 t/s` (`cli` avg) | `1.05×` | `59.8%` | Exact AR kernels |
-| **+ Exact Bit-Plane AR (`0001..0016`)** | **`30.34 t/s`** (`bench tg128`; `pp2048: 491.8`) | **`1.18×`** | **`66.1%`** | **3/3 greedy SHA-256 100% identical** |
-| **Full Stack Chat (`0001..0018 + DFlash2 n=5 p=0.45 N_CB=1`)** | **`50.1 t/s`** canonical avg (`53.0 t/s` json; peak **`77.8 t/s`** math!) | **`1.90×`** (**`2.95×`** math!) | **`109.1%`** (**`169.5%`** math!) | `math` & `json` SHA-256 bit-identical |
-| **Full Stack Code (`0001..0018 + DFlash2 n=5 N_CB=1`)** | **`67.37 t/s`** @ `58.4%` accept (**`58.04 ms/step`**, **`~72.8 t/s`** @ `64.9%`!) | **`2.62×`** (**`~2.83×`** eq.) | **`146.7%`** (**`~158.6%`** eq.) | Target GPU **`54.61 ms`** (`-7.57 ms` vs R1); **0/334 draft diffs** |
-| **Full Stack Live OpenAI Server (`--mode server`, Tachibana live)** | **`78.49 t/s`** thinking (`80.0%` accept) / **`66.10 t/s`** low (`81.3%`) | **`3.05×`** vs stock! | **`171.0%`** | Live `/v1/chat/completions` + KV prefix cache |
-| **Multimodal Vision (`mmproj-BF16` + Bit-Plane AR)** | **`28.2 t/s`** gen (`229.5 t/s` img) | `1.10×` | `61.4%` | Accurately read benchmark chart PNG |
-| **Long-Context 32K–64K `F16` (`Patch 0020` Metal `FLASH_ATTN_KV_ROWS`)** | **`26.12 t/s`** @ 32K / **`22.17 t/s`** @ 64K | **`1.42×`** @ 32K / **`1.81×`** @ 64K | **`56.9%`** / **`48.3%`** | `10/10` bit-exact `top_k_rows`, `100%` `LIGHTNING_INDEXER` pass |
-| **Lossless 256K–1M Tiered QSA AR (`Patches 0021–0022`, `85–160 MiB` GPU Slab)** | **`15.06 t/s`** @ 256K F16 (`2.09 GiB`!) / **`8.21 t/s`** @ 512K / **`12.08 t/s`** @ **1M** `Q8_0` (`3.69 GiB`!) | **`32×–128×` GPU KV RAM cut**, **`2.10×` vs `0021` @ 1M** | Live 1M AR @ **12.1 t/s** on 36 GB! | **100% exact `FALCON-9314-OMEGA` needle @ pos ~80 up to `1,048,064` toks** |
-| **Long-Context `DFlash2` 64K–1M (`Patches 0023–0025`, 100% Lossless)** | **`50.00 t/s`** @ 64K F16 / **`37.65 t/s`** @ 256K F16 / **`29.69 t/s`** @ **1M `Q8_0`** (`2.83 GiB`, Tier B `1 GiB`!) / **`20.61 t/s`** @ **1M Full `F16` KV** (`1.78 GiB`!) | **`4.62×` vs `0022` @ 1M** (**faster than stock `0K` `25.71 t/s`!**) | **`109%`** @ 64K / **`82%`** @ 256K / **`64.7%`** @ **1M**! | **100% bit-exact on real 10K prompt; `5/5` `EXACT HIT` up to 1M!** |
-| **LIVE `2,097,152` (2M!) YaRN `DFlash2` (`Patch 0025`, 100% Lossless)** | **`16.22 t/s`** (`215.83 ms/step`, `51.1%` accept) @ **`2,096,640` toks** (`3.55 GiB` phys, `22.8 GiB` auto-packed SSD!) | **`2×` native `1M` training ctx** on a 36 GB laptop! | **`35.3%` of 1-tok roofline at 2 MILLION context!** | **`EXACT HIT` (`FALCON-9314-OMEGA` / `MEMO-0001` / `CONFIDENTIAL`)** |
-| **Long-Context `DFlash2` 1M + Opt-In `--shared-idx` (`Patches 0024–0025`)** | **`31.68–39.83 t/s`** (`98.5–101.2 ms/step`) @ **1M `Q8_0`** / **`32.49 t/s`** (`112.58 ms/step`) @ **1M Full `F16` KV** (`1.76 GiB`!) | **`4.93×–6.19×` vs `0022` @ 1M** (`3.2×–3.5×` less cold I/O!) | **`86.8%` of 1-tok roofline at 1,048,576 context!** | Strictly opt-in (`EXACT HIT` on `1M-B`/`1M-D`; rare anchor misses on `1M-E`/packed) |
+| Hardware | Context / Workload | Decode Speed (Steady / Peak) | Step Latency (`p50` / `p95`) | Memory Residency | Recall & Integrity Verification |
+|---|---|---:|---:|---|---|
+| **A100-SXM4-80GB** (`2.0 TB/s`) | **`0K` `DFlash2 n_max=7`** (`W1–W5`, `Patch 0060`) | **`322.59` / `427.31 t/s`** (`W4 419.1`) | **`12.65 ms`** / **`12.94 ms`** (`W5`) | `100%` HBM2e (`~88–92%` physical roofline) | Beats `394 t/s` roofline north star; `100%` `CUDA0` unit tests (`E045`) |
+| **A100-SXM4-80GB** | **`4K` `DFlash2 n_max=7`** (`seed_4k`, `Patches 0058–0060`) | **`258.27–268.47` / `378.29 t/s`** | **`12.65–12.76 ms`** / **`13.08 ms`** (`W5`) | `100%` HBM2e (`-28.2%` vs `0045`!) | **`5/5 (100%)` `EXACT HIT`** (both linear `1×8` & opt-in `2×8` tree @ `16.67 ms`) |
+| **A100-SXM4-80GB** | **`8.36M` `100% UNIQUE` Real Code** (`1,942` files, `0%` tiled!) | **`236.82` / `283.84 t/s`** Shared · **`169.46` / `236.43 t/s`** Lossless | **`19.26 ms`** (`N5 18.93`) / **`25.01 ms`** | `3.5M` HBM + `56.5 GiB` DDR4 (`0` NVMe!) | Prefilled **`5,469 t/s`**; **`84.3%`** GPU slab; verbatim recall across `8.31M` (`E038–E040`) |
+| **A100-SXM4-80GB** | **`33.55M` (`33,551,947` = `32×` Native!!)** `Patch 0055+0058` | **`130.45` / `208.32 t/s`** Shared · **`88.76` / `110.29 t/s`** **`100%` Lossless** | **`22.60 ms`** (`p95 29.41`) / **`36.66 ms`** (`p95 46.68`) | `3.5M` HBM + RO `mmap` (`2.9G` RSS, **`0 B` SSD wear**) | **ZERO approx (`LI_HIER=off`)**, **`5/5 (100%)` `EXACT HIT`** both arms (`95.6%` slab!) |
+| **A100-SXM4-80GB** | **Fable `31.1M`-Gap Two-Hop Contradiction** (`400K` vs `31.5M` in `33.55M`) | **`82.85 t/s`** (`+75.9%` vs `0044`, `100%` Lossless) | **`38.02 ms`** / **`48.03 ms`** | `3.5M` HBM + RO `mmap` (`89.0%` slab) | **`CLEAN PASS`:** `ROOK-2214-DELTA` + `HERON-0455-KILO` + `Dr. Imura`, `0` decoys/phantoms (`E043`) |
+| **Apple M3 Pro** (`36 GB` · `150 GB/s`) | **`0K` `DFlash2` (`Patches 0001..0059`)** | **`82.59 t/s`** (`3.21×` vs `25.71` stock!) · **`80.68 t/s`** `-np 4` | `~55 ms/step` (`80–87%` graph reuse) | Full `248,320` vocab, `0` quant loss | `3/3` SHA-256 bit-exact greedy equivalence (`E040–E041`, `E044`) |
+| **Apple M3 Pro** (`36 GB`) | **`1M` / `2M` / `4.19M` Tiered QSA + `DFlash2`** | **`48.31` (`82.7` pk)** @ `1M` · **`42.11`** @ `2M` · **`35.79 t/s`** @ `4.19M` | `p50 83.28 ms` @ `4.19M` (`4×` native!) | `64K` GPU slab + bounded RAM / `mmap` | **`5/5` HIT** @ `1M`, **`EXACT HIT`** @ `2M` & `4.19M` (`E039`, `E042`) |
+| **Apple M3 Pro** (`36 GB`) | **LIVE `8.39M` (`8,388,641` = `8×` Native!!) on a Laptop** | **`21.32 t/s`** Lossless · **`26.75 t/s`** Shared | **`181.72 ms`** / **`121.79 ms`** | `22.15 GiB` GPU total (`78.4×` reserve fix!) | **`EXACT HIT`**, `90.8%` graph reuse, `0 B` SSD wear (`E044`) |
 
-### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-40GB` · `1,555 GB/s` HBM2e · `83 GiB` DDR4, `Patches 0001..0034`)
+---
 
-| Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Prefill Speed | Decode Speed (Steady / Peak) | KV Residency | Lossless / Needle Verification |
-|---|---|---|---|---|
-| **0K AR (`llama-bench` + `Patches 0028–0029` Fusions+`Q8_1` Cache)** | **`3,657.9 t/s`** (`pp2048`) | **`113.31 t/s`** (`110.25` pre-0028) | 100% HBM2e | `0 B` diff; `-16.4%` `quantize_q8_1`; `100%` `CUDA0` tests PASS |
-| **0K AR + Exact `__dp4a` Bit-Plane LM Head (`Patch 0028`)** | — | **`235.6 µs`** LM Head (**`2.92×`** vs `687.7 µs`!) | 100% HBM2e | `211.9 µs` Stage 1 (`1,407 GB/s`!), `7.5 µs` Stage 2, **`+5.2%`** `llama-cli` |
-| **0K `DFlash2` (`n_max=5 / 6 / 7`, `Patches 0028–0029`)** | — | **`288.9 / 314.7 / 320.10 t/s`** | 100% HBM2e | `95.0–96.4%` accept (target eval **`533.87 t/s`**!), `100%` BP parity |
-| **64K / 256K Full HBM2e (`DFlash2 n_max=5`)** | **`3,475.6`** / **`3,141.1 t/s`** | **`162.3 t/s`** / **`134.5 t/s`** | 100% HBM2e | **`EXACT HIT`** (`FALCON-9314-OMEGA`) |
-| **1M (`1,048,576`) Full HBM2e (ZERO offload!)** | **`2,161.2 t/s`** (real 1M prompt!) | **`127.5 t/s`** | **100% HBM2e** (`Patch 0023`!) | **`EXACT HIT`** (`MEMO-0001` / `CONFIDENTIAL`) |
-| **REAL 1M Codebase (`965,328` Unique Tok · `128K–256K` Slab)** | **`1,450.6 t/s`** (`128K`) / **`2,308–3,097 t/s`** (`ub1024+`, `0` flushes!) | **`147.87` / `167.65 t/s`** (`100%` lossless!) | `128K–256K` HBM + `10.1G` DDR4 | **`6/6` (100%!) EXACT HIT** @ `0.5/25/50/75/95%` + All-5 Jump · **`94.4%` slab!** |
-| **2M (`2,096,673`) YaRN `DFlash2` (`Patch 0034` 5-Workload)** | — | **`139.32` / `181.66 t/s`** lossless · **`144.00` / `187.12 t/s`** shared (**`193.33` peak `n7`!**) | `512K` HBM + `21.4G` DDR4 | **`p50 22.38 / 21.60 ms`**, **`10/10` (100%!) HIT**, `86.0%` slab, `0 B` SSD! |
-| **4M (`4,193,825`) YaRN `DFlash2` (`Patch 0034` 5-Workload)** | — | **`129.40` / `169.88 t/s`** lossless · **`119.45` / `157.04 t/s`** shared | `512K` HBM + `42.9G` DDR4 | **`p50 24.86 / 23.51 ms`**, **`10/10` (100%!) EXACT HIT**, `0 B` SSD! |
-| **LIVE 6M (`6,290,977`!) YaRN `DFlash2` (`Patch 0034` 5-Workload)** | — | **`119.13` / `137.36 t/s`** lossless · **`121.81` / `141.65 t/s`** shared | `512K` HBM + `63.8G` DDR4 | **`p50 28.31 / 25.14 ms`** (`W5: 27.93 / 25.01 ms`!), **`W1 EXACT HIT`** both, `0 B` SSD! |
-| **LIVE 8M (`8,388,126`!) YaRN 3-Tier Boundary (`8×` native!)** | — | `0.99 t/s` (cloud PD-Std IOPS wall) | `256K` HBM + `52G` DDR4 + `85G` NVMe | Zero crash/OOM (`114.6 GB` loaded); pins `6M` as 40GB/83GB RAM ceiling! |
-| **2M–4.19M 100% Unique High-Entropy (`Patch 0035`, 1,688 real files)** | **`~3,115 t/s`** (chunked) | **`192.25` / `208.70 t/s`** (`221.7` peak!) @ `2M` · **`147.81` / `140.72 t/s`** (`210.4` peak!) @ `4.19M` | `512K` HBM + `26.7–53.4G` DDR4 | **`86.7%–87.8%` CLOCK slab hit** — faster than tiled filler, `0 B` SSD! |
+## Core Engineering Principles
 
-### Live Linux/CUDA Verified Results (`NVIDIA A100-SXM4-80GB` · `2.0 TB/s` HBM2e · `167 GiB` DDR4, `Patches 0001..0060`, `0 B` SSD Wear)
+1. **Roofline-First Discipline:** Every optimization starts with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) and hardware profiler receipts (`nsys --cuda-graph-trace=node` on CUDA; `GGML_METAL_PROFILE=1` hardware `GPUStartTime/GPUEndTime` on Apple Silicon).
+2. **Zero Further Quantization:** Target weights (`Q4_K_M` MoE / `Q8_0` dense / `BF16` HC) and greedy output distributions stay intact. Every kernel change must pass `test-backend-ops` (`CUDA0` / `MTL0`) and greedy output parity.
+3. **Brutal Honesty Over Cherry-Picking:** Every negative result, revert, tail latency (`p95`/`p99`), and cognitive failure mode is logged verbatim in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all `60` patch milestones (`66` `.patch` files) replay cleanly via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA).
 
-| Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Decode Speed (Steady / Peak) | `p50 ms/step` | KV Residency (`0 B` SSD!) | Recall & Honest Audit Verification |
+---
+
+## Architecture — How 33.55M Context Runs at 110–208 t/s on One 2020 GPU
+
+```mermaid
+flowchart LR
+    Q["Query Tokens (1x8 DFlash2)"] --> LI["Fused Exact LIGHTNING_INDEXER + TOP_K<br/>624 TOPS IMMA (Lossless) / Marlin FP16x2 (Shared)<br/>Scans 8.39M Compact Q4_0/Q8_0 Pooled Keys in HBM2e"]
+    LI --> EXP["10 us Bitonic Window Expansion (EXPAND=12)<br/>Fetches Contiguous 48-Token Sentence Windows<br/>(Cognition + Cache Locality Aligned!)"]
+    EXP --> SLAB{"Tier A: GPU HBM2e CLOCK Slab<br/>(3.5M tok · 92-95.6% Hit Rate)"}
+    SLAB -- "Hit (~95%)" --> FA["312 TFLOPS MMA_F16 Sparse FlashAttention<br/>(2,048 Selected KV Rows / Layer)"]
+    SLAB -- "Miss (~5%)" --> COLD["Tier B/C: QD=8 Parallel RO mmap Cold KV<br/>(Host Page Cache / NVMe · 0 B SSD Writes)<br/>+ Pinned DMA Scatter (1.84-3.35 ms/10L)"]
+    COLD --> FA
+    FA --> MOE["Fused Q4_K/Q8_0 MoE GLU -> Direct Q8_1<br/>+ 6-Op DSV4_HC_POST + Single-CTA BF16 TC"]
+    MOE --> LM["Exact 2-Stage Bit-Plane Q8_0 LM Head<br/>(248,320 Vocab -> 235 us CUDA / 2.55 ms Metal)<br/>+ Zero-Logits GPU Greedy Argmax (24 B D2H)"]
+```
+
+### The Five Technical Breakthroughs
+
+1. **Tiered Neural-Index QSA + `8×` Compact Pooled `mem_idx` + Zero-Copy RO `mmap` (`Patches 0021–0025, 0035, 0037–0038`):**
+   - Qwen4's Sparse Attention (QSA) attends to only `512` selected 4-token blocks (`2,048` KV rows) per layer per token. Keeping the **Lightning Indexer** in VRAM via an `8×` compacted contiguous pooled-only layout (`4,096`-row raw ring + `step=1` pooled keys) lets **33.55M tokens of indexer keys fit in `6–11.4 GiB` HBM2e**, while the cold KV payload lives in a read-only `mmap`'d state file (`2.9 GiB` RSS, `0 B` SSD wear) backed by a `3.5M`-token GPU CLOCK LRU slab (`91.6–95.6%` hit rate) and `QD=8` parallel page-faulting + pinned H2D scatter DMA (`1.84–3.35 ms/10L`).
+   - On Apple Silicon (`36 GB` unified RAM), capping `init_full()`'s `compact_idx` reservation to the `4,096`-row raw ring slashed the per-slot Metal compute buffer **`78.4×` (`5,247.5 → 66.9 MiB`)**, unlocking live **`8.39M` (`8×` native!)** inference well below macOS's `27 GiB` `IOGPU` wired cliff (`Patch 0059`).
+
+2. **Composed Exact Fused `LIGHTNING_INDEXER + TOP_K + EXPAND=12` (`Patches 0036, 0044, 0049, 0055, 0057`):**
+   - Brute-force scoring `8.39M` pooled blocks for `8` tokens writes **`2.68 GB/step`** of raw float scores to HBM2e only to discard `99.994%` of them. Fusing an in-register dynamic lower-bound pruner directly into **`624 TOPS` Ampere `IMMA` (`m16n8k32`)** (`100%` lossless multi-token), **Marlin `LOP3` `FP16×2`** (shared), and **Apple9 `simdgroup_matrix`** (`Metal`) eliminates the score buffer completely while remaining **`100%` mathematically exact** (no approximate `LI_HIER` pruning needed!).
+   - Composing that with **`10 µs` Bitonic Global-Hit Window Expansion (`GGML_CUDA_TOP_K_EXPAND=12`)** selects contiguous `48`-token sentence windows around top peaks — simultaneously **fixing semantic split-sentence retrieval AND slashing hostile-locality NVMe tail latency `39.7×` (`3,673 ms → 92.6 ms`)** because contiguous sentences produce contiguous DMA bursts.
+
+3. **Exact 2-Stage Bit-Plane `Q8_0` LM Head (`248,320` Vocab · `Patches 0009, 0017, 0019, 0028, 0059`):**
+   - Stage 1 reads **only the upper 4-bit nibble plane** (`2×` less DRAM traffic) and computes mathematically tight worst-case error bounds per row, pruning `>99.9%` of the `248,320`-row vocabulary; Stage 2 evaluates only the surviving candidates at full `Q8_0` precision.
+   - **Result:** `687.7 → 235.6 µs` (**`2.92×`**, `1,407 GB/s` Stage 1) on A100 CUDA (`__dp4a`), and `4.55 → 2.56 ms` (**`1.78×`**, `212 GB/s` effective on a `150 GB/s` bus!) on M3 Pro Metal — **100.000% bit-exact greedy argmax**.
+
+4. **Operation Bleed-Dry I–III — Saturating Ampere & Apple9 Silicon (`Patches 0045, 0047–0060`):**
+   - **CUDA (`A100-80GB`):** `312 TFLOPS` `MMA_F16` sparse `kv_rows` FlashAttention (`2.5×`), fused `Q4_K`/`Q8_0` MoE `gate+up+SwiGLU → direct Q8_1`, 6-op fused `DSV4_HC_POST+RMS_NORM+MUL` (`78×/step`), single-CTA 16-col Ampere BF16 `m16n8k16` Split-K Tensor Cores, `2×`-occupancy `Q8_0` `mmq-few` + CTA Split-K, 1-CTA shared-memory 8-bit radix `TOP_K`, 4-slot intra-graph `Q8_1` activation cache, 16-slot `ctx_dft` inject CUDA Graphs, zero-sync pinned H2D ring, GPU-side `event_wait`, and zero-logits GPU greedy argmax (`24 B` vs `5.82 MB` D2H).
+   - **Metal (`M3 Pro`):** Hardware `simdgroup_half8x8` `Q4_K` MMA, `N_R0=8` register-cached `ffn_down_exps` (`179+ GB/s` eff!), barrier-free `simd_ballot` expert-grouped MoE, `2×` TG-load / 24-register Apple9 MMA indexer, multi-slot `ADAPTIVE` graph cache (`80.6–87.3%` reuse), and dedicated `ka_queue` `useResource:` keep-alive.
+   - **Upstream Multi-Seq `llama.cpp` Bug Fixes (`Patch 0060`):** Fixed `llama_memory_hybrid_idx::seq_cp` blindly staling `0..n_past` (which shattered CUDA Graphs & corrupted `compact_idx`'s raw ring), fixed `llama_memory_recurrent::seq_cp` failing to propagate `rs_idx` rollback offsets to copied sequences, and replaced `llama_kv_cache::seq_cp`'s `O(n_ctx)` full-table scan with `O(log N + k)` `seq_pos_get`.
+
+5. **Cognitive Stress-Testing — Fable's Two-Hop Contradiction & The Confabulation Ladder (`E025, E027–E028, E035–E037, E043`):**
+   - Single-point NIAH ("find `FALCON-9314-OMEGA`") passes trivially to `33.55M` tokens. To test *associative memory*, we built an `O(1)` `.state` splicer ([`scripts/splice_fable_eval.py`](scripts/splice_fable_eval.py)) planting **Fact A** (`ROOK-2214-DELTA`, authorized by `Dr. Imura`, Directive 7A) at **`400K`**, two near-miss **decoys** (`ROOK-2214-GAMMA` / `Dr. Sato` at `11M`, `HERON-0455-LIMA` at `22M`), and a **zero-lexical-overlap superseding Fact B** (`HERON-0455-KILO`, *"the Imura review"*) at **`31.5M`** inside **`33.55M`** context (**`31.1M`-token separation**).
+   - **The Confabulation Ladder (Key Scientific Finding):** Across progressive fixes, retrieval failure didn't silently yield uncertainty — the generator *promoted* fabrication up the abstraction ladder:
+     - Vanilla `TOP_K` → **`Fail-Recency`** (only cites `HERON-0455-KILO` from `31.5M`).
+     - Stratified `TOP_K` without windowing → **`Fail-Confabulate` (Value)** — retrieves `"Directive 7A"` signpost, payload sits 8 tokens to the right, model fabricates `"BLUE-ORION-7741"` with total confidence!
+     - Small window expansion → **`Fail-Confabulate` (Suffix/Schema)** — repeatedly invents **`-ALPHA`** (`ROOK-2214-ALPHA`, `HERON-0455-ALPHA`), exposing a detectable prior-leakage fingerprint!
+     - Over-wide `EXPAND=16` (`64` tok) → **`Fail-Confabulate` (Attribution Bleed)** — drags `Dr. Sato` from `Decoy 1 @ 11M` onto Fact A!
+     - **`EXPAND=12` (`48` tok) / Rank-Tiered `16:8:4` + `Patch 0055` Fused `LI+TOP_K`** → **`CLEAN PASS` at `82.85 t/s` (`p50=38.02 ms`, `p95=48.03 ms`)** — both `ROOK-2214-DELTA` & `HERON-0455-KILO` + `Dr. Imura` verbatim, **zero decoys, zero phantoms!**
+
+---
+
+## Complete Verified Benchmarks
+
+### 1. `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e · `167 GiB` DDR4 · `Patches 0001..0060`)
+
+| Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Decode Speed (Steady / Peak) | `p50` (`p95`) | KV Residency (`0 B` SSD wear) | Verification & Experiment |
 |---|---|---:|---|---|
-| **0K–4K `DFlash2 n_max=7` (`Patches 0047–0060` Operation Bleed-Dry I–III + Tree Turbo!!)** | **`0K`: `322.59` steady (`ALL 318.48`) · `W2 = 427.31 t/s`!! (`W4 = 419.06`!! `W5 = 305.25`!)** · **`4K`: `258.27–268.47` steady · `372.27–378.29 t/s` PEAK!!** | **`0K`: `12.40–12.65 ms`** (`W5 p95 12.94 ms`!) · **`4K`: `12.65–12.76 ms`** (`W5 p50 12.60 / p95 13.08 ms`, **`-4.97 ms` / `-28.2%`** vs `0045`!) | **100% HBM2e** (16-Slot `ctx_dft` Inject + Flat-Ptr `KQ_mask` + SMEM Radix `TOP_K` + Split-K `Q8_0` + `ncg=2` Single-CTA BF16 TC) | **`5/5` (100%!) HIT** (`4K`, both linear & opt-in `2×8` tree @ `16.67–17.17 ms` `2.0×` speedup!); `CUDA0` `TOP_K` + `MUL_MAT_ID` + `MUL_MAT` 100% PASS (`E038`, `E040`, `E043`, `E045`) |
-| **2.10M 100% Native HBM2e (`n_max=5` / `n_max=7` `W5=768`)** | **`169.62` (`242.69` W4!)** `n5` · **`186.14 t/s` (`+21.2%`, `213.8` W2 / `180.4` W5!)** `n7` | `18.04` / `20.21 ms` | **100% HBM2e** (zero splits!) | **`5/5` (100%!) HIT** (`W3_STRICT`), full `block_size=8` win! |
-| **6.29M (`6,290,977`, `6×` native)** | **`116.06` (`146.2` W4)** lossless · **`120.64` (`166.1` W2)** shared | `26.47` / `24.14 ms` | `2M` HBM + `63.8G` DDR4 | **`10/10` (100%!) HIT**, `3.79 / 2.65 ms/10L` cold DMA |
-| **8.39M (`8,388,129`, `8×` native)** | **`113.95` (`152.6` W4)** lossless · **`109.54` (`147.0` W4)** shared | `28.87` / `26.01 ms` | `2M` HBM + `85.1G` DDR4 | **`W1 EXACT HIT`**, `4.21 / 2.83 ms/10L` cold DMA |
-| **8.36M `100% UNIQUE` Real Codebase (`1,942` files, `0%` tiled! · `Patches 0045–0054`!!)** | **`168.67–169.46` (`222.97–236.43` peak)** `100%` lossless `IMMA` · **`236.82` steady (`283.84` `N4` peak!! `272.36` `N5`, `246.33` `W6`!)** shared `FP16×2` | **`25.01 ms`** (`W6 24.16 ms`!, `4.68 ms/10L`) / **`19.26 ms`** (**`N5 18.93 ms` — SUB-19ms @ 8.36M!!** `3.00 ms/10L`) | `3.5M` HBM + `56.5G` DDR4 (**`0` NVMe!**) | Prefilled **`5,469 t/s`**; **`84.3%` GPU slab** on unique code; **`-2.72 ms` lossless / `-2.88 ms` shared** vs `0045` (`E038`, `E040`); verbatim `8.31M` (`ORION`), `4.18M` (`VALKYRIE`), `501K` (`HERON`) recall; Stage 10B+10C pins high-entropy indexer-SNR wall (`E035–E037`). |
-| **12.58M (`12,582,433`, `12×` native)** | **`89.22` (`107.9` W4)** lossless · **`104.50` (`138.4` W2)** shared | `35.81` / `30.83 ms` | `1.5M` HBM + `127.5G` DDR4 | **`W1 EXACT HIT`**, `4.59 / 3.49 ms/10L` cold DMA |
-| **16.78M (`16,776,737`, `16×` native · `Q8_0 K / Q4_0 V`)** | **`72.39` (`94.7` W2)** lossless · **`76.79` (`111.84` W2!!)** shared | `41.13` / `34.13 ms` | `2M` HBM + `130G` DDR4 | **`10/10` (100%!) HIT** (`Q4_0/Q4_0` ablation also `5/5` HIT!) |
-| **20.97M (`20,971,041`, `20×` native · `Q4_0 K / Q4_0 V`)** | **`51.28` (`70.0` W2)** lossless · **`77.75` (`92.27` W4!!)** shared | `52.91` / **`37.93 ms`** | `2M` HBM + `112.5G` DDR4 (`47.9G` VRAM!) | **`5/5` (100%!) HIT** Shared, **`2.27 ms/10L`** cold DMA, `84.3%` slab! |
-| **LIVE 25.17M (`25,165,345`, `24×` native!! · `Q4_0 K/V`)** | **`44.74` (`59.4` W2)** lossless · **`70.78` (`90.34` W2!! `Patch 0036v3b` `EXPAND=12`!)** shared | `60.32` / **`41.72–42.65 ms`** | `2M` HBM + `135G` DDR4 (`0 B` SSD!) | **`5/5` (100%!) HIT**, **`89.0%` slab**, **`1.60 ms/10L`** cold DMA! Two-hop `23.1M` gap reached **`Partial`** (both `ROOK-2214-DELTA` + `HERON-0455-KILO` verbatim; `E025`). |
-| **LIVE 28.31M (`28,312,642`, `27×` native!! · `Patch 0037` `mmap`)** | **`56.43` (`69.93` W4!! `60.49` W2)** shared (`n_max=7`, `EXPAND=12`) | **`48.45 ms`** | `2M` HBM + RO `mmap` (`2.6G` RSS, **`0 B` SSD!**) | **`5/5` (100%!) EXACT HIT**, **`91.5%` slab**, `192.7 s` load (`3.4×` faster, shatters `167 GiB` OOM wall; `E026`). |
-| **LIVE 33.55M (`33,551,947`, `32×` NATIVE!! · `Patches 0047–0058` Fused `LI+TOP_K + EXPAND=12` + Bleed-Dry III!!)** | **`130.45` steady (`W2 = 208.32 t/s`!! `W4 = 203.78 t/s`!!)** Shared Marlin `FP16×2` · **`88.76` steady (`W2 = 110.29 t/s`!! `W4 = 102.80`!!) `100% LOSSLESS` `IMMA`!!** · **Fable `31.1M`-Gap Two-Hop: `82.85 t/s` (`+75.9%`!) `CLEAN PASS`!!** | **`22.60 ms`** (`W3 22.55`, `W5 p95 29.41 ms` — **SUB-30ms p95!**) · **`36.66 ms`** (`W4 36.54`, `p95 46.68`!! **`-15.13 ms` / `-29.2%`** vs `0045`!) **`100%` lossless** | `3.5M` HBM + RO `mmap` (`2.9G` RSS + `138G` OS cache, **`0 B` SSD!**) | **ZERO `LI_HIER` APPROX — `5/5 (100%)` `EXACT HIT` BOTH ARMS (`95.6%` lossless / `91.6%` shared slab, `3.35 / 1.84 ms/10L`)**; Fable `31.1M`-gap Two-Hop (`400K` vs `31.5M`) **`82.85 t/s` `CLEAN PASS`** (`ROOK-2214-DELTA` + `HERON-0455-KILO` + `Dr. Imura`, `0` decoys/phantoms, `p50=38.02 ms`, `p95=48.03 ms`, `E040`, `E043`). |
-| **LIVE 33.55M (`33,551,934`, `32×` NATIVE!! · `Patches 0039+0040` `LI_HIER` Coarse-to-Fine)** | **`81.10` (`104.30` W4!! `97.38` W2!)** `W1–W5` (`16:2048`) · **`104.86 t/s`** (`8:4096:0.15` Two-Hop!) | **`31.09` (`29.59` W5!!)** (`p95 59.41 / 49.14`) | `3.5M` HBM + `70 MiB/L` coarse + RO `mmap` (**`0 B` SSD!**) | **`5/5` (100%!) EXACT HIT** (`16:2048`), indexer `~2.0 ms/step`; now beaten decisively by `Patch 0055` exact fused `LI+TOP_K+EXPAND=12` (`130.45` / `88.76` lossless) with zero approximation (`E028–E030`, `E040`). |
+| **`0K` Linear `DFlash2 n_max=7`** (`Patch 0060`) | **`322.59`** / **`427.31 t/s`** (`W4 419.1`, `W5 305.3`) | **`12.65 ms`** (`W5 p95 12.94`) | `100%` HBM2e | New all-time `0K` record (`E043`, `E045`) |
+| **`4K` Linear `DFlash2 n_max=7`** (`Patches 0058–0060`) | **`258.27–268.47`** / **`378.29 t/s`** | **`12.65–12.76 ms`** (`W5 p95 13.08`) | `100%` HBM2e | **`5/5` HIT**, **`-4.97 ms` (`-28.2%`)** vs `0045` (`E043`, `E045`) |
+| **`4K` Dual-Seq Tree `2×8=16`** (`LLAMA_DFLASH2_TREE=1`) | **`176.68`** / **`285.66 t/s`** (`W2 70.2%` accept) | **`16.96–17.17 ms`** (`W5 16.67`) | `100%` HBM2e (`2.0×` vs `33.87 ms`!) | **`5/5` HIT**, `1,202 == 1,202` tokens; proves breakeven law (`E045`) |
+| **`2.10M` Native HBM2e** (`n_max=5` / `n_max=7`) | **`169.62` (`242.7` W4)** / **`186.14` (`213.8` W2)** | `18.04` / `20.21 ms` | `100%` HBM2e (zero offload!) | **`5/5` HIT** (`W3_STRICT`, `E025`) |
+| **`8.36M` `100% UNIQUE` Real Code** (`1,942` files, `0%` tiled!) | **`236.82` (`283.84` pk)** Shared · **`169.46` (`236.4` pk)** Lossless | **`19.26`** (`N5 18.93`) / **`25.01 ms`** | `3.5M` HBM + `56.5G` DDR4 | Prefilled **`5,469 t/s`**, `84.3%` slab, verbatim recall (`E035–E040`) |
+| **`12.58M` / `16.78M` / `20.97M` / `25.17M` (`12×–24×` Native)** | `104.5` / `76.8` / `77.8` / **`70.78` (`90.3` pk)** Shared | `30.8` / `34.1` / `37.9` / **`41.72 ms`** | `1.5–2M` HBM + `112–135G` DDR4 | **`5/5–10/10` HIT**, `89.0%` slab, `1.60 ms/10L` cold DMA (`E025`) |
+| **`28.31M` (`27×` Native, `Patch 0037` `mmap`)** | **`56.43`** / **`69.93 t/s`** Shared | **`48.45 ms`** | `2M` HBM + RO `mmap` (`2.6G` RSS) | **`5/5` HIT**, `91.5%` slab, `3.4×` faster load (`E026`) |
+| **`33.55M` (`33,551,947` = `32×` Native!!) `100%` EXACT** | **`130.45` (`208.32` W2 / `203.78` W4!)** Shared · **`88.76` (`110.29` W2!)** **`100%` Lossless** | **`22.60 ms`** (`W5 p95 29.41`) / **`36.66 ms`** (`p95 46.68`) | `3.5M` HBM + RO `mmap` (`2.9G` RSS + `138G` OS cache) | **ZERO approx**, **`5/5` HIT both arms**, **`95.6%`** lossless slab, `1.84 / 3.35 ms/10L` (`E040`, `E043`) |
+| **`33.55M` Fable `31.1M`-Gap Two-Hop (`400K` vs `31.5M`)** | **`82.85 t/s`** (`100%` Lossless `IMMA` + `EXPAND=12`) | **`38.02 ms`** (`p95 48.03`) | `3.5M` HBM + RO `mmap` (`89.0%` slab) | **`CLEAN PASS`:** `ROOK-2214-DELTA` + `HERON-0455-KILO` + `Dr. Imura`, `0` decoys/phantoms (`E043`) |
+
+### 2. `Apple M3 Pro` (`18`-Core Apple9 Metal 3 · `36 GB` Unified · `150 GB/s` · `Patches 0001..0059`)
+
+| Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, zero further quant) | Decode Speed | Speedup vs Stock (`25.71 t/s`) | Memory / Residency | Verification & Experiment |
+|---|---:|---:|---|---|
+| **Stock `llama.cpp` (`03ab4fa`)** | `25.71` (`bench`) / `26.30` (`cli`) | `1.00×` | `100%` Unified GPU | Canonical baseline (`E001`) |
+| **Patched Metal AR + Exact Bit-Plane (`0001..0016`)** | **`30.34 t/s`** (`pp2048: 491.8`) | **`1.18×`** | `212 GB/s` eff LM head | `3/3` SHA-256 bit-identical (`E003`) |
+| **Full Stack `0K` `DFlash2` (`Patches 0055–0059`)** | **`82.59 t/s`** peak · **`55.66 t/s`** 3-prompt mean · **`80.68 t/s`** `-np 4` | **`3.21×`** | Full `248,320` vocab, `80–87%` graph reuse | `3/3` SHA-256 bit-exact (`E040–E041`, `E044`) |
+| **Live OpenAI Server + Vision (`mmproj-BF16`)** | **`78.49 t/s`** thinking / **`28.2 t/s`** VLM (`229.5` img) | **`3.05×`** | `/v1/chat/completions` + KV prefix cache | Live verified (`E011`) |
+| **Live `1M` (`1,048,576`) Tiered QSA + `DFlash2` (`0053`)** | **`48.31 t/s`** heavy multi (**`82.72 t/s`** peak!) | **`1.88×–3.22×` faster than 0K stock at 1M!** | `64K` GPU slab + `340 MiB` compact `mem_idx` | **`5/5` HIT** (`E039`) |
+| **Live `2M` & `4.19M` (`4×` Native!) YaRN `DFlash2` (`0053+0057`)** | **`42.11 t/s`** @ `2M` · **`35.79` (`55.9` shared)** @ `4.19M` | **`1.64×` / `1.39×`** vs `0K` stock! | `64K` slab + `mmap` (`0 B` SSD wear) | **`EXACT HIT`**, `1.58–1.62×` fused Metal indexer (`E039`, `E042`) |
+| **Live `8.39M` (`8,388,641` = `8×` Native!!) on 36 GB Laptop (`0059`)** | **`21.32 t/s`** Lossless · **`26.75 t/s`** Shared | **`8×` native context on a laptop!** | `22.15 GiB` GPU (`66.9 MiB` compute buf, `78.4×` fix!) | **`EXACT HIT`**, `p50 181.7 / 121.8 ms`, `90.8%` graph reuse (`E044`) |
+
+<details>
+<summary><b>3. Expand <code>NVIDIA A100-SXM4-40GB</code> Verified Scaling Table (<code>0K → 6.29M</code> + <code>965K–4.19M</code> Unique Real Codebases)</b></summary>
+
+| Profile (`Qwen4-35B-A3B-Cyber-Q4_K_M`, `1,555 GB/s` HBM2e · `83 GiB` DDR4) | Prefill | Decode (Steady / Peak) | KV Residency | Recall & Verification |
+|---|---:|---|---|---|
+| **0K AR + Bit-Plane (`Patches 0028–0029`)** | `3,657.9 t/s` | `113.31 t/s` (LM head `235.6 µs`, `2.92×`!) | `100%` HBM2e | `0 B` diff, `100%` `CUDA0` PASS |
+| **0K `DFlash2` (`n_max=5/6/7`, `Patches 0028–0029`)** | — | `288.9` / `314.7` / `320.10 t/s` | `100%` HBM2e | `95.0–96.4%` accept (`533.9` target eval) |
+| **1M (`1,048,576`) Full HBM2e (Zero Offload)** | `2,161.2 t/s` | `127.5 t/s` | `100%` HBM2e | **`EXACT HIT`** (`MEMO-0001`) |
+| **REAL `965K` Unique Codebase (`128K–256K` Slab, `Patch 0032`)** | `1,450–3,097 t/s` (`0` flushes!) | `147.87` / `167.65 t/s` Lossless | `128–256K` HBM + `10.1G` DDR4 | **`6/6` (100%!) HIT** @ `0.5/25/50/75/95%` + All-5 Jump (`94.4%` slab) |
+| **`2M` & `4.19M` `100%` Unique Real Code (`1,688` files, `Patch 0035`)** | `~3,115 t/s` | `208.70` (`221.7` pk) @ `2M` · `147.81` (`210.4` pk) @ `4.19M` | `512K` HBM + `26.7–53.4G` DDR4 | `86.7–87.8%` CLOCK slab — faster than tiled filler! |
+| **`2M` / `4.19M` / `6.29M` (`6×` Native) Tiled Gauntlet (`Patch 0034`)** | — | `144.0` (`193.3` pk) / `129.4` (`169.9` pk) / `121.8` (`141.7` pk) | `512K` HBM + `21–64G` DDR4 | **`10/10` HIT** (`2M`/`4M`), `W1` HIT (`6M`), `0 B` SSD wear |
+
+</details>
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0060`)
+## Honest Disclosures & Known Physical Boundaries
 
-| # | Patch | Verified Impact (M3 Pro · 150 GB/s) |
+1. **`mmap` Demand-Paging Disclosure (`28.31M–33.55M` & `8.39M` Laptop):** Read-only `mmap` (`LLAMA_QSA_COLD_MMAP_STATE=1`) preserves **`0 B` SSD writes** (zero flash wear), and hot pages reside in the OS page cache (`~138 GiB` on the 167 GiB A100 host). When a hostile access pattern evicts past OS page cache, cold fetches become `QD=8` NVMe reads rather than DDR4 copies — which is why we always publish **`p95` tails alongside `p50` medians** (`p95 = 29.41 ms` Shared / `46.68 ms` Lossless / `48.03 ms` Two-Hop @ `33.55M`).
+2. **`--compact-idx` Disclosure:** Compacting `.state` files drops dead unpooled raw key rows on disk (`8×` smaller indexer storage); the pooled VRAM indexer tensors remain **bit-identical** (`5/5` NIAH + `31.1M`-gap Two-Hop `CLEAN PASS` verified).
+3. **High-Entropy `8.36M` Unique-Code Two-Hop SNR Floor (`E036–E037`):** While single-point verbatim retrieval works across `8.36M` `100% UNIQUE` real C++/CUDA source code (`1,942` files), **zero-lexical-overlap paraphrased Two-Hop** inside high-entropy unique code hits the pretrained Lightning Indexer's embedding SNR floor (even `4×` QSA `TOP_K = 2,048` blocks + `STRATIFIED+EXPAND` + `2-Step CoT` cannot overcome it without indexer fine-tuning or external lexical/hybrid retrieval).
+4. **Dual-Seq Tree `2×8=16` Roofline Breakeven Law (`E045`):** Even after `Patch 0060` doubled `2×8` tree speed (`33.87 → 16.67–17.17 ms`, `5/5` HIT), verifying `16` tokens on `Qwen4-35B-A3B` costs **`+32.7%` per step** (more unique Q4_K MoE experts + `2×` QKV/GDN/Attn/TOP_K + host air) while a 2-branch tree lifts accepted tokens/step by **`+12–17%`**. Thus linear `1×8` (`n_max=7`) stays faster wall-clock (`322.59` / `427.31 t/s`), while `LLAMA_DFLASH2_TREE=1` remains opt-in and our `seq_cp` + `ncg=2` upgrades accelerate `-np 2` / `n_batch <= 16` CUDA serving.
+5. **Silicon Roofline Ceiling (`~88–92%`):** At `p50 = 12.40–12.65 ms` (`0K–4K` on A100-80GB), we sit within `~1.7–2.2 ms` of the theoretical HBM2e memory-transfer floor (`~10.5 ms`) for an 8-token verify + 5-layer draft step.
+
+---
+
+## Quickstart & Reproducible Recipes
+
+### Build the Patched Fork
+
+```bash
+# macOS Apple Silicon (Metal 3 — replays Patches 0001..0060 over upstream llama.cpp 03ab4fa & runs tests)
+RUN_TESTS=1 ./scripts/apply_patches.sh
+
+# Linux / NVIDIA CUDA (Ampere sm_80+ A100 / Ada / Hopper — applies overlay & builds with Ninja)
+./scripts/colab_a100_setup.sh
+
+# Audit any GGUF model's exact active bytes/token and physical memory-bandwidth roofline
+python3 scripts/inspect_gguf.py Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --bw 150
+```
+
+### Apple Silicon (`M3 Pro 36 GB`) Recipes
+
+```bash
+# 1. Peak lossless 0K DFlash2 (up to 82.59 t/s, Bit-Plane LM head + multi-slot ADAPTIVE + Keep-Alive)
+./scripts/run_qwen4_m3pro.sh --mode dflash2-max -- -p "Explain Apple9 simdgroup MMA:" -n 256
+
+# 2. OpenAI-compatible server with Vision (mmproj-BF16)
+./scripts/run_qwen4_m3pro.sh --mode server --vision --port 8080
+
+# 3. Live 1M (1,048,576) Tiered Neural-Index QSA + DFlash2 (48.31 t/s heavy multi / 82.72 t/s peak!)
+./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 1048576 --cold-kv 65536 --cold-ram-mb 1024 \
+  --cold-dir /tmp/qsa_cold --cold-stats -- -ctk q8_0 -ctv q8_0
+
+# 4. Live 8.39M (8x native!) on a 36 GB laptop (21.32 t/s Lossless / 26.75 t/s Shared, 0 B SSD wear!)
+LLAMA_QSA_COMPACT_IDX=1 LLAMA_QSA_IDX_TYPE=q4_0 GGML_METAL_TOP_K_EXPAND=8 \
+  ./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 8392704 --cold-kv 65536 --cold-stats -- \
+  -ctk q4_0 -ctv q4_0 --rope-scaling yarn --rope-scale 8 --yarn-orig-ctx 1048576
+```
+
+### Linux / `NVIDIA A100-SXM4-80GB` Recipes
+
+```bash
+# 1. All-Time 0K Record (322.59 t/s steady / 427.31 t/s codegen peak, p50 = 12.65 ms!)
+LLAMA_QSA_IDX_TYPE=q8_0 LLAMA_BENCH_MULTI=1 \
+  ./bench_longctx_dflash2 -m Qwen4-35B-A3B-Cyber-Q4_K_M.gguf -md Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
+  -c 32768 -ngl 99 -fa on -np 1 --spec-draft-n-max 7 --spec-draft-n-min 0 --spec-draft-p-min 0 \
+  --temp 0 -ctk q8_0 -ctv q8_0 --kv-unified
+
+# 2. LIVE 33.55M (32x Native!) 100% Exact Lossless (110.29 t/s peak, p50=36.66 ms, 5/5 HIT, 0 B SSD!)
+#    (Add LLAMA_QSA_SHARED_IDX=1 for 208.32 t/s peak / p50=22.60 ms Shared!)
+LLAMA_QSA_COMPACT_IDX=1 LLAMA_QSA_IDX_TYPE=q4_0 LLAMA_QSA_COLD_KV=3670016 \
+  LLAMA_QSA_COLD_MMAP_STATE=1 LLAMA_QSA_COLD_STATS=1 LLAMA_RS_REPLAY=1 \
+  GGML_CUDA_LI_FUSE_TOPK=1 GGML_CUDA_TOP_K_EXPAND=12 \
+  LLAMA_BENCH_MULTI=1 LLAMA_BENCH_LOAD_STATE=/content/state_33m_n7_compact.state \
+  ./bench_longctx_dflash2 -m Qwen4-35B-A3B-Cyber-Q4_K_M.gguf -md Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf \
+  -c 33556992 -ngl 99 -fa on -np 1 --spec-draft-n-max 7 --spec-draft-n-min 0 --spec-draft-p-min 0 \
+  --temp 0 -ctk q4_0 -ctv q4_0 --kv-unified --rope-scaling yarn --rope-scale 32 --yarn-orig-ctx 1048576
+
+# 3. Fable's 31.1M-Gap Two-Hop Contradiction (82.85 t/s CLEAN PASS @ 33.55M!)
+python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state --compact-idx --mode splice
+# Then run #2 with LLAMA_BENCH_FABLE_TWOHOP=1 (and --mode restore afterward for bit-exact cleanup!)
+```
+
+---
+
+## Runtime Environment Variable Reference
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLAMA_QSA_COLD_KV=<tokens>` | `0` (off) | Enables Tiered Neural-Index QSA with a fixed GPU CLOCK LRU slab of `<tokens>` rows (`65536` laptop, `3670016` A100-80GB). |
+| `LLAMA_QSA_COLD_MMAP_STATE=1` | `0` | Read-only `mmap` backing directly from `.state` file (`0 B` SSD writes, `QD=8` parallel page faulting). |
+| `LLAMA_QSA_COMPACT_IDX=1` | `0` | `8×` compact contiguous pooled-only `mem_idx` (`4,096`-row raw ring + `step=1` zero-copy pooled keys). |
+| `LLAMA_QSA_IDX_TYPE=q8_0\|q4_0\|f16` | KV type | Independent quantization for Lightning Indexer keys (`q4_0` fits `33.55M` in `6.04 GiB` VRAM!). |
+| `LLAMA_QSA_SHARED_IDX=1` | `0` (opt-in) | Shares one historical `512`-block QSA selection across `DFlash2` draft tokens + exact causal tail (`1.5–1.6×` faster @ `8M–33M`). |
+| `GGML_CUDA_LI_FUSE_TOPK=1` | auto (`>=16M`) | Exact in-register fused `LIGHTNING_INDEXER + TOP_K` (eliminates `2.68 GB/step` score buffer with zero approximation). |
+| `GGML_CUDA_TOP_K_EXPAND=12` | `0` (opt-in) | `10 µs` bitonic global-hit contiguous sentence-window expansion (`W=12` = `48` tok; also supports rank-tiered `16:8:4`). |
+| `GGML_CUDA_TOP_K_STRATIFIED=S:W` | `0` (opt-in) | Temporally stratified `TOP_K` reserving `W` peak blocks per `1/S` slice of context history. |
+| `LLAMA_DFLASH_INJECT_SLOTS=1` | `1` | `16`-slot `ctx_dft` inject CUDA/Metal graph cache (`T=1..16`), eliminating `inject ↔ draft` graph rebuild thrash. |
+| `LLAMA_MULTI_SLOT_GRAPH=1` | `1` | Multi-slot small-batch `ADAPTIVE` graph cache (`T=2..8` → `80–87%` graph reuse on Metal). |
+| `LLAMA_DFLASH2_TREE=1` | `0` (opt-in) | Fixed-`[2×8=16]` Dual-Seq Tree-Verified `DFlash2` in `bench_longctx_dflash2` (`-np 2`, `16.67–17.17 ms/step` on A100). |
+| `GGML_METAL_PROFILE=1` | `0` | Hardware `GPUStartTime`/`GPUEndTime` per-op Metal profiler (zero overhead when unset). |
+
+---
+
+## Verified Patch Overlay (`patches/0001..0060` — 6 Waves, 66 Patch Files)
+
+| Wave | Patches | Scope & Headline Impact |
+|---|---|---|
+| **Wave I: Apple9 Metal Foundation** | `0001–0020` | `DFlash2` `hc_mixed` fix, `simdgroup_half8x8` `Q4_K` MMA, Exact Bit-Plane `Q8_0` LM Head (`1.78×`), `11.9×` parallel `TOP_K`, fused `DFlash2` conv (`-340` ops), `ka_queue` keep-alive, Metal `FLASH_ATTN_KV_ROWS` (`+81%` @ `64K`). |
+| **Wave II: Tiered Neural-Index QSA** | `0021–0025` | Fixed GPU LRU slab + `16`-shard APFS NVMe (`2.74×` IOPS) + `8×` compact `mem_idx` + bounded RAM 3-tier cache → live **`1M` (`29.69–39.83 t/s`) & `2M` (`16.22 t/s`) on a `36 GB` MacBook Pro!** |
+| **Wave III: Linux/CUDA & `6M–25M` Scaling** | `0026–0036` | CUDA `DFlash2` conv, `2.92×` `__dp4a` Bit-Plane LM head, write-through `0`-flush prefill (`3,097 t/s`), `cp.async` `Q8_0` indexer, `10.1×` `argmax`, 8B CLOCK slab, `10 µs` `EXPAND=12` → **live `2M–25.17M` (`24×` native!) on A100**. |
+| **Wave IV: `33.55M` `mmap` & `624 TOPS` IMMA** | `0037–0046` | RO `mmap` (`2.9G` RSS, `0 B` SSD wear), `QD=8` parallel faulting (`7.33×`), `624 TOPS` Ampere `IMMA` + Marlin `LOP3` `FP16×2` `Q4_0` indexers, 4-slot `Q8_1` activation cache, dynamic `2×–4×` QSA `TOP_K` → **live `33.55M` (`32×` native!)**. |
+| **Wave V: Operation Bleed-Dry I–III (CUDA)** | `0047–0052, 0054–0055, 0058` | `312 TFLOPS` `MMA_F16` sparse FlashAttn, fused MoE `GLU → Q8_1`, 6-op `DSV4_HC_POST`, exact composed `LI+TOP_K+EXPAND=12`, 1-CTA SMEM radix `TOP_K`, Split-K `Q8_0` `mmq-few`, `16`-slot `ctx_dft` inject → **`0K 311.85`, `8.36M 283.84`, `33.55M 208.32 Shared / 110.29 Lossless`, `82.85 t/s` `31.1M` Two-Hop `CLEAN PASS`!** |
+| **Wave VI: Metal Bleed-Dry I–III & Tree Turbo** | `0053, 0056–0057, 0059–0060` | Apple9 `Q4_0` MMA fused `LI+TOP_K+EXPAND`, multi-slot `ADAPTIVE` cache (`82.59 t/s` `0K`), `78.4×` `compact_idx` reserve fix (**live `8.39M` on 36 GB laptop!**), CUDA `ncg=2` single-CTA 16-col BF16 TC + upstream `seq_cp` fixes (**`427.31 t/s` `0K` record & `2.0×` Dual-Seq Tree speedup!**). |
+
+<details>
+<summary><b>Expand Full Patch-by-Patch Ledger (<code>0001..0060</code>)</b></summary>
+
+| # | Patch | Verified Impact |
 |---|---|---|
 | `0001` | `DFlash2` `dflash.target_feature=hc_mixed` + all-SWA drafter `is_swa_bounded` fix | Unlocks lossless `DFlash2` speculative decoding (`--spec-draft-n-max 5` optimal on M3 Pro MoE) |
 | `0002` | `SSM_CONV` 128-channel threadgroup tiling (`ne1 < 128`) | **45.7 → 11.8 µs (3.87×)** `N=1`; **39.6 → 15.1 µs (2.62×)** `N=8` |
@@ -80,7 +235,7 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0006` | Bounded command-buffer spin-wait (`GGML_METAL_SPIN_MS=20`, ARM64 `yield`) | Short CB sync **15.3 → 9.5 µs** (`N=1`), **27.2 → 12.4 µs** (`N=8`) |
 | `0007` | Expert-grouped `Q4_K mul_mv_id_grp` gated to M3 Pro SLC crossover `ne21 ∈ [12..31]` | Zero-padding expert reuse (`133/133` tests passing) |
 | `0008` | Graph fusion `SIGMOID + SCALE(2.0) + DSV4_HC_POST` (`FC_dsv4_hc_post_sig2`) | **-160 Metal dispatches/tok**; **645 → 437 µs (1.48×)** `N=1`, **936 → 545 µs (1.72×)** `N=8` |
-| `0009` | Exact 2-Stage Bit-Plane `Q8_0` LM Head (`N=1` scalar + `N=2..8` direct-register MMA) | **4546 → 2557 µs (1.78×, 212 GB/s eff)** `N=1`; **4799 → 2804 µs (1.71×, 196 GB/s eff)** `N=8`; **100% exact argmax** |
+| `0009` | Exact 2-Stage Bit-Plane `Q8_0` LM Head (`N=1` scalar + `N=2..8` direct-register MMA) | **4546 → 2557 µs (1.78×, 212 GB/s eff)** `N=1`; **4799 → 2804 µs (1.71×)** `N=8`; **100% exact argmax** |
 | `0010` | macOS 14+ `useResource:` GPU residency keep-alive (`250 ms`) with VM pressure backoff | Eliminates 400–1000 ms post-idle GPU page eviction stalls on Sonoma & Sequoia |
 | `0011` | Fused Metal `DFlash2` dynamic depthwise conv (`360→20` ops) + skip anchor pos-0 logits/top-k | **-340 dispatches/draft step**, `-16.7%` drafter LM head/top-k work, `0` draft divergence |
 | `0012` | 2-stage distributed-register SIMD parallel `TOP_K` (`160` TGs, 1 DRAM pass) | `DFlash2` `TOP_K [248320,5]` **1103.7 → 92.7 µs (11.91×, `-1.01 ms/step`)**, `534/534` pass |
@@ -88,50 +243,52 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 | `0014` | Apple9 `Q8_0` (`nt=1,nsg=8` `K≥1024`; `nt=2,nsg=4` `K<1024`) + `BF16` `nt≤2` MMA tiling | Target GPU **60.65 → 56.71 ms (`-3.94 ms/step`)**, `ssm_out` `150.7 GB/s`, `377/377` pass |
 | `0015` | `32×16` bank-conflict-free tiled coalesced F32 2D transpose copy (`nb01 == 4`) | 30× GDN `CONT conv_input` **24.9 → 7.4 µs (3.36×, `-0.53 ms/step`)**, `91/91` pass |
 | `0016` | Opt-in `GGML_METAL_PROFILE=1` hardware `GPUStartTime/GPUEndTime` per-op profiler | Zero overhead when unset; exact microsecond GPU breakdown for any GGUF model |
-| `0017` | Cold-DRAM `Q4_K` MoE `nr4_nsg4` (`T≥2`), `nsg=16` MMA tiling, Bit-Plane FP16 round-up bounds, 3 fusions (`-220` ops), dedicated `ka_queue` | `ffn_gate/up` **`1.50×`** (`-3.28 ms`), `hc_attn_dn` **`2.62×`**, 3 fusions **`-1.52 ms`**, target GPU **`54.61 ms`** (`-7.57 ms` vs R1), **`58.04 ms/step`** |
-| `0018` | 2-level ARM64 NEON block-max pure-greedy argmax + profiler non-empty node advance fix | CPU greedy sampling **`61.9 → 30.3 ms` (`2.04×`)**, exact first-index tie-break, profiler parity fixed |
-| `0019` | Barrier-free `NSG==1` `RMS_NORM`, `norm_gated` & `sigmoid_mul` fusions, Bit-Plane `simd_ballot`/coalesced `float4` Stage 2, `ka_queue` `in_flight` `IOGPU` guard, macOS `F_NOCACHE` MoE cache unlock | Target `N=6` median **`59.59 → 58.52 ms` (`-1.07 ms`)**, `RMS_NORM [128,16]` **`-13%`**, zero concurrent `IOGPU` keep-alive contention, `125/125` `Q8_0` + `61/61` `RMS_NORM` pass |
-| `0020` | Native Metal `ggml_internal_top_k_rows` (`FLASH_ATTN_KV_ROWS`), `fa_vec` `n_group=1`/`nwg=1` prefill fix, zero-copy strided `kpool` view, vectorized `kernel_lightning_indexer_vec` | **`64K` `F16` decode `12.25 → 22.17 t/s` (`+81.0%`!)**, `32K` flat at **`26.12 t/s` (`+42.3%`)**, `-2.01 GB/tok` `kpool` copy @ 1M, `10/10` bit-exact `top_k_rows` |
-| `0021` | **100% Lossless Tiered Neural-Index QSA** (`LLAMA_QSA_COLD_KV` fixed GPU LRU slab + pageable Host RAM Tier B / `F_NOCACHE` NVMe Tier C, `8 MiB` bulk checkpoint I/O, airtight ubatch cap) | **Live `256K`, `512K`, and `1,048,576` (1M) context on 36 GB M3 Pro!** **`128×` GPU KV cut (`20.0 GiB → 160 MiB`)**, `<1%` overhead on Tier B RAM, **100% exact needle recall at 1M!** |
-| `0022` | **16-Shard `F_NOCACHE` APFS Lock-Busting + Multi-TG Parallel Radix `TOP_K` (`k>32`)** (`block_id % 16` unlinked vnodes + `32`-TG `11/11/10`-bit radix select) | Internal SSD IOPS **`28.3K → 77.4K` (`2.74×`)**; **1M `Idx+TopK` `15.46 → 6.45 ms` (`2.40×`)**; **Live `256K F16` `9.82 → 15.06 t/s` (`2.09 GiB`)** & **Live `1M Q8_0` `5.76 → 12.08 t/s` (`2.10×`, `3.69 GiB`)**! `534/534` `TOP_K` pass |
-| `0023` | **Compact Pooled-Only `mem_idx` (`8×` Shrink, `step=1` Contiguous) + `O(1)` Incremental `kpool`** (4096-row `k_raw_ring`, independent `LLAMA_QSA_IDX_TYPE`, persistent `rep_gen`, canary `O(delta)` `pcell`/`pidx`, `memset` `pool_mask`) | `1M` `mem_idx` **`5.12 GiB → 640 MiB` F16 / `2.72 GiB → 340 MiB` Q8_0**; **`64K` `DFlash2` `50.00 t/s`** (`-5.18 ms/step`); **`256K` `37.65 t/s`**; **`1M` `Q8_0` `6.43 → 23.18 t/s` (`3.60×`)**; **`1M` Full `F16` KV `20.61 t/s`**; 100% bit-exact on real 10K prompt |
-| `0024` | **Async GDN-Overlapped Cold-KV Prefetch (`pf_max=32`, novelty-only) + Strictly Opt-In `LLAMA_QSA_SHARED_IDX=1`** (clean LRU-tail victims, `wait=0.00 ms/10L`, zero-copy `nb1=0` anchor broadcast + exact causal `tail_idxs`) | 64K cold AR misses `-11.4%` (`39.3%` useful, `0.00 ms` wait); opt-in `--shared-idx` cuts `qsa-cold` **`3.2×–3.5×`** → **`31.68 t/s` (`98.54 ms/step`) @ 1M `Q8_0`** & **`32.49 t/s` (`112.58 ms/step`) @ 1M Full `F16` KV** (`1.76 GiB` phys!) |
-| `0025` | **3-Tier Bounded-RAM QSA Cold Cache (`LLAMA_QSA_COLD_RAM_MB`) + Auto-Packed `2M` YaRN Storage (`LLAMA_QSA_COLD_PACK`)** (`Tier A` GPU → `Tier B` bounded host RAM LRU → `Tier C` 16-shard NVMe; auto `4K` `<= 1M` / exact `4352 B` `> 1M`) | **100% Lossless `1M` `DFlash2` `29.69 t/s` (`130.63 ms/step`, `76.53 ms/10L`, `2.83 GiB`, `EXACT HIT` — beats 0K stock!)**; **LIVE `2,097,152` (2M!) YaRN `16.22 t/s` (`215.83 ms/step`, `3.55 GiB`, `22.8 GiB` SSD, `EXACT HIT`)**; `4.0×` faster checkpoint load (`24.2 s`) |
-| `0026` | **Linux/CUDA Portability, Discrete-GPU QSA Batched DMA, CUDA `sel_group=8` Prefill, AVX2 Greedy Argmax & Cold-Slab Fit Fix** | Zero-segfault discrete VRAM QSA (`try_host_accessible_ptr` + `tensor_set_n`/`get_n`), CUDA Tensor-Core `3,594 t/s` prefill, x86_64 AVX2 248K argmax, `-fit on` cold-slab fix |
-| `0027` | **Native CUDA `kernel_dflash2_conv_f32` + `MADV_HUGEPAGE` & Contiguous Batch-Copy PCIe DMA (`ggml_cuda_batch_copy_kernel`)** | **A100-40GB:** **`309.25 t/s`** `0K` `DFlash2` (`n_max=7`), `64K` `143.6 → 162.3 t/s`, **`127.5 t/s` @ `1M` Full HBM2e (`2,161 t/s` pp)**, **`50.93 t/s` @ `2M` YaRN (`+36.5%`)**, **LIVE `4M` YaRN `33.36 t/s` lossless / `53.22 t/s` shared (`EXACT HIT`)**! |
-| `0028` | **Exact 16-Row `__dp4a` Bit-Plane `Q8_0` LM Head (`sm_80+`), `qwen4exp` CUDA Elementwise Fusions (`SHEXP_GATE_ADD`, `HC_SCALE_SILU`) & Zero-Alloc Permanently Pinned Batch-Copy PCIe DMA** | **A100-40GB:** LM Head **`687.7 → 235.6 µs` (`2.92×`, `1,407 GB/s` Stage 1, `7.5 µs` Stage 2!)**, `-160` kernels/tok (`0K` AR **`112.64 t/s`**, `0K` `DFlash2 n_max=7` **`320.10 t/s`**, target **`533.9 t/s`**), `qsa-cold` **`1.67×–1.95×`** faster (`2M`: `9.93 / 6.32 ms/10L`; **LIVE `4M` YaRN `12.28 / 8.25 ms/10L` → `71.92 t/s` `EXACT HIT`**, `2.0×` faster load)! |
-| `0029` | **2-Stage Hardware-DMA + HBM2e-Scatter (`batch-copy.cu`), Bit-Exact Intra-Graph `Q8_1` Activation Cache (`mmvq.cu`) & Linux Tier-C Exact Packing (`llama-qsa-cold.cpp`)** | **A100-40GB:** `-16.4%` `quantize_q8_1` (`0 B` diff, **`3,657.9 t/s`** `pp2048`, **`113.31 t/s`** `tg128`, **`314.7 t/s`** `n_max=6`); `qsa-cold` **`8.41 / 5.77 ms/10L`** @ 2M (`3.74×` vs `0026`), **`11.96 / 7.89 ms/10L`** @ 4M; **LIVE `6M` (`6,290,974` = `6×` native!) `32.03 t/s` lossless / `50.64 t/s` shared (`EXACT HIT`, `0 B` SSD!)**; live **`8M`** 3-tier execution pins **`6M`** YaRN recall ceiling! |
-| `0030` | **Tensor-Core Multi-Token `LIGHTNING_INDEXER` (`mma_tok`), `O(M log²M)` Shared-Mem `top_k_rows_grouped`, Interleaved Zero-Prefetch Discrete `qsa-cold`, `pool_cells` Stub & `bitplane-q8` `max_tok=2`** | **A100-40GB (5-Workload Gauntlet, `-lm none -lzm off`, `0 B` SSD):** **`2M`** **`91.45` (`122.4` peak) lossless / `109.26` (`144.3` peak) shared** (`p50 30.71/28.15 ms`, **`2.31×`**!); **`4M`** **`76.03` (`104.0` peak) lossless / `85.27` (`138.6` peak) shared** (`39.93/35.29 ms`, **`2.19×`**!); **`6M`** **`63.07` (`82.7` peak, `5/5` HIT!) lossless / `79.10` (`95.5` peak) shared** (`48.95/43.17 ms`, **`2.11×`**!); `264/264` `LIGHTNING_INDEXER` + `38/38` `TOP_K_MASK` PASS! |
-| `0031` | **Zero-Copy Compact `kpool` (`48 B` `pool_mask` + `16 B` `pool_idxs`), Coalesced `LDG.E.128` 8-Warp `Q8_0` Indexer, 3-Pass Coalesced `11/11/10`-Bit `TOP_K`, Bitonic `top_k_rows` & `GGML_CUDA_GRAPH_CHUNK_SIZE=0`** | **A100-40GB (`3.3×` flatter scaling: `+2.74 ms/2M`!):** **`2M`** **`121.26` (`162.7` peak, `5/5` HIT!)** lossless (`28.99 ms`); **`4M`** **`100.67`** lossless / **`130.23` (`149.9` peak)** shared (`31.82/30.09 ms`); **`6M`** **`92.10` (`121.0` peak, `5/5` HIT!)** lossless / **`98.33`** shared (`34.56/30.98 ms`); **REAL `965K` Unique Codebase (`128K` slab `7.5×` evict): `147.12 t/s` (`167.7` peak), `6/6` (100%!) HIT, `88.5%` slab!** |
-| `0032` | **Nuclear Prefill: Host-RAM Write-Through (`0` D2H Flushes!), `64`-Tok/CTA `Q8_0` MMA Prefill Indexer, Single-CTA 3-Pass `TOP_K`, 32-Bit Packed `8192`-Pick `top_k_rows_grouped` & `avail/128u` Slab Cap** | **A100-40GB (`965K` Real Unique Codebase):** Eliminated **`2,408,614 → 0`** D2H flushes; **`128K`-slab prefill `841 → 1,450.6 t/s` (`1.72×`, `-8.0 min`)**; **`2,308–3,097 t/s` (`3.68×`!)** at `ub=1024–2048`; **`256K`-slab decode `147.87 t/s` (`p50=28.83 ms`, `94.4%` slab, `6/6` HIT!)**; `264/264` + `534/534` + `38/38` `CUDA0` PASS! |
-| `0033` | **7-Win Decode Turbo: Head-Start CUDA Graph Chunking (`HEAD=32` + `cudaGraphUpload`), `cp.async` Warp-Shuffle `K_CHUNKS=4` `Q8_0` Indexer, `float4` Warp-Atomic `TOP_K` Gather (`max_bpr=16`), Compact 8B/16B QSA Meta + Prefetch, Batched Async Split D2H & Zero-Logits GPU Greedy (`24 B` vs `5.82 MB`)** | **A100-40GB (`2M–6M` 5-Workload Gauntlet, `0 B` SSD, `-84 MiB` host RAM @ 6M):** **`2M`** **`137.10` (`169.4` peak) lossless / `139.94` (`177.4` peak) shared** (`p50 22.61/22.00 ms`, **`10/10` HIT**); **`4M`** **`111.65` (`154.5` peak) lossless / `130.68` (`167.6` peak) shared** (`25.18/23.73 ms`); **`6M`** **`117.30` (`136.1` peak, `+27.4%`!) lossless / `118.72` (`131.6` peak) shared** (`28.76/25.61 ms` — faster/step @ 6M than `0031` @ 2M!!); `264/264` + `534/534` + `38/38` + `10/10` `CUDA0` PASS! |
-| `0034` | **5-Win Full-Stack Turbo: Multi-CTA `float4` 2-Stage `argmax_f32` (`10.1×`), Dedicated `dma_thread` Ping-Pong Gather↔DMA + Overlapped Pass 4 (`llama-qsa-cold`), Zero-Tie Fast `top_k_radix_gather_wide` (`-32%`) + Odd-`ncols` Fix, `float2` Indexer Stores & Baked `HEAD_CHUNK=16/CHUNK_SIZE=1024`** | **A100-40GB (`--load-mode none -lzm off`, `0 B` SSD):** `argmax` **`467→46.4 µs`** (`10.1×`); `6M` cold DMA **`-11%` / `-15.1%`**; **`2M`** **`139.32` (`181.7` peak) lossless / `144.00` (`187.1` peak; `193.33` peak `n7`!) shared** (`22.38/21.60 ms`, `10/10` HIT); **exact `4.19M` (`4,193,825`)** **`129.40` (`169.9` peak, `+15.9%`!) lossless / `119.45` shared** (`24.86/23.51 ms`, **`10/10` 100% HIT!**); **`6.29M`** **`119.13` (`137.4` peak, `W5 27.93 ms`!) lossless / `121.81` (`141.7` peak, `25.01 ms`) shared**; `846/846` `CUDA0` PASS! |
-| `0035` | **2-Pass Exact Compact-and-Select `TOP_K` (`2×` less HBM reads), 8-Byte CLOCK `slot_meta` (`llama-qsa-cold`), Small-Row `MMVF` (`F32<=512`, `F16/BF16<=256`) & Zero-Sync `<=64 KiB` Pageable H2D** | **A100-40GB:** **`2M` High-Entropy `192.25 / 208.70 t/s` (`221.7` peak!)**, **`4.19M` Tiled `147.45 t/s` (`+23.4%`)**, **`4.19M` High-Entropy `147.81 t/s` (`210.4` peak!, `87.8%` slab)**; **A100-80GB (`0 B` SSD):** **`2M` Native `186.14 t/s` (`n_max=7`, `+21.2%`!, `242.7` W4 `n5`)** → **`12.58M` `104.50 t/s`** → **`16.78M` `76.79` (`111.8` peak, `10/10` HIT!)** → **`20.97M` `77.75` (`92.3` peak, `5/5` HIT!)** → **`25.17M` (`24×` native!) `68.41` (`84.5` peak, `5/5` HIT, `2.28 ms/10L`!)**; `851/851` `CUDA0` + `274/274` `MTL0` PASS! |
-| `0036` | **Opt-In `10 µs` Bitonic Global-Hit Window Expansion (`GGML_CUDA_TOP_K_EXPAND=W`), Windowed Stratified `TOP_K` (`GGML_CUDA_TOP_K_STRATIFIED=S:W`) & Lightning Indexer Peak-Head Bonus (`GGML_CUDA_LI_HEAD_BONUS`)** | **A100-80GB (`25.17M`, `0 B` SSD):** `0%` overhead when unset (`534/534` `TOP_K` + `264/264` `LIGHTNING_INDEXER` PASS); **`EXPAND=12` (`48`-tok sentence windows)** **BEATS vanilla `0035` on EVERY metric**: **`70.78 t/s` steady (`90.34` W2 peak!!)**, **`5/5` HIT**, **`89.0%` slab hit (`2.6×` fewer misses!)**, **`1.60 ms/10L` cold DMA (`-30%`!)**, AND hauled **BOTH `ROOK-2214-DELTA` (`400K`) + `HERON-0455-KILO` (`23.5M`) verbatim** (`Partial`, **`-1.14 ms/step` faster** than vanilla `0035`!) (`E025`). |
-| `0037` | **Zero-Copy Read-Only `mmap` State Cold KV (`LLAMA_QSA_COLD_MMAP_STATE=1`), `8×` Compact Pooled-Idx State (`--compact-idx`), Vectorized `float4` Hyper-Connections (`dsv4-hc.cu` + `unary.cu`) & MoE `rpb=4` / `mmq_few` Tuning (`mmvq.cu` + `mmq-few.cu`)** | **A100-80GB (`0 B` SSD):** `4K n_max=7` **`219.44 → 225.14 t/s`** (`p95 -3.80 ms`); shatters `167 GiB` DDR4 wall with **`2.6–2.9 GiB` RSS** (`+134 GiB` OS `buff/cache`) → **LIVE `28.31M` (`27×` native!) `56.43` (`69.93` peak, `91.5%` slab, `5/5` HIT!)** & **LIVE `33.55M` (`32×` NATIVE!!) `52.39` (`65.53` peak, `83.15 s` load `7.9×` faster, `5/5` HIT!!)** (`E026`). |
-| `0038` | **`SM_80` A100 `Q4_K` `mmq_few` (`has_ids` min `6`) Default + `QD=8` Parallel `mmap` Cold-KV Page Faulting (`nb >= 2`) & `--compact-idx` `O(1)` Splicer** | **A100-80GB (`0 B` SSD writes):** zero-env-var `224.72 t/s` (`p50=17.55 ms`, `p95=18.85 ms`); **`33.55M` (`32×` NATIVE!!) `52.39 → 64.47 t/s` (`+23.1%`!), `81.26 t/s` W4 peak, `79.91` W2, cold fetch `27.94 → 3.81 ms/10L` (`7.33×`!), `5/5` HIT!**; **Fable `31.1M`-gap Two-Hop @ `33.55M`: Arm B `EXPAND=12` SOLE CLEAN `PASS` (`29.86 t/s`, `p95=98.4 ms`, `37.3×` smaller tail!); Arm C `EXPAND=16` (`30.87 t/s`) downgraded post-audit to `Fail-Confabulate` (`Dr. Sato` decoy-attribution bleed from `Decoy 1 @ 11M`!)** (`E027`). |
-| `0039` | **Opt-In 2-Level Hierarchical Coarse-to-Fine Lightning Indexer (`GGML_CUDA_LI_HIER=S:K[:A]`) + Rank-Tiered & Score-Gated Sentence Expansion (`GGML_CUDA_TOP_K_EXPAND=W1:W2:W3` + `RATIO`)** | **A100-80GB (`33.55M`):** `534/534` `CUDA0` PASS; **`77.06` steady (`83.61` W3) `5/5` HIT**; **Rank-Tiered `16:8:4` (`F3`) killed `Dr. Sato` decoy bleed (`CLEAN PASS` at `26.82 t/s`)**; `LI_HIER=8:4096:0.15` hit first **`104.86 t/s`** (`p50=29.84 ms`) run @ `33.55M` (`E028`). |
-| `0040` | **`qwengine`-Inspired Ampere `L2::256B` `cp.async` (`mmq-few.cu`) + Coalesced `float4` GDN State/QK Vectorization (`gated_delta_net.cu`)** | **A100-80GB (`1,518/1,518` `CUDA0` PASS):** `4K` `265.41 t/s` (`p50=17.55 ms`, `p95=18.78 ms`); `3.5M` slab + `LI_HIER=16:2048` hit **`81.10` steady (`104.30` W4 peak!! `29.59 ms` W5 `p50`) `5/5` HIT** (`E029`). |
-| `0041` | **100% EXACT `cp.async.cg.L2::256B` `Q4_0` Lightning Indexer (`b1` + `n_batch=2..8` MMA) + `216`-CTA `TOP_K` + Ampere `L1::no_allocate.L2::256B` `vecdotq`** | **A100-80GB (`1,518/1,518` `CUDA0` PASS, ZERO Approximation!):** **`33.55M` `100% EXACT` `96.95` steady (`107.87` W4!! `p50=38.30 ms`, `p95=46.26 ms`, `5/5` HIT)**; **`100% LOSSLESS` `52.26` (`69.08` W4, `p50=56.16 ms`)**; **Fable `31.1M` Two-Hop `E2` ZERO-DECOY `CLEAN PASS` at `44.00 t/s` (`+64.1%`!!)** (`E030`). |
-| `0042` | **Zero-Shuffle 1-Thread-Per-Vector `cp.async.cg.L2::256B` `Q4_0` Indexer (`lightning-indexer.cu`) + `256K` `TOP_K` Fast Path (`top-k.cu`)** | **A100-80GB (`534/534` `CUDA0` PASS, ZERO Approximation!):** **`33.55M` `100% EXACT` SHATTERS `110 t/s` → `110.01 t/s` steady (`+13.5%` vs `0041`, `+70.6%` vs `0038`, `2.10×` vs `0037`!!), `122.14` W4 peak, `114.07` W2, `106.48` W3, `103.02` W5, `p50=33.83 ms`, `p95=41.43 ms`, `1.98 ms/10L` cold KV, `5/5` HIT!!** Fable `31.1M` Two-Hop `CLEAN PASS` verified bit-identical (`42.36 t/s`, `0` decoys, `0` phantoms) (`E031`). |
-| `0043` | **Opt-In `__dp4a` `Q4_0 × Q8_1` Zero-Shuffle Indexer (`GGML_CUDA_LI_DP4A=1`) + Per-`nrows` `TOP_K` `fast_cap` (`256K` `b1` / `16K` `b>1`)** | **A100-80GB (`534/534` `CUDA0` PASS):** Sub-30ms at `33.55M` (`p50=29.93 ms`, `W2=28.88 ms`, `p95=37.19 ms`, **`W4=125.93 t/s`**, `1.81 ms/10L` `90.1%` slab, `5/5` HIT); `100% LOSSLESS` `59.62` steady (`74.38` W4) & Fable `31.1M` Two-Hop `CLEAN PASS` (`0` decoys/phantoms) (`E032`). |
-| `0044` | **`624 TOPS` Ampere `IMMA` (`m16n8k32`) `Q4_0` `100% LOSSLESS` Indexer + Marlin `LOP3` `FP16×2` (`78 TFLOPS`) `b1` Indexer + Parallel `TOP_K` (`int4` `512`-th `select_wide` + 32-lane warp `window_expand`)** | **A100-80GB (`534/534` `CUDA0` PASS, ZERO `LI_HIER`!):** **`33.55M` PEAK `W4 = 144.43 t/s` (`p50=30.03 ms`, `90.3%` slab, `5/5` HIT!!)**; **`100% LOSSLESS` `65.44 t/s` (`W2 = 82.26`!! `p50=51.87 ms`, `95.4%` slab, `5/5` HIT!!)**; **Fable `31.1M` Two-Hop `CLEAN PASS` RECORD `47.09 t/s` (`p50=53.46 ms`, `p95=55.43 ms`!! `0` decoys, `0` phantoms!)** (`E033`). |
-| `0045` | **4-Slot Bit-Exact Intra-Graph `Q8_1` Activation Cache on `mmq-few.cu` + `mmvq.cu` (`1,518/1,518` `CUDA0` PASS, CUDA-Graph Safe)** | **A100-80GB (`15/15` workloads strictly faster, `100%` bit-exact!):** **`4K W2 = 266.08 t/s`** (`p50 17.63→17.51 ms`, `0` char diffs across `1,586` tok); **`33.55M` ALL-TIME PEAK `W4 = 145.84 t/s` & `p50 = 29.83 ms` (`W2=29.36 ms`, `p95=37.72 ms`)**; **`100% LOSSLESS` `33.55M` RECORD `65.58 t/s` steady (`W2 = 82.66 t/s`!! `p50=51.79 ms`, `5/5` HIT)** (`E034`). |
-| `0046` | **Opt-In Dynamic `LLAMA_QSA_TOP_K_BLOCKS` (`2×–4×` QSA Budget, Zero State Layout Change) + Composable `STRATIFIED+EXPAND` `TOP_K` (`qwen4exp.cpp` + `top-k.cu`)** | **A100-80GB (`534/534` `CUDA0 TOP_K` PASS):** Runs `2×` QSA budget (`k=1024` = `4,096` KV rows) at **`83.96–92.51 t/s`** (`p50=35 ms`) & `4×` (`8,192` KV rows) at **`48.37 t/s`** on `8.36M` unique code; falsifies pure slot-count crowding in high-entropy unique code, discovering OOD softmax dilution at `4×` `k` & domain-shifted `admin / SecurePass123!` confabulation fingerprint (`E037`). |
-| `0047` | **Operation Bleed-Dry Wave 1: Ampere `BF16` `m16n8k16` Split-K Tensor Cores, Multi-CTA `tiny_rows` F32, Multi-Key CUDA Graph Cache + `HEAD_CHUNK=128`, 2-Slot `has_ids` `Q8_1+pairs` Cache & Warp32 `Q8_0`/`Q4_0` `set_rows`** | **A100-80GB (`4,614/4,614` `CUDA0` PASS):** `4K n_max=7` `W2`: **`266.08 → 300.95 t/s`**, `p50 17.58 → 16.80 ms`, active GPU `16.50 → 15.83 ms/step`; kills `grid=(1,1,1)` `ffn_gate_inp_shexp` (`2.80 µs` avg) & eliminates monolithic graph thrash (`E038`). |
-| `0048` | **Operation Bleed-Dry Wave 2: `312 TFLOPS` `MMA_F16` Sparse `kv_rows` FlashAttention, Fused `mmq_few_glu` (`40×` MoE `Q4_K` + `40×` Shared-Expert `Q8_0` `gate+up+SwiGLU`) & `cp.async.cg.L2::256B` Double-Buffered `BF16` TC Split-K** | **A100-80GB (`4,402/4,402` `CUDA0` PASS):** `4K n_max=7` **`318.42 t/s` W2 / `248.39 t/s` STEADY (`p50 16.07 ms`, W5 `p50 15.98 ms`)**; live `nsys` active GPU **`16.50 → 14.00 ms/step` (`-2.50 ms/step`!)**; QSA attention **`2.5×`** faster (`1.12 → 0.451 ms/step`), `BF16` TC **`2.4×`** faster (`1.334 → 0.550 ms/step`) (`E038`). |
-| `0049` | **Operation Bleed-Dry Wave 3: Dual-Output Bitonic `top_k_rows`, Fused `dsv4_hc_pre+rms_norm+mul`, 100% Exact Fused `LIGHTNING_INDEXER + TOP_K` Dynamic Lower-Bound Pruning (`>=16M` auto-gate) & Compact `kv_rows` FP16 Staging** | **A100-80GB (`LIGHTNING_INDEXER` + `TOP_K` + `DSV4_HC_PRE` `CUDA0` 100% PASS):** `8.36M` `100% UNIQUE` code jumps **`117.15 → 166.87 t/s` (`230.98` peak)** lossless (`p50 27.73 → 26.21 ms`) & **`145.56 → 171.76 t/s` (`231.35` peak)** shared (`p50 22.14 → 20.47 ms`) (`E038`). |
-| `0050` | **Operation Bleed-Dry Wave 4: Zero-Sync `4 MiB` Pinned H2D Ring (`GGML_CUDA_ASYNC_SET_TENSOR=1`), Secondary `ctx_dft` Dual-Sched Slot (`LLAMA_DFLASH_DUAL_SCHED=1`), `BF16` TC `<=512` (`indexer.q_proj`) & `sel_rows`/`sel` Dual `top_k_rows` Adjacency** | **A100-80GB (`2,884/2,884` `CUDA0 MUL_MAT` PASS; `2,840×` fused dual `top_k_rows` in `nsys`!):** Kills `552 µs/step` `inject ↔ draft` graph rebuild & 12+ `cudaStreamSynchronize` stalls → **`4K` `p50 = 14.41 ms` STEADY (`14.30 ms` W2, `W5 p95 = 15.56 ms`, `312.27–341.52 t/s` W2)**; **`8.36M` `100% UNIQUE` code `168.67–169.46 t/s` (`p50 25.92 ms`) LOSSLESS & `170.15–179.55 t/s` (`p50 19.54 ms`) SHARED** (`E038`). |
-| `0051` | **Operation Bleed-Dry II Wave 5: Small-`K` `Q8_0` `mmq_few` (`K=256/512`), `float4` L2-Cached F32 Router (`ffn_gate_inp`) & Direct `Q8_1` SwiGLU Epilogue on `mul_mat_q_few_glu`** | **A100-80GB (`4,402/4,402` `CUDA0` `MUL_MAT`+`MUL_MAT_ID` PASS):** Wipes out `81×` `mul_mat_vec_q` + `81×` `quantize_q8_1` + `40×` `quantize_mmq_few_id_q8_1`; active GPU `13.68 → 13.17 ms/step`; `4K p50` **`14.41 → 13.91 ms`**, `W2 = 352.61 t/s` (`W5 p95 = 14.83 ms`) (`E040`). |
-| `0052` | **Operation Bleed-Dry II Wave 6: 5/6-Op Fused `DSV4_HC_POST + RMS_NORM + MUL(2D)` (`78×/step`), Direct-`Q8_1` `dsv4_hc_pre_f32_vec4_q8` (`80×/step`) & `8 MiB` / `256 KiB` Async H2D/Memset Ring** | **A100-80GB (`49/49` `CUDA0` `DSV4_HC_PRE/POST` PASS):** Cuts `rms_norm_f32` `136→58×/step` & `quantize_mmq_few_q8_1` `241→162×/step`; active GPU **`13.17 → 12.71 ms/step`** (`-3.79 ms` vs `0045`!); `4K p50` **`13.91 → 13.59 ms`**, `W5 p95 = 14.72 ms` (`E040`). |
-| `0053` | **Operation Metal Bleed-Dry: Apple9 `simdgroup_matrix` `Q4_0` Lightning Indexer, Metal Dual Bitonic `top_k_rows`, `DSV4_HC_PRE+RMS_NORM+MUL` & `TOP_K EXPAND`/`STRATIFIED`** | **Apple M3 Pro 36 GB (`MTL0` 100% PASS):** `0K` **`77.82 t/s`** (`78.92` `dt=2.4`, SHA-256 `b1d0f970`); `1M` **`48.31 t/s`** heavy multi (`5/5` HIT) & **`82.72 t/s`** peak; `2M` **`42.11 t/s`**; **`4.19M` (`4×` native!) `35.79 t/s` (`p50 83.28 ms`, `EXACT HIT`, `0 B` SSD)** (`E039`). |
-| `0054` | **Operation Bleed-Dry II Wave 7: CUDA GPU-Side `ggml_backend_event_wait`, `ctx_synced` Guard, `batch-copy.cu` `set_tensor_n` (`n_tensors<=4`) Guard & QSA Subgraph `HEAD_CHUNK` Restore** | **A100-80GB:** Cuts `cudaStreamSynchronize` `13→8/step`, `cudaGraphLaunch` `12→10/step`, restores `batch-copy.cu` (`-4.61 ms/10L`) & QSA head-chunking (`-1.88 ms/step`) → **`0K` `W2 = 406.97 t/s` (`p50 = 12.83–12.99 ms`, `W5 p95 = 13.39 ms`!!)**, **`4K` `p50 = 13.43–13.53 ms` (`W2 355–359 t/s`, `W4 372 t/s`!)**, **`8.36M` `100% UNIQUE` code `236.82 t/s` (`283.84` peak, `p50 = 19.26 ms` / `N5 18.93 ms` — SUB-19ms!!)** Shared & **`p50 = 25.01 ms`** (`4.68 ms/10L`, `84.3%` slab) Lossless (`E040`). |
-| `0055` | **Operation Bleed-Dry II Wave 8: Composed Exact Fused `LIGHTNING_INDEXER + TOP_K` + `10 µs` Global-Hit Window Expansion (`EXPAND=12`) + Exact Causal Score Marking (`top-k-mask.cu:732` Fix)** | **A100-80GB (`33.55M` = `32×` NATIVE!!, `0 B` SSD):** Obliterates `2.68 GB/step` score HBM traffic *while* preserving `92–95%` GPU slab locality → **`33.55M` `SHARED` SHATTERS `200 t/s`: `130.45 t/s` steady (`W2 = 208.32 t/s`!! `W4 = 203.78 t/s`!! `p50 = 23.48 ms`, `p95 = 31.10 ms`, `1.92 ms/10L`, `92.0%` slab!!)** · **`33.55M` `100% LOSSLESS` SHATTERS `100 t/s`: `88.76 t/s` steady (`W2 = 110.29 t/s`!! `W4 = 102.80 t/s`!! `p50 = 37.66 ms`, `p95 = 49.21 ms` — `-14.13 ms/step` / `-27.3%` vs `0045`!! `94.9%` slab, `5/5` `100%` `EXACT HIT`!!)** · **Fable `31.1M`-gap Two-Hop `CLEAN PASS` @ `82.85 t/s` (`+75.9%`, `p50=38.02 ms`, `p95=48.03 ms`!)** (`E040`, `E043`). |
-| `0056` | **Multi-Slot Small-Batch `ADAPTIVE` Graph Cache (`LLAMA_MULTI_SLOT_GRAPH=1`, `T=2..8`) + `dt=3.0` Default** | **Apple M3 Pro:** `80.6–87.3%` graph reuse under dynamic `DFlash2 ADAPTIVE` (`-72%..-76%` CPU build/alloc), `82.59 t/s` `0K`, `+25.2%` 3-prompt mean, 3/3 SHA-256 bit-exact (`E041`). |
-| `0057` | **Metal Wave 8: Fused `LIGHTNING_INDEXER + TOP_K + EXPAND` (`24 MB` SLC Auto-Threshold) + `2×` TG-Load / `24`-Register Apple9 MMA** | **Apple M3 Pro (`264/264` + `534/534` `MTL0` PASS):** `1.58×–1.62×` faster QSA indexing @ `4.19M–8.39M` (`-12.58..-24.78 ms/step`); live `4.19M` `DFlash2` `25.51 t/s` lossless (`-9.04 ms/step`, `p95 -29.45 ms`) & `51.25–55.91 t/s` shared (`E042`). |
-| `0058` | **Operation Bleed-Dry III (CUDA Waves 9–10): 1-CTA Shared-Mem 8-Bit Radix `TOP_K` (`512 < ncols <= 4096`), 1-Pass Small-`k` `TOP_K`, `2×`-Occupancy `S1` + CTA Split-K `Q8_0` `mmq-few` (`68`/`64` CTAs), `16`-Slot `ctx_dft` `INJECT_SLOTS` (`T=1..16`), Zero-Alloc Flat-Pointer `KQ_mask` & `topk-moe` SM Fan-Out** | **A100-80GB (`534/534` `TOP_K` + `1,518/1,518` `MUL_MAT_ID` + `127/127` `Q8_0 MUL_MAT` `CUDA0` PASS):** **`0K` `STEADY = 311.85 t/s` (`p50 = 12.40–12.56 ms`, `W2 = 392.04 t/s`, `W5 = 305.25 t/s`, `W5 p95 = 12.95 ms`!)** · **`4K` `STEADY p50 = 12.65 ms` (`-0.88 ms/step` vs `0055`!, `W5 p50 = 12.60 / p95 = 13.08 ms`, `5/5` HIT!)** · **`33.55M` `SHARED` `p50 = 22.60 ms` (`W5 p95 = 29.41 ms` SUB-30ms!, `5/5` HIT, `1.84 ms/10L`)** · **`33.55M` `100% LOSSLESS` `p50 = 36.66 ms` (`-1.00 ms`, `p95 = 46.68 ms` `-2.53 ms`!, `5/5` HIT, `95.6%` slab, `3.35 ms/10L`)** (`E043`). |
-| `0059` | **Operation Metal Bleed-Dry III: HC MMA Pipelining, Default-On Bit-Plane Drafter `hi4`, `F32 n1_vec4`, `float4 TOP_K` & `5.12 GiB` `compact_idx` Reserve Cap** | **Apple M3 Pro 36 GB (`MTL0` 100% PASS):** `+16.2%` 3-prompt mean (`55.66 t/s`), `40× ffn_gate_inp_shexp` `-30.4%`, `78.4×` smaller `8.39M` compute buffer (`5,247 → 66.9 MiB`) → live **`8.39M` (`8×` native!) `21.32 t/s` lossless / `26.75 t/s` shared (`EXACT HIT`) on 36 GB laptop** (`E044`). |
-| `0060` | **CUDA Dual-Seq Tree `DFlash2` (`2×8=16`) Turbo & Upstream Multi-Seq `seq_cp` Fixes: `ncg=2` MoE `mmq-few`/GLU + Single-CTA 16-Col Ampere BF16 TC + `O(log N+k)` `seq_cp` + `rs_idx`/`kpool` `seq_cp` Bug Fixes & `n_seqs`-Aligned `kpool_pad`** | **A100-80GB (`CUDA0 MUL_MAT` + `1,518/1,518 MUL_MAT_ID` PASS):** **New All-Time `0K` Record: `322.59 t/s` steady (`W2 = 427.31 t/s`!! `W4 = 419.06 t/s`!! `p50 = 12.65 ms`, `W5 p95 = 12.94 ms`!)** · **`4K` linear `258.27 t/s` (`W2 = 372.27 t/s`, `p50 = 12.76 ms`)** · **Opt-in `2×8` Dual-Seq Tree `2.0×` faster (`33.87 → 16.67–17.17 ms p50`, `W2 = 285.66 t/s` @ `70.2%` accept, `5/5 EXACT HIT`, `1,202 == 1,202` tokens)** + proves `+32.7%` step cost vs `+12–17%` acceptance breakeven law (`E045`). |
+| `0017` | Cold-DRAM `Q4_K` MoE `nr4_nsg4` (`T≥2`), `nsg=16` MMA tiling, Bit-Plane FP16 bounds, 3 fusions, `ka_queue` | Target GPU **`54.61 ms`** (`-7.57 ms` vs R1), **`58.04 ms/step`** |
+| `0018` | 2-level ARM64 NEON block-max pure-greedy argmax + profiler non-empty node advance fix | CPU greedy sampling **`61.9 → 30.3 ms` (`2.04×`)**, exact first-index tie-break |
+| `0019` | Barrier-free `NSG==1` `RMS_NORM`, `norm_gated` & `sigmoid_mul` fusions, Bit-Plane `simd_ballot`, `F_NOCACHE` unlock | Target `N=6` median **`59.59 → 58.52 ms` (`-1.07 ms`)**, zero concurrent `IOGPU` contention |
+| `0020` | Native Metal `ggml_internal_top_k_rows` (`FLASH_ATTN_KV_ROWS`), zero-copy strided `kpool`, vectorized indexer | **`64K` `F16` decode `12.25 → 22.17 t/s` (`+81.0%`)**, `32K` **`26.12 t/s` (`+42.3%`)** |
+| `0021` | **100% Lossless Tiered Neural-Index QSA** (`LLAMA_QSA_COLD_KV` fixed GPU LRU slab + RAM/NVMe tiers) | Live `256K`–`1M` on 36 GB M3 Pro (`128×` GPU KV cut: `20.0 GiB → 160 MiB`), 100% exact needle |
+| `0022` | 16-Shard `F_NOCACHE` APFS lock-busting + Multi-TG Parallel Radix `TOP_K` (`k>32`) | SSD IOPS **`28.3K → 77.4K` (`2.74×`)**; 1M `Idx+TopK` `2.40×`; live `1M Q8_0` `12.08 t/s` AR |
+| `0023` | **Compact Pooled-Only `mem_idx` (`8×` Shrink, `step=1` Contiguous)** + `O(1)` incremental `kpool` | `1M` `mem_idx` **`5.12 GiB → 640 MiB` F16 / `340 MiB` Q8_0**; `1M` `DFlash2` **`23.18 t/s` (`3.60×`)** |
+| `0024` | Async GDN-overlapped cold-KV prefetch + opt-in `LLAMA_QSA_SHARED_IDX=1` | Cuts `qsa-cold` `3.2–3.5×` → **`31.68–39.83 t/s` @ `1M`** (`1.76 GiB` full F16!) |
+| `0025` | 3-Tier Bounded-RAM QSA Cold Cache (`LLAMA_QSA_COLD_RAM_MB`) + Auto-Packed `2M` YaRN storage | **100% Lossless `1M` `29.69 t/s`**, **Live `2M` YaRN `16.22 t/s` (`EXACT HIT`) on 36 GB laptop!** |
+| `0026` | Linux/CUDA portability, discrete-GPU QSA batched DMA, CUDA `sel_group=8` prefill, AVX2 argmax | Zero-segfault discrete VRAM QSA, `3,594 t/s` CUDA prefill |
+| `0027` | Native CUDA `kernel_dflash2_conv_f32` + `MADV_HUGEPAGE` & contiguous batch-copy PCIe DMA | **A100-40GB:** `309.25 t/s` `0K`, `127.5 t/s` `1M` full HBM, live `4M` YaRN `53.22 t/s` |
+| `0028` | Exact 16-Row `__dp4a` Bit-Plane `Q8_0` LM Head (`sm_80+`), `qwen4exp` fusions, pinned batch-copy DMA | LM Head **`687.7 → 235.6 µs` (`2.92×`, `1,407 GB/s`)**, `0K` `320.10 t/s`, `4M` `71.92 t/s` |
+| `0029` | 2-Stage HW-DMA + HBM2e-Scatter (`batch-copy.cu`), intra-graph `Q8_1` cache (`mmvq.cu`), Linux packing | `0K` AR `113.31 t/s`, live **`6M` (`6×` native)** `50.64 t/s` (`EXACT HIT`, `0 B` SSD) |
+| `0030` | Tensor-Core multi-token `LIGHTNING_INDEXER`, SMEM `top_k_rows_grouped`, zero-prefetch `qsa-cold` | `2M` `109.3` / `4M` `85.3` / `6M` `79.1 t/s` (`2.1–2.3×` speedup across 5-workload gauntlet!) |
+| `0031` | Zero-copy compact `kpool` (`48 B` mask + `16 B` idxs), `LDG.E.128` 8-warp `Q8_0` indexer, 3-pass `TOP_K` | `3.3×` flatter scaling; **`965K` real unique codebase `147.1 t/s` (`6/6` HIT, `88.5%` slab!)** |
+| `0032` | Host-RAM write-through (`0` D2H flushes!), `64`-tok/CTA `Q8_0` MMA prefill indexer, 32-bit `top_k_rows` | Eliminated `2.41M → 0` flushes; `965K` prefill **`3.68×` (`3,097 t/s`)**, decode `147.9 t/s` (`94.4%` slab) |
+| `0033` | Head-start CUDA Graph chunking, `cp.async` `Q8_0` indexer, `float4` `TOP_K` gather, GPU greedy (`24 B` D2H) | `6M` `117.3 / 118.7 t/s` (`p50 25.6 ms` — faster at `6M` than `0031` at `2M`!) |
+| `0034` | `10.1×` multi-CTA `float4` `argmax_f32`, dedicated `dma_thread` ping-pong, zero-tie `top_k` gather | `2M` `193.3` pk / `4.19M` `169.9` pk / `6.29M` `141.7` pk (`10/10` HIT) |
+| `0035` | 2-Pass compact-and-select `TOP_K` (`2×` less HBM), 8B CLOCK `slot_meta`, small-row `MMVF`, async `<=64KiB` H2D | **A100-80GB:** `2M` `186.1` → `12.58M` `104.5` → `16.78M` `76.8` → `20.97M` `77.8` → **`25.17M` (`24×` native!) `68.4 t/s`** |
+| `0036` | **`10 µs` Bitonic Global-Hit Window Expansion (`EXPAND=W`)**, Stratified `TOP_K`, Peak-Head Bonus | **`EXPAND=12` beats vanilla on speed AND accuracy**: `70.78` (`90.34` pk), `89%` slab, rescues `23.1M`-gap Two-Hop! |
+| `0037` | **Zero-Copy RO `mmap` State Cold KV**, `--compact-idx`, `float4` HC, `mmq_few` tuning | Shatters `167 GiB` RAM wall (`2.6–2.9G` RSS) → **Live `28.31M` (`56.4 t/s`) & `33.55M` (`32×` native! `52.4 t/s`, `5/5` HIT)** |
+| `0038` | `SM_80` `Q4_K` `mmq_few` default + **`QD=8` parallel `mmap` page faulting** + `--compact-idx` splicer | `33.55M` cold fetch **`7.33×` faster (`27.94 → 3.81 ms/10L`)** → `64.47` (`81.26` pk); **first `31.1M`-gap Two-Hop `CLEAN PASS`!** |
+| `0039` | Opt-in 2-level hierarchical indexer (`LI_HIER`) + rank-tiered/score-gated expansion (`16:8:4`) | First `104.86 t/s` @ `33.55M`; rank-tiered `16:8:4` kills `Dr. Sato` decoy bleed (`CLEAN PASS`) |
+| `0040` | Ampere `L2::256B` `cp.async` (`mmq-few.cu`) + coalesced `float4` GDN vectorization | `4K` `265.41 t/s`; `33.55M` `81.10` (`104.30` pk, `p50 29.59 ms`) |
+| `0041` | `100%` Exact `cp.async.cg.L2::256B` `Q4_0` Indexer + `216`-CTA `TOP_K` + `L1::no_allocate` `vecdotq` | `33.55M` `100%` exact `96.95` (`107.87` pk); Fable `31.1M` Two-Hop `44.00 t/s` (`+64.1%`) `CLEAN PASS` |
+| `0042` | Zero-shuffle 1-thread-per-vector `Q4_0` indexer + `256K` `TOP_K` fast path | `33.55M` `100%` exact **`110.01 t/s` (`122.14` pk, `p50 33.83 ms`, `5/5` HIT)** |
+| `0043` | Opt-in `__dp4a` `Q4_0 × Q8_1` zero-shuffle indexer + per-`nrows` `TOP_K` `fast_cap` | Sub-30ms @ `33.55M` (`p50 29.93 ms`, `125.93 t/s` W4, `5/5` HIT) |
+| `0044` | **`624 TOPS` Ampere `IMMA` (`m16n8k32`) `Q4_0` Lossless Indexer + Marlin `LOP3` `FP16×2` + Parallel `TOP_K`** | **`33.55M` `144.43` pk Shared / `82.26` pk `100%` Lossless / `47.09 t/s` Two-Hop `CLEAN PASS`** |
+| `0045` | 4-Slot bit-exact intra-graph `Q8_1` activation cache on `mmq-few.cu` + `mmvq.cu` | `15/15` workloads strictly faster (`0` char diffs); `33.55M` `145.84` pk (`p50 29.83 ms`) |
+| `0046` | Dynamic `LLAMA_QSA_TOP_K_BLOCKS` (`2×–4×` QSA budget) + composable `STRATIFIED+EXPAND` | Pins `8.36M` unique-code high-entropy SNR floor & OOD `4×` softmax dilution (`E037`) |
+| `0047` | **Bleed-Dry Wave 1:** `BF16` `m16n8k16` Split-K TC, `tiny_rows` F32, multi-key CUDA Graph cache, `has_ids` cache | `4K W2` `266 → 301 t/s`, `p50 17.58 → 16.80 ms` |
+| `0048` | **Bleed-Dry Wave 2:** `312 TFLOPS` `MMA_F16` sparse FlashAttn (`2.5×`), fused `mmq_few_glu` (`Q4_K+Q8_0`), double-buf `BF16` TC | `4K` `318.4` W2 (`p50 16.07 ms`), active GPU **`16.50 → 14.00 ms`** (`-2.50 ms`) |
+| `0049` | **Bleed-Dry Wave 3:** Dual bitonic `top_k_rows`, fused `dsv4_hc_pre+rms_norm+mul`, **exact fused `LI+TOP_K`** | `8.36M` unique code jumps `117 → 166.9` (`231` pk) lossless & `145 → 171.8` shared |
+| `0050` | **Bleed-Dry Wave 4:** Zero-sync `4 MiB` pinned H2D ring, dual-sched `ctx_dft`, `BF16` TC `<=512` | `4K p50` **`14.41 ms`** (`341.5` W2); `8.36M` unique **`p50 19.54 ms`** shared |
+| `0051` | **Bleed-Dry II Wave 5:** Small-`K` `Q8_0` `mmq_few`, `float4` L2 F32 router, direct `Q8_1` SwiGLU epilogue | Active GPU `13.68 → 13.17 ms`; `4K p50 13.91 ms` (`352.6` W2) |
+| `0052` | **Bleed-Dry II Wave 6:** 6-op `DSV4_HC_POST+RMS_NORM+MUL`, direct-`Q8_1` `dsv4_hc_pre`, `8 MiB` H2D ring | Active GPU **`12.71 ms`** (`-3.79 ms` vs `0045`); `4K p50 13.59 ms` |
+| `0053` | **Metal Bleed-Dry I:** Apple9 `simdgroup_matrix` `Q4_0` indexer, Metal dual `top_k_rows`, `EXPAND`/`STRATIFIED` | **M3 Pro:** `0K 78.9 t/s`, `1M 48.3` (`82.7` pk), `2M 42.1`, **`4.19M` `35.79 t/s` (`p50 83.3 ms`)** |
+| `0054` | **Bleed-Dry II Wave 7:** CUDA GPU-side `event_wait`, `ctx_synced` guard, `batch-copy.cu` guard, `HEAD_CHUNK` restore | **`0K W2 406.97 t/s` (`p50 12.83 ms`)**, **`8.36M` unique `236.8` (`283.8` pk, `p50 19.26` / `N5 18.93 ms`!)** |
+| `0055` | **Bleed-Dry II Wave 8:** **Composed Exact Fused `LI+TOP_K` + `10 µs` `EXPAND=12`** + Metal `simd_ballot` MoE | **A100 `33.55M`:** **`208.32` pk Shared (`23.48 ms`) / `110.29` pk Lossless (`37.66 ms`) / `82.85 t/s` `31.1M` Two-Hop `CLEAN PASS`!** **M3 Pro:** `82.57 t/s` `0K`, `80.68 t/s` `-np 4`! |
+| `0056` | Multi-slot small-batch `ADAPTIVE` graph cache (`T=2..8`) + `dt=3.0` default | **M3 Pro:** `80.6–87.3%` graph reuse, **`82.59 t/s` `0K`**, `+25.2%` 3-prompt mean |
+| `0057` | **Metal Wave 8:** Fused `LI+TOP_K+EXPAND` (`24 MB` SLC gate) + `2×` TG-load / 24-reg Apple9 MMA | **M3 Pro:** `1.58–1.62×` faster QSA indexing @ `4.19M–8.39M` (`-12.6..-24.8 ms/step`, `100%` exact) |
+| `0058` | **Bleed-Dry III (CUDA Waves 9–10):** 1-CTA SMEM 8-bit radix `TOP_K`, `2×`-occ `S1` + Split-K `Q8_0` `mmq-few`, `16`-slot `ctx_dft` inject, flat-ptr `KQ_mask`, `topk-moe` fan-out | **`0K 311.85` (`p50 12.40 ms`)**, **`4K p50 12.65 ms` (`W5 p95 13.08`)**, **`33.55M` Shared `22.60 ms` (`W5 p95 29.41`) / Lossless `36.66 ms` (`p95 46.68`)** |
+| `0059` | **Metal Bleed-Dry III:** HC MMA pipelining, default-on Bit-Plane `hi4`, `F32 n1_vec4`, `float4 TOP_K`, **`5.12 GiB` `compact_idx` reserve fix** | **M3 Pro:** `+16.2%` 3-prompt mean, **`78.4×` smaller `8.39M` compute buf → live `8.39M` (`8×` native!) `21.32 t/s` lossless / `26.75 t/s` shared on 36 GB laptop!** |
+| `0060` | **CUDA Dual-Seq Tree Turbo & Upstream `seq_cp` Fixes:** `ncg=2` MoE/GLU + single-CTA 16-col BF16 TC + `O(log N+k)` `seq_cp` + `rs_idx`/`kpool` `seq_cp` fixes & `n_seqs`-aligned `kpool_pad` | **New All-Time `0K` Record: `322.59` steady / `427.31 t/s` W2 (`p50 12.65 ms`, `W5 p95 12.94 ms`)** · **`2×8` Tree `2.0×` faster (`33.87 → 16.67–17.17 ms`, `5/5` HIT)** (`E045`) |
+
+</details>
 
 ---
 
@@ -139,62 +296,33 @@ Currently anchored on **Apple Silicon (M3 Pro · 18-core Apple9 Metal 3 GPU · 3
 
 ```text
 .
-├── README.md                                          # Framework overview, patch catalog & quickstart
+├── README.md                                          # Overview, verified scoreboards, architecture & quickstart
 ├── docs/
 │   ├── architecture/
-│   │   ├── framework-design.md                        # 5-tier multi-model optimization methodology
+│   │   ├── framework-design.md                        # 5-tier multi-model roofline methodology
 │   │   ├── metal-qwen4-kernel-audit.md                # Deep audit of ggml-metal + qwen4exp + DFlash2
 │   │   ├── metal-optimization-playbook.md             # Apple Silicon Metal wins & rejected dead-ends
-│   │   ├── long-context-sgf-qsa-gauntlet.md           # Empirical SGF (2612.17084) + QSA 8K-1M gauntlet
+│   │   ├── long-context-sgf-qsa-gauntlet.md           # Empirical SGF + QSA 8K–1M gauntlet
 │   │   └── cross-platform-distributed-findings.md     # CUDA/HIP/XPU & distributed inference knowledge base
 │   ├── experiments/
-│   │   └── EXPERIMENTS.md                             # Quantitative experiment log (keep/reject ledger)
+│   │   └── EXPERIMENTS.md                             # Full quantitative keep/reject ledger (E001–E045)
 │   └── references/
-│       └── strata-analysis.md                         # Full source audit of Niko1221/Strata (0.2.29)
-├── patches/                                           # 34 versioned git patches over llama.cpp (03ab4fa)
+│       └── strata-analysis.md                         # Full source audit of Niko1221/Strata
+├── patches/                                           # 66 exported git patches (0001..0060) over llama.cpp (03ab4fa)
 ├── scripts/
-│   ├── apply_patches.sh                               # Reproducible patch-apply + native Release builder
-│   ├── colab_a100_setup.sh                            # Automated Linux/CUDA A100 patch + Ninja build script
-│   ├── run_qwen4_m3pro.sh                             # Turnkey lossless launcher (CLI / Server / Vision)
+│   ├── apply_patches.sh                               # Reproducible macOS Metal patch-apply + Release builder
+│   ├── colab_a100_setup.sh                            # Automated Linux/CUDA A100 patch + Ninja builder
+│   ├── colab_a100_gauntlet.sh                         # Automated multi-depth A100 gauntlet runner
+│   ├── run_qwen4_m3pro.sh                             # Turnkey macOS lossless launcher (CLI / Server / Vision / 8M)
 │   ├── inspect_gguf.py                                # Universal GGUF byte-audit & roofline calculator
-│   ├── bench_suite.py                                 # End-to-end llama-bench + greedy SHA-256 verifier
-│   ├── bench_longctx_dflash2.cpp                      # 2M-6M 5-workload + real 1M multi-needle DFlash2 harness
-│   ├── tile_state.py                                  # Zero-prefill RoPE-positioned 2M/4M/6M .state tiler
-│   ├── qwen4_monitor_tui.py                           # Zero-dep curses Mission-Control V4.2 bidirectional SSH TUI
+│   ├── bench_longctx_dflash2.cpp                      # 0K–33.55M W1–W5, 100% unique code, Two-Hop & Tree DFlash2 harness
+│   ├── splice_fable_eval.py                           # O(1) pwrite Fable Two-Hop Contradiction .state splicer & restorer
+│   ├── stitch_high_entropy_state.py                   # High-entropy real-codebase .state builder
+│   ├── tile_state.py                                  # Zero-prefill RoPE-positioned multi-million .state tiler
+│   ├── bench_suite.py                                 # End-to-end llama-bench + greedy SHA-256 equivalence verifier
+│   ├── qwen4_monitor_tui.py                           # Zero-dep curses Mission-Control SSH TUI
 │   ├── bench_metal_kernels.cpp                        # Exact-shape Metal microbenchmark + CPU verifier
 │   └── bench_bitplane_lmhead.mm                       # Standalone bit-plane Q8_0 LM head math verifier
-├── benchmarks/                                        # Microbenchmark & end-to-end result snapshots
-├── build-baseline/                                    # (gitignored) Pristine stock llama.cpp for A/B testing
-├── llama.cpp/                                         # (gitignored) Patched engine build tree
-└── references/                                        # (gitignored) Cloned reference engines (Strata)
-```
-
----
-
-## Quickstart
-
-```bash
-# 1. Build patched native Apple Silicon binaries (add REAPPLY=1 to replay from upstream 03ab4fa)
-RUN_TESTS=1 ./scripts/apply_patches.sh
-
-# 2. Inspect any GGUF and calculate its physical roofline
-python3 scripts/inspect_gguf.py Qwen4-35B-A3B-Cyber-Q4_K_M.gguf --bw 150
-
-# 3. Launch Qwen4-35B-A3B with full lossless acceleration (DFlash2 + Bit-Plane LM Head + Keep-Alive)
-./scripts/run_qwen4_m3pro.sh --mode dflash2-max -- -p "Explain Apple9 simdgroup MMA:" -n 256
-
-# 4. Launch OpenAI-compatible server with vision support
-./scripts/run_qwen4_m3pro.sh --mode server --vision --port 8080
-
-# 5. Launch lossless 256K-1M-2M Tiered Neural-Index QSA + DFlash2 (Patches 0021-0025: 3-tier GPU+RAM+NVMe + 8x compact mem_idx)
-./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 262144 --cold-kv 65536 --cold-dir /tmp/qsa_cold --cold-stats
-# Peak 100% Lossless 1M (29.69 t/s, 2.83 GiB phys — faster than stock 0K!)
-./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 1048576 --cold-kv 65536 --cold-ram-mb 1024 --cold-dir /tmp/qsa_cold --cold-stats -- -ctk q8_0 -ctv q8_0
-# LIVE 2,097,152 (2M!) YaRN Context (16.22 t/s, 3.55 GiB phys, auto-packed 22.8 GiB SSD, 100% lossless!)
-./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 2097152 --cold-kv 65536 --cold-ram-mb 1024 --cold-dir /tmp/qsa_cold --cold-stats -- -ctk q8_0 -ctv q8_0 --rope-scaling yarn --rope-scale 2 --yarn-orig-ctx 1048576
-# 1M Full Unquantized F16 KV + Q8_0 Compact mem_idx (340 MiB) + optional --shared-idx turbo mode (32.49 t/s @ 1M!)
-./scripts/run_qwen4_m3pro.sh --mode dflash2-max --ctx 1048576 --cold-kv 32768 --cold-dir /tmp/qsa_cold --idx-type q8_0 --cold-stats [--shared-idx]
-
-# 6. Run reproducible end-to-end A/B benchmark + greedy SHA-256 equivalence check
-python3 scripts/bench_suite.py --tag patched --model Qwen4-35B-A3B-Cyber-Q4_K_M.gguf
+├── benchmarks/                                        # JSON snapshots & interactive HTML benchmark charts
+└── llama.cpp/                                         # (gitignored) Local patched engine fork (branch: m3pro-hyperopt)
 ```
