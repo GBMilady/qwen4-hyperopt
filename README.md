@@ -4,7 +4,7 @@
 
 # Qwen4 Hyperopt — Extreme-Context & Roofline-Saturated `llama.cpp` Fork
 
-> **62 patches (`69` commits over upstream `llama.cpp` `03ab4fa`) · Zero further weight quantization · Zero SSD wear · Verbatim primary logs in [`benchmarks/logs/`](benchmarks/logs/)**
+> **63 patches (`70` commits over upstream `llama.cpp` `03ab4fa`) · Zero further weight quantization · Zero SSD wear · Verbatim primary logs in [`benchmarks/logs/`](benchmarks/logs/)**
 >
 > **Single `NVIDIA A100-SXM4-80GB` (2020):** `427.31 t/s` peak (`322.59 t/s` steady) @ `0K` · `283.84 t/s` peak @ `8.36M` `100% UNIQUE` real code · **`208.32 t/s` peak Shared / `110.29 t/s` peak `100%` Lossless at `33,551,947` tokens (`32×` native 1M context!)** · **`82.85 t/s` `31.1M`-gap Two-Hop Contradiction `CLEAN PASS`**
 >
@@ -35,7 +35,7 @@ This repository is the inference R&D workspace, reproducible patch overlay ([`pa
 1. **Roofline-First Discipline:** Every optimization starts with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) and hardware profiler receipts (`nsys --cuda-graph-trace=node` on CUDA; `GGML_METAL_PROFILE=1` hardware `GPUStartTime/GPUEndTime` on Apple Silicon).
 2. **Zero Further Quantization:** Target weights (`Q4_K_M` MoE / `Q8_0` dense / `BF16` HC) and greedy output distributions stay intact. Every kernel change must pass `test-backend-ops` (`CUDA0` / `MTL0`) and greedy output parity.
 3. **Brutal Honesty Over Cherry-Picking:** Every negative result, revert, tail latency (`p95`/`p99`), and cognitive failure mode is logged verbatim in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md).
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all `62` patch milestones (`68` `.patch` files) replay cleanly via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA). Verbatim primary A100 logs backing `Patches 0027–0060` are committed directly under [`benchmarks/logs/`](benchmarks/logs/).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all `63` patch milestones (`69` `.patch` files) replay cleanly via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA). Verbatim primary A100 logs backing `Patches 0027–0060` are committed directly under [`benchmarks/logs/`](benchmarks/logs/).
 
 ---
 
@@ -140,7 +140,9 @@ This repository is the inference R&D workspace, reproducible patch overlay ([`pa
 5. **High-Entropy `8.36M` Unique-Code Two-Hop SNR Floor (`E036–E037`):** While single-point verbatim retrieval works across `8.36M` `100% UNIQUE` real C++/CUDA source code (`1,942` files), **zero-lexical-overlap paraphrased Two-Hop** inside high-entropy unique code hits the pretrained Lightning Indexer's embedding SNR floor (even `4×` QSA `TOP_K = 2,048` blocks + `STRATIFIED+EXPAND` + `2-Step CoT` cannot overcome it without indexer fine-tuning or external lexical/hybrid retrieval; raw negative receipt in [`benchmarks/logs/a100-80gb/p0046_8m_unique_twohop_snr_floor_k2048.stream.txt`](benchmarks/logs/a100-80gb/p0046_8m_unique_twohop_snr_floor_k2048.stream.txt)).
 6. **Dual-Seq Tree `2×8=16` Roofline Breakeven Law (`E045`):** Even after `Patch 0060` doubled `2×8` tree speed (`33.87 → 16.67–17.17 ms`, `5/5` HIT), verifying `16` tokens on `Qwen4-35B-A3B` costs **`+32.7%` per step** (more unique Q4_K MoE experts + `2×` QKV/GDN/Attn/TOP_K + host air) while a 2-branch tree lifts accepted tokens/step by **`+12–17%`**. Thus linear `1×8` (`n_max=7`) stays faster wall-clock (`322.59` / `427.31 t/s`), while `LLAMA_DFLASH2_TREE=1` remains opt-in and our `seq_cp` + `ncg=2` upgrades accelerate `-np 2` / `n_batch <= 16` CUDA serving.
 7. **Silicon Roofline Ceiling (`~88–92%`):** At `p50 = 12.40–12.65 ms` (`0K–4K` on A100-80GB), we sit within `~1.7–2.2 ms` of the theoretical HBM2e memory-transfer floor (`~10.5 ms`) for an 8-token verify + 5-layer draft step.
-8. **Fused Indexer Tie-Break (`Patch 0062`):** `Patch 0049`'s `li_emit_candidate` and `li_finalize_topk_kernel` originally admitted threshold ties in `atomicAdd` arrival order. `Patch 0062` fixes both in CUDA (`ggml-cuda/lightning-indexer.cu`) with `gt_cnt` separation, a CUDA-Graph-safe Stage 3.5 ascending `kv_pos` tie-rescue kernel, and a 4-pass MSB ascending `kv_pos` radix select in Stage 4 Pass B (authored locally after releasing the Colab A100; pending `nvcc` + `test-backend-ops -b CUDA0` verification on the next CUDA session; Metal's `fa_aux.metal` still uses the `tie_cnt < k_top` pattern).
+8. **Fused Indexer Tie-Break (`Patches 0062–0063`):** `Patch 0049` (CUDA) and `Patch 0057` (Metal) originally admitted threshold ties in atomic arrival order. Both backends are now fixed with `gt_cnt` separation, a GPU-conditional Stage 3.5 ascending-`kv_pos` tie-rescue kernel, and a 4-pass MSB ascending-`kv_pos` radix select in Stage 4 Pass B:
+   - **Metal (`Patch 0063`, `fa_aux.metal`):** Live-verified on Apple M3 Pro (`MTL0`) — `test-backend-ops` `LIGHTNING_INDEXER` + `534/534` `TOP_K` PASS, plus `6/6` adversarial `262K`-row tie-storm tests (`Q4_0` & `Q8_0`, exercising both Stage 3.5 rescue & Stage 4 Pass-B radix across `5/5` identical runs).
+   - **CUDA (`Patch 0062`, `lightning-indexer.cu`):** Authored locally after releasing the Colab A100; pending `nvcc` + `test-backend-ops -b CUDA0` verification on the next CUDA session.
 
 ---
 
@@ -223,7 +225,7 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0062` — 6 Waves, 68 Patch Files)
+## Verified Patch Overlay (`patches/0001..0063` — 6 Waves, 69 Patch Files)
 
 | Wave | Patches | Scope & Headline Impact |
 |---|---|---|
@@ -235,7 +237,7 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 | **Wave VI: Metal Bleed-Dry I–III & Tree Turbo** | `0053, 0056–0057, 0059–0060` | Apple9 `Q4_0` MMA fused `LI+TOP_K+EXPAND`, multi-slot `ADAPTIVE` cache (`82.59 t/s` `0K`), `78.4×` `compact_idx` reserve fix (**live `8.39M` on 36 GB laptop!**), CUDA `ncg=2` single-CTA 16-col BF16 TC + upstream `seq_cp` fixes (**`427.31 t/s` `0K` record & `2.0×` Dual-Seq Tree speedup!**). |
 
 <details>
-<summary><b>Expand Full Patch-by-Patch Ledger (<code>0001..0062</code>)</b></summary>
+<summary><b>Expand Full Patch-by-Patch Ledger (<code>0001..0063</code>)</b></summary>
 
 | # | Patch | Verified Impact |
 |---|---|---|
@@ -301,6 +303,7 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 | `0060` | **CUDA Dual-Seq Tree Turbo & Upstream `seq_cp` Fixes:** `ncg=2` MoE/GLU + single-CTA 16-col BF16 TC + `O(log N+k)` `seq_cp` + `rs_idx`/`kpool` `seq_cp` fixes & `n_seqs`-aligned `kpool_pad` | **New All-Time `0K` Record: `322.59` steady / `427.31 t/s` W2 (`p50 12.65 ms`, `W5 p95 12.94 ms`)** · **`2×8` Tree `2.0×` faster (`33.87 → 16.67–17.17 ms`, `5/5` HIT)** (`E045`) |
 | `0061` | **Metal Bleed-Dry IV & `16.78M` Cold-QSA Reserve Fix:** Exact `half`-MMA Bit-Plane V2 (`err_fp16` Cauchy-Schwarz) + TG filter, pipelined `ushort4` MoE `ffn_down_exps`, `packed_ushort4`/pipelined `Q8_0` `shexp`, `131K` `16M` LI seed, & **`8.01 GiB` cold-QSA `n_ubatch` cap** | **M3 Pro:** Target Bit-Plane V2 **`-17.9..-19.0%`** (`25/25` exact), `0K` `W2–W5` **`58.78 t/s`** (`+23.1%` vs `BP=0`), **World-First Live `16.78M` (`16×` native!) `12.55 t/s` Lossless / `16.67–23.62 t/s` Shared (`EXACT HIT`, `25.01 GiB` GPU, `0 B` SSD wear!)** (`E046`) |
 | `0062` | **CUDA Fused `LI+TOP_K` Deterministic Tie-Break (`lightning-indexer.cu`):** Separate `gt_cnt` from `tie_cnt` (`TIE_CAP=65536`), Stage 3.5 GPU-conditional ascending-`kv_pos` `li_tie_rescue_q4_kernel`, & Stage 4 Pass-B 4-pass MSB ascending-`kv_pos` radix select | Eliminates `atomicAdd` arrival-order nondeterminism on threshold ties (CUDA-Graph-safe, `<1 µs` no-op when no overflow; authored post-Colab release, pending `nvcc` + `CUDA0` verification on next GPU session) |
+| `0063` | **Metal Fused `LI+TOP_K` Deterministic Tie-Break (`fa_aux.metal`):** Coalesced `simd_ballot` `gt_cnt`, `TIE_CAP=32768`, Stage 3.5 `kernel_li_tie_rescue_mma_{q4_0,q8_0}` (`simdgroup_half8x8`), & Stage 4 Pass-B 4-pass MSB ascending-`kv_pos` radix select | **Live-verified on M3 Pro (`MTL0`):** `LIGHTNING_INDEXER` + `534/534` `TOP_K` PASS + `6/6` adversarial `262K` tie-storm tests (`Q4_0`/`Q8_0`, `30/30` runs 100% exact lowest-`kv_pos`!) |
 
 </details>
 
@@ -322,7 +325,7 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 │   │   └── EXPERIMENTS.md                             # Full quantitative keep/reject ledger (E001–E045)
 │   └── references/
 │       └── strata-analysis.md                         # Full source audit of Niko1221/Strata
-├── patches/                                           # 68 exported git patches (0001..0062) over llama.cpp (03ab4fa)
+├── patches/                                           # 69 exported git patches (0001..0063) over llama.cpp (03ab4fa)
 ├── scripts/
 │   ├── apply_patches.sh                               # Reproducible macOS Metal patch-apply + Release builder
 │   ├── colab_a100_setup.sh                            # Automated Linux/CUDA A100 patch + Ninja builder
