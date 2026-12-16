@@ -32,49 +32,91 @@ Patch 0062 ports three lightweight, zero-retraining primitives from DarkSnail di
 
 Given a contiguous score row $s \in \mathbb{R}^{N}$ (`N = ncols`), fixed selection budget $k$, shield slot budget $M$, and window width $W \in [1, 16]$, define:
 
-$$n_{\text{peaks}} = \lfloor M / W \rfloor, \qquad M_{\text{eff}} = n_{\text{peaks}} \cdot W < k, \qquad k_{\text{global}} = k - M_{\text{eff}}.$$
+```math
+n_{\text{peaks}} = \lfloor M / W \rfloor, \qquad M_{\text{eff}} = n_{\text{peaks}} \cdot W < k, \qquad k_{\text{global}} = k - M_{\text{eff}}.
+```
 
-1. **256-Sample Strided Robust Median & MAD (`SparseRouteArena` convention):**
-   Sample $S = 256$ strided indices $j_r = \lfloor r \cdot N / 256 \rfloor$ ($r = 0, \dots, 255$; or $r \bmod N$ when $N < 256$), retaining only finite unmasked scores ($|s[j]| < \infty$ and $s[j] > -10^{30}$). Let $n_s$ be the valid sample count and $u_{(0)} \le \dots \le u_{(n_s - 1)}$ the sorted samples:
-   $$\operatorname{med} = u_{(\lfloor n_s / 2 \rfloor)}, \qquad d_r = |u_r - \operatorname{med}|, \qquad \operatorname{mad} = d_{(\lfloor n_s / 2 \rfloor)},$$
-   $$\operatorname{scale} = \begin{cases} 1.4826 \cdot \operatorname{mad}, & \text{if } \operatorname{mad} > 10^{-6}, \\ \max\!\left(\frac{1}{n_s} \sum_{r=0}^{n_s - 1} d_r,\; 10^{-6}\right), & \text{otherwise.} \end{cases}$$
+#### 1. 256-Sample Strided Robust Median and MAD (`SparseRouteArena` Convention)
 
-2. **Bilateral Local-Detrended 3-Point Discrete Morse Strict Peaks:**
-   For each interior column $i \in \{1, \dots, N-2\}$ with finite unmasked neighbors $s[i-1], s[i], s[i+1]$:
-   - **Strict 3-Point Discrete Morse Maximum:** $(s[i] > s[i-1]) \land (s[i] > s[i+1]) \land (s[i] > \operatorname{med})$.
-   - **Bilateral Shoulder Baseline:** With detrend radius $r = \min(\max(1, \lfloor N / 4 \rfloor), \max(4, W))$, let $s_L = s[i - r]$ if valid else $s[i-1]$, and $s_R = s[i + r]$ if valid else $s[i+1]$.
-   - **Bilateral Prominence & Robust MAD Z-Score:**
-     $$\operatorname{prom}(i) = s[i] - \max(s_L, s_R), \qquad z_{\text{morse}}(i) = \frac{\operatorname{prom}(i)}{\operatorname{scale}} \quad (\text{kept iff } \operatorname{prom}(i) > 0).$$
-   - **Key Algebraic Properties** (machine-checked in `formalization/HyperoptExactness.lean` and tested numerically in `bench_morse_cvsa_replay.py`):
-     - **Exact zero on flat plateaus and monotone ramps:** Both the strict peak gate and $\operatorname{prom}(i) > 0$ vanish identically on any constant plateau, linear ramp, or step-function plateau edge.
-     - **Exact positive affine invariance:** Under $s' = a \cdot s + b$ ($a > 0$), $\operatorname{med}' = a\operatorname{med}+b$, $\operatorname{scale}' = a\operatorname{scale}$, $\operatorname{prom}' = a\operatorname{prom}$, so $z_{\text{morse}}(i)$ and peak rankings are strictly invariant.
+Sample $S = 256$ strided indices $j_r = \lfloor r \cdot N / 256 \rfloor$ for $r = 0, \dots, 255$, or $r \bmod N$ when $N < 256$, retaining only finite unmasked scores with $|s[j]| < \infty$ and $s[j] > -10^{30}$.
 
-3. **LARK Disjointness & Exact $k$-Budget Pigeonhole Conservation:**
-   - Partition the global top-$k$ set into kept global winners $G$ ($|G| = k_{\text{global}}$) and bottom-$M_{\text{eff}}$ fallback slots $F$ ($|F| = M_{\text{eff}}$, $G \cap F = \emptyset$).
-   - Each Morse peak $p$ expands to a clamped contiguous window $[w_s, w_s + W)$ with $\text{lead} = \lfloor (W - 1) / 2 \rfloor$.
-   - Only windows strictly disjoint from $G$ and from all previously accepted shield windows are admitted into shield set $S$ ($|S| = n_{\text{sel}} \cdot W \le M_{\text{eff}}$, $S \cap G = \emptyset$).
-   - If $|S| < M_{\text{eff}}$ (e.g., flat/monotone inputs), remaining slots are filled with the first $M_{\text{eff}} - |S|$ elements of $F \setminus S$. Because $|F| = M_{\text{eff}}$ and $|S \cap F| \le |S|$, the pigeonhole bound $|F \setminus S| = |F| - |S \cap F| \ge M_{\text{eff}} - |S|$ guarantees:
-     $$|\text{out}| = |G| + |S| + (M_{\text{eff}} - |S|) = k, \qquad \text{with 100\% pairwise distinct indices in } [0, N).$$
+Let $n_s$ be the valid sample count, and sort the valid samples in non-decreasing order:
+
+```math
+\begin{aligned}
+u_{(0)} &\le \dots \le u_{(n_s - 1)}, \qquad \mathrm{med} = u_{(\lfloor n_s / 2 \rfloor)}, \qquad d_r = |u_r - \mathrm{med}|, \qquad \mathrm{mad} = d_{(\lfloor n_s / 2 \rfloor)}, \\
+\mathrm{scale} &= \begin{cases} 1.4826 \cdot \mathrm{mad}, & \text{if } \mathrm{mad} > 10^{-6}, \\ \max\!\left(\dfrac{1}{n_s} \sum_{r=0}^{n_s - 1} d_r,\; 10^{-6}\right), & \text{otherwise.} \end{cases}
+\end{aligned}
+```
+
+#### 2. Bilateral Local-Detrended 3-Point Discrete Morse Strict Peaks
+
+For each interior column $i \in \{1, \dots, N-2\}$ with finite unmasked neighbors $s[i-1], s[i], s[i+1]$:
+
+- **Strict 3-Point Discrete Morse Maximum:** $(s[i] > s[i-1]) \land (s[i] > s[i+1]) \land (s[i] > \mathrm{med})$.
+- **Bilateral Shoulder Baseline:** With detrend radius $r = \min(\max(1, \lfloor N / 4 \rfloor), \max(4, W))$, define the left and right shoulder baselines $s_L, s_R$ by taking $s[i - r]$ and $s[i + r]$ when valid, falling back to $s[i-1]$ and $s[i+1]$ respectively.
+- **Bilateral Prominence and Robust MAD Z-Score:** A candidate peak is kept if and only if $\mathrm{prom}(i) > 0$, where:
+
+```math
+\mathrm{prom}(i) = s[i] - \max(s_L, s_R), \qquad z_{\text{morse}}(i) = \frac{\mathrm{prom}(i)}{\mathrm{scale}}.
+```
+
+**Key Algebraic Properties** (machine-checked in `formalization/HyperoptExactness.lean` and tested numerically in `bench_morse_cvsa_replay.py`):
+
+- **Exact zero on flat plateaus and monotone ramps:** Both the strict peak gate and $\mathrm{prom}(i) > 0$ vanish identically on any constant plateau, linear ramp, or step-function plateau edge.
+- **Exact positive affine invariance:** Under $s' = a \cdot s + b$ with $a > 0$, we have $\mathrm{med}' = a\,\mathrm{med} + b$, $\mathrm{scale}' = a\,\mathrm{scale}$, and $\mathrm{prom}' = a\,\mathrm{prom}$, so $z_{\text{morse}}(i)$ and peak rankings are strictly invariant.
+
+#### 3. LARK Disjointness and Exact Budget Pigeonhole Conservation
+
+- Partition the global top $k$ winners into kept global winners $G$ and bottom fallback slots $F$ satisfying $|G| = k_{\text{global}},\; |F| = M_{\text{eff}},\; G \cap F = \emptyset$.
+- Each Morse peak $p$ expands to a clamped contiguous window $[w_s, w_s + W)$ with lead $\lfloor (W - 1) / 2 \rfloor$.
+- Only windows strictly disjoint from $G$ and from all previously accepted shield windows are admitted into the shield set $S$, so $|S| = n_{\text{sel}} \cdot W \le M_{\text{eff}}$ and $S \cap G = \emptyset$.
+- If $|S| < M_{\text{eff}}$ (for example, on flat or monotone inputs), remaining slots are filled with the first elements of $F \setminus S$.
+
+Because $|F| = M_{\text{eff}}$ and $|S \cap F| \le |S|$, the pigeonhole bound guarantees exact cardinality preservation:
+
+```math
+|F \setminus S| = |F| - |S \cap F| \ge M_{\text{eff}} - |S| \implies |\mathrm{out}| = |G| + |S| + (M_{\text{eff}} - |S|) = k,
+```
+
+with 100% pairwise distinct indices in $[0, N)$.
 
 ### 2.2 Per-Head `LI_HEAD_BONUS` Vector (Backward-Compatible Patch 0036 Extension)
 
 Qwen4's Lightning Indexer has `N_HEAD = 4` heads:
-$$s(q, k) = \sum_{h=0}^{3} w_h \cdot \operatorname{ReLU}(q_h \cdot k).$$
+
+```math
+s(q, k) = \sum_{h=0}^{3} w_h \cdot \mathrm{ReLU}(q_h \cdot k).
+```
 
 Patch 0062 extends Patch 0036's single-float `GGML_CUDA_LI_HEAD_BONUS` across CPU, CUDA, and Metal:
-- **Unset / empty:** exact baseline $s(q, k) = \sum_{h=0}^3 w_h \operatorname{ReLU}(q_h \cdot k)$ (zero overhead).
-- **Single float `"alpha"` (legacy Patch 0036):**
-  $$s(q, k) = \sum_{h=0}^{3} v_h + \alpha \cdot \max_{h \in \{0..3\}} v_h, \qquad v_h = w_h \operatorname{ReLU}(q_h \cdot k).$$
-- **4 comma-separated floats `"b0,b1,b2,b3"` (Patch 0062 per-head calibration):**
-  $$w_{\text{eff}}[h] = w_h \cdot (1 + b_h), \qquad s(q, k) = \sum_{h=0}^{3} w_{\text{eff}}[h] \cdot \operatorname{ReLU}(q_h \cdot k).$$
-  Because every CUDA and Metal Lightning Indexer kernel already stages $w_h$ once per threadgroup/warp before the inner KV scan loop, per-head scaling incurs **zero extra FLOPs and zero extra VRAM** in the hot KV loop. Values can be calibrated offline via `scripts/ig_head_calibrate.py`.
+
+- **Unset / empty:** exact baseline $s(q, k) = \sum_{h=0}^{3} w_h \mathrm{ReLU}(q_h \cdot k)$ with zero overhead.
+
+**Single float `"alpha"` (legacy Patch 0036):**
+
+```math
+s(q, k) = \sum_{h=0}^{3} v_h + \alpha \cdot \max_{h \in \{0..3\}} v_h, \qquad v_h = w_h \mathrm{ReLU}(q_h \cdot k).
+```
+
+**4 comma-separated floats `"b0,b1,b2,b3"` (Patch 0062 per-head calibration):**
+
+```math
+w_{\text{eff}}[h] = w_h \cdot (1 + b_h), \qquad s(q, k) = \sum_{h=0}^{3} w_{\text{eff}}[h] \cdot \mathrm{ReLU}(q_h \cdot k).
+```
+
+Because every CUDA and Metal Lightning Indexer kernel already stages $w_h$ once per threadgroup/warp before the inner KV scan loop, per-head scaling incurs **zero extra FLOPs and zero extra VRAM** in the hot KV loop. Values can be calibrated offline via `scripts/ig_head_calibrate.py`.
 
 ### 2.3 Free CVSA-Style Proxy Coverage Telemetry
 
-For temperature $T > 0$ (default $T = 1.0$) and valid unmasked index set $V = \{j \in [0, N) : \operatorname{isfinite}(s[j]) \land s[j] > -10^{30}\}$:
+For temperature $T > 0$ with default $T = 1.0$, and valid unmasked index set $V = \{j \in [0, N) : \mathrm{isfinite}(s[j]) \land s[j] > -10^{30}\}$, define the full-row and selected-set log-sum-exp terms $\ell_{\text{all}}, \ell_{\text{sel}}$:
 
-$$\operatorname{lse}_{\text{all}} = \log \sum_{j \in V} \exp(s[j] / T), \qquad \operatorname{lse}_{\text{sel}} = \log \sum_{j \in I \cap V} \exp(s[j] / T),$$
-$$\operatorname{cov}(I) = \exp\!\left(\min(0,\; \operatorname{lse}_{\text{sel}} - \operatorname{lse}_{\text{all}})\right) \in (0, 1].$$
+```math
+\begin{aligned}
+\ell_{\text{all}} &= \log \sum_{j \in V} \exp(s[j] / T), \qquad \ell_{\text{sel}} = \log \sum_{j \in I \cap V} \exp(s[j] / T), \\
+\mathrm{cov}(I) &= \exp\!\left(\min(0,\; \ell_{\text{sel}} - \ell_{\text{all}})\right) \in (0, 1].
+\end{aligned}
+```
 
 - **Zero extra memory pass:**
   - **CPU (`ggml-cpu/ops.cpp`):** accumulates online `(m_all, sum_all)` inside the existing index-initialization pass over `src_data`.
