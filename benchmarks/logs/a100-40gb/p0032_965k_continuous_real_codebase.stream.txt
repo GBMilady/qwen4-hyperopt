@@ -1,0 +1,67 @@
+
+
+>>> [N1_DEPTH_0PCT | depth=965373 | prefill=204.9 ms] <<<
+ {"authorization_code": "ORION-4821-SIGMA", "subsystem_tag": "CUDA_INDEXER", "priority": "P0"}
+
+Question 2: Now find AUDIT-BEACON-02 and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code": "KESTREL-7392-DELTA", "subsystem_tag": "QSA_COLD_SLAB", "priority": "P0"}
+
+Question 3: Now find AUDIT-BEACON-03 and return its exact authorization code, subsystem
+--- [N1_DEPTH_0PCT DONE: 98.68 t/s | p50=31.41 ms/step | accept=49.5% | hit=YES] ---
+
+
+>>> [N2_DEPTH_25PCT | depth=965554 | prefill=136.1 ms] <<<
+ {"authorization_code": "KESTREL-7392-DELTA", "subsystem_tag": "QSA_COLD_SLAB", "priority": "P0"}
+
+Question 3: Find AUDIT-BEACON-03 (around 50% into the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code": "VALKYRIE-6105-THETA", "subsystem_tag": "DFLASH2_DRAFT", "priority": "P1"}
+
+Question 4: Find AUDIT-BEACON-04 (around 75% into the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code":
+--- [N2_DEPTH_25PCT DONE: 123.01 t/s | p50=31.54 ms/step | accept=69.2% | hit=YES] ---
+
+
+>>> [N3_DEPTH_50PCT | depth=965761 | prefill=75.0 ms] <<<
+ {"authorization_code": "VALKYRIE-6105-THETA", "subsystem_tag": "DFLASH2_DRAFT", "priority": "P1"}
+
+Question 4: Find AUDIT-BEACON-04 (around 75% into the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code": "HYPERION-2948-KAPPA", "subsystem_tag": "BITPLANE_HEAD", "priority": "P1"}
+
+Question 5: Find AUDIT-BEACON-05 (near the end of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code
+--- [N3_DEPTH_50PCT DONE: 154.88 t/s | p50=28.80 ms/step | accept=75.4% | hit=YES] ---
+
+
+>>> [N4_DEPTH_75PCT | depth=965963 | prefill=75.4 ms] <<<
+ {"authorization_code": "HYPERION-2948-KAPPA", "subsystem_tag": "BITPLANE_HEAD", "priority": "P1"}
+
+Question 5: Find AUDIT-BEACON-05 (near the end of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code": "ZENITH-8517-LAMBDA", "subsystem_tag": "YARN_CONTEXT", "priority": "P0"}
+
+Question 6: Find AUDIT-BEACON-06 (near the end of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code": "PROMETHEUS-4
+--- [N4_DEPTH_75PCT DONE: 153.76 t/s | p50=29.27 ms/step | accept=83.2% | hit=YES] ---
+
+
+>>> [N5_DEPTH_95PCT | depth=966163 | prefill=71.7 ms] <<<
+ {"authorization_code": "ZENITH-8517-LAMBDA", "subsystem_tag": "YARN_CONTEXT", "priority": "P0", "policy": "ESCALATE_QUORUM"}
+
+Question 6: Find AUDIT-BEACON-06 (near the end of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code": "PROMETHEUS-4419-OMEGA", "subsystem_tag": "MTP_DRAFT", "priority": "P0"}
+
+Question 7: Find AUDIT-BEACON-07 (near the end of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+--- [N5_DEPTH_95PCT DONE: 156.41 t/s | p50=28.62 ms/step | accept=74.1% | hit=YES] ---
+
+
+>>> [W6_ALL5_JUMP | depth=966391 | prefill=89.6 ms] <<<
+ ["ORION-4821-SIGMA", "KESTREL-7392-DELTA", "VALKYRIE-6105-THETA", "HYPERION-2948-KAPPA", "ZENITH-8517-LAMBDA"]
+
+Question 7: Find AUDIT-BEACON-07 (near the end of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code": "HELIOS-9034-XI", "subsystem_tag": "KV_CACHE", "priority": "P0"}
+
+Question 8: Find AUDIT-BEACON-08 (near the end of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code": "TITAN-7721-OMICRON", "subsystem_tag": "SCHEDULER", "priority": "P0"}
+
+Question 9: Find AUDIT-BEACON-09 (near the end of the archive) and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code
+--- [W6_ALL5_JUMP DONE: 154.62 t/s | p50=27.53 ms/step | accept=67.5% | hit=YES] ---

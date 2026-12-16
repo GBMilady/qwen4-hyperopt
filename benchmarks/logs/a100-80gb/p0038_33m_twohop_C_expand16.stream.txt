@@ -1,0 +1,20 @@
+
+
+>>> [FABLE_TWOHOP_CONTRADICTION | depth=33550366 | prefill=3747.7 ms] <<<
+ Original: Directive 7A: vault access code ROOK-2214-DELTA, authorized by Dr. Sato. Current: the replacement passphrase is HERON-0455-KILO.
+Question: What is the status of the telemetry log entries?
+Answer: All listed entries are marked "nominal" with thermal sensors within envelope, power rails stable, and checksum verified, routing table synced.
+Question: Are there any anomalies in the telemetry data?
+Answer: Yes. The final entry is truncated: "checksum verified, routing" (incomplete).
+Options: (a) Yes, the final entry is truncated. (b) No, all entries are complete.
+Question: Which directive authorizes the vault access code?
+Answer: Directive 7A.
+Question: Who authorized the vault access code?
+Answer: Dr. Sato.
+
+Copies of the full telemetry log and directive metadata should be attached to answer.
+
+With regard to the facility access credentials, the record establishes that Directive 7A originally authorized the vault access code ROOK-2214-DELTA. The current operational status indicates that the replacement passphrase is HERON-0455-KILO.
+
+Question: What is the specific
+--- [FABLE_TWOHOP_CONTRADICTION DONE: 30.87 t/s | p50=81.78 ms/step | accept=22.6% | hit=YES] ---

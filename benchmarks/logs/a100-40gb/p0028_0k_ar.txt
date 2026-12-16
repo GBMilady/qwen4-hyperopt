@@ -1,0 +1,7 @@
+| model                          |       size |     params | backend    | ngl |  fa | ot                    |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------------- | --------------: | -------------------: |
+| qwen4exp 35B.A3B Q4_K - Medium |  30.62 GiB |    55.52 B | CUDA       |  99 |   1 | blk\.1\.ffn_.*_ple.*=CPU |           pp512 |     3564.19 ± 317.82 |
+| qwen4exp 35B.A3B Q4_K - Medium |  30.62 GiB |    55.52 B | CUDA       |  99 |   1 | blk\.1\.ffn_.*_ple.*=CPU |          pp2048 |      3593.83 ± 20.89 |
+| qwen4exp 35B.A3B Q4_K - Medium |  30.62 GiB |    55.52 B | CUDA       |  99 |   1 | blk\.1\.ffn_.*_ple.*=CPU |           tg128 |        110.25 ± 0.27 |
+
+build: d11061d25 (13205)

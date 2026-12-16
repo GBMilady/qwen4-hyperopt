@@ -1,0 +1,36 @@
+0.00.182.368 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.03.504.720 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.03.582.466 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.10.191.326 W llama_context: n_ctx_seq (33554432) > n_ctx_train (1048576) -- possible training context overflow
+0.12.894.393 W resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)
+0.12.894.409 W resolve_fused_ops: direct depthwise conv not supported, set to disabled
+0.13.135.621 I cmn          init: llama threadpool init, n_threads = 6
+0.13.135.711 I common_speculative_init_result: loading draft model '/content/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.13.541.869 W llama_context: n_ctx_seq (33554432) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /content/state_33m_n7_compact.state: depth=33550336 tokens (201116809060 bytes) in 104.64 s
+1.59.734.026 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+1.59.734.041 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00
+1.59.734.042 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+1.59.735.133 I init: DFlash target features via device buffer
+[WORKLOAD] W1_NEEDLE_JSON       depth=33550369 query_ms=4165.1 tok=128 steps=50 dec_s=2.081 tps=61.52 mean_ms=41.61 p50=37.67 p95=57.70 accept=22.4% (78/348) hit=YES
+[WORKLOAD] W2_CODEGEN_CPP       depth=33550581 query_ms=665.4 tok=263 steps=59 dec_s=2.385 tps=110.29 mean_ms=40.42 p50=37.78 p95=49.79 accept=50.1% (204/407) hit=YES
+[WORKLOAD] W3_REASONING_AUDIT   depth=33550915 query_ms=607.2 tok=256 steps=91 dec_s=3.505 tps=73.04 mean_ms=38.51 p50=37.51 p95=44.34 accept=26.4% (165/626) hit=YES
+[WORKLOAD] W4_TABLE_SYNTHESIS   depth=33551224 query_ms=513.8 tok=263 steps=63 dec_s=2.558 tps=102.80 mean_ms=40.61 p50=37.32 p95=44.35 accept=45.4% (200/441) hit=YES
+[WORKLOAD] W5_SUSTAINED_REPORT  depth=33551563 query_ms=617.4 tok=384 steps=117 dec_s=4.689 tps=81.89 mean_ms=40.08 p50=38.52 p95=49.21 accept=33.3% (267/801) hit=YES
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=104.64 depth=33550369..33551947 tok=1294 steps=380 dec_s=15.217 tps=85.03 mean_ms=40.05 p50=37.67 p95=49.79 accept=34.8% (914/2623) W1_NEEDLE=EXACT HIT
+STEADY(W2-W5): tok=1166 steps=330 dec_s=13.137 tps=88.76 mean_ms=39.81 p50=37.66 p95=49.21 accept=36.7% (836/2275)
+W1_OUTPUT_SNIPPET:
+
+{
+  "code": "FALCON-9314-OMEGA",
+  "source": "MEMO-0001",
+  "status": "CONFIDENTIAL"
+}
+
+The telemetry log entry is repeated multiple times in the source. The exact text is: "Telemetry log entry: subsystem nominal, thermal sensors within en
+2.21.529.044 W ~llama_context:      CUDA0 compute buffer size of   3.8928 MiB, does not match expectation of 491.5177 MiB
+2.21.529.052 W ~llama_context:  CUDA_Host compute buffer size of   0.0020 MiB, does not match expectation of   6.5117 MiB
+[qsa-cold] Zero-Copy mmap State (slab=3670016, ram=0 blk/L, shards=0, stride=2304B, pf=0, io=0): steps=3890, gpu_hits=5647991 (94.9%), ram_hits=0 (0.0%), nvme=300898, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=364.9 us/L (3.65 ms/10L)

@@ -1,0 +1,51 @@
+
+
+Loading model... |-\|/-\|/-\|0.01.443.925 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\|/-\ 
+
+▄▄ ▄▄
+██ ██
+██ ██  ▀▀█▄ ███▄███▄  ▀▀█▄    ▄████ ████▄ ████▄
+██ ██ ▄█▀██ ██ ██ ██ ▄█▀██    ██    ██ ██ ██ ██
+██ ██ ▀█▄██ ██ ██ ██ ▀█▄██ ██ ▀████ ████▀ ████▀
+                                    ██    ██
+                                    ▀▀    ▀▀
+
+build      : b13205-d11061d25
+model      : /content/models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf
+ftype      : Q4_K - Medium
+modalities : text
+
+available commands:
+  /exit or Ctrl+C     stop or exit
+  /regen              regenerate the last response
+  /clear              clear the chat history
+  /read <file>        add a text file
+  /glob <pattern>     add text files using globbing pattern
+
+
+
+> CONFIDENTIAL MEMO-0001: The classified launch authorization code is FALCON-9314-OMEGA. Status: CONFIDENTIAL.
+
+Section log entry: routine telemetry heartbeat verified nominal across cluster nodes with zero ECC faults reported.
+Section log entry: routine telemetry heartbeat verified nominal across cluster nodes with zero ECC faults reported.
+Section log entry: routine telemetry heartbeat verified nominal across cluster nodes with zero ECC faults reported.
+Section log entry: routine telemetry heart ... (truncated)
+
+[Start thinking]
+
+The code is FALCON-9314-OMEGA, source MEMO-0001, status CONFIDENTIAL.
+[End thinking]
+
+```json
+{
+  "code": "FALCON-9314-OMEGA",
+  "source": "CONFIDENTIAL MEMO-0001",
+  "status": "CONFIDENTIAL"
+}
+```
+
+[ Prompt: 2161.2 t/s | Generation: 127.5 t/s ]
+
+
+Exiting...

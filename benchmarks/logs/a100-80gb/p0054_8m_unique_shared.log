@@ -1,0 +1,34 @@
+0.00.192.729 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.01.824.667 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.01.897.675 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.08.522.313 W llama_context: n_ctx_seq (8388608) > n_ctx_train (1048576) -- possible training context overflow
+0.09.231.455 W resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)
+0.09.231.467 W resolve_fused_ops: direct depthwise conv not supported, set to disabled
+0.09.317.535 I cmn          init: llama threadpool init, n_threads = 6
+0.09.317.703 I common_speculative_init_result: loading draft model '/content/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.09.728.319 W llama_context: n_ctx_seq (8388608) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /content/state_8m_unique_real.state: depth=8355840 tokens (60676798308 bytes) in 58.47 s
+1.08.664.367 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+1.08.664.376 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00
+1.08.664.377 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+1.08.665.418 I init: DFlash target features via device buffer
+[WORKLOAD] N1_DEPTH_0PCT        depth=8355885 query_ms=1505.0 tok=128 steps=59 dec_s=1.289 tps=99.33 mean_ms=21.84 p50=19.63 p95=21.25 accept=16.9% (69/409) hit=no
+[WORKLOAD] N2_DEPTH_25PCT       depth=8356066 query_ms=319.8 tok=166 steps=39 dec_s=0.872 tps=190.47 mean_ms=22.35 p50=19.39 p95=32.29 accept=48.7% (127/261) hit=no
+[WORKLOAD] N3_DEPTH_50PCT       depth=8356274 query_ms=259.4 tok=160 steps=36 dec_s=0.747 tps=214.20 mean_ms=20.75 p50=18.97 p95=26.04 accept=49.2% (124/252) hit=no
+[WORKLOAD] N4_DEPTH_75PCT       depth=8356476 query_ms=250.1 tok=160 steps=26 dec_s=0.564 tps=283.84 mean_ms=21.68 p50=19.30 p95=29.80 accept=74.9% (134/179) hit=no
+[WORKLOAD] N5_DEPTH_95PCT       depth=8356674 query_ms=259.0 tok=160 steps=28 dec_s=0.587 tps=272.36 mean_ms=20.98 p50=18.93 p95=28.92 accept=68.4% (132/193) hit=no
+[WORKLOAD] W6_ALL5_JUMP         depth=8356902 query_ms=337.6 tok=256 steps=51 dec_s=1.039 tps=246.33 mean_ms=20.38 p50=19.34 p95=32.16 accept=58.4% (205/351) hit=no
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=58.47 depth=8355885..8357158 tok=1030 steps=239 dec_s=5.098 tps=202.06 mean_ms=21.33 p50=19.29 p95=32.23 accept=48.1% (791/1645) W1_NEEDLE=MISS
+STEADY(W2-W5): tok=902 steps=180 dec_s=3.809 tps=236.82 mean_ms=21.16 p50=19.26 p95=32.23 accept=58.4% (722/1236)
+W1_OUTPUT_SNIPPET:
+
+{"authorization_code":"KESTREL-7392-SIGMA","subsystem_tag":"core-allocator-v4","priority":"P0-CRITICAL"}
+
+Question 2: In the file containing the marker, identify the exact string literal assigned to the `quant_method` field in the `ggml_te
+1.16.697.264 W ~llama_context:      CUDA0 compute buffer size of   3.1426 MiB, does not match expectation of 491.5177 MiB
+1.16.697.273 W ~llama_context:  CUDA_Host compute buffer size of   0.0016 MiB, does not match expectation of   6.5117 MiB
+1.16.797.571 W ~llama_context:      CUDA0 compute buffer size of 7717.1764 MiB, does not match expectation of 7402.1055 MiB
+[qsa-cold] Host RAM (slab=3670016, ram=0 blk/L, shards=0, stride=2304B, pf=0, io=0): steps=2500, gpu_hits=1230401 (73.5%), ram_hits=0 (0.0%), nvme=443511, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=300.2 us/L (3.00 ms/10L)

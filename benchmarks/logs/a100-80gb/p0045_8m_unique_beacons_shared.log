@@ -1,0 +1,43 @@
+0.00.180.112 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.01.851.145 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.01.930.584 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.17.438.331 W llama_context: n_ctx_seq (8388608) > n_ctx_train (1048576) -- possible training context overflow
+0.18.155.902 W resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)
+0.18.155.914 W resolve_fused_ops: direct depthwise conv not supported, set to disabled
+0.18.236.239 I cmn          init: llama threadpool init, n_threads = 8
+0.18.236.343 I common_speculative_init_result: loading draft model '/content/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.18.681.601 W llama_context: n_ctx_seq (8388608) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /content/state_8m_unique_real.state: depth=8355840 tokens (60676798308 bytes) in 133.30 s
+2.32.469.367 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+2.32.469.377 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00
+2.32.469.378 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+2.32.470.439 I init: DFlash target features via device buffer
+[WORKLOAD] N1_DEPTH_0PCT        depth=8355885 query_ms=1306.2 tok=128 steps=58 dec_s=1.486 tps=86.17 mean_ms=25.61 p50=22.29 p95=41.73 accept=17.7% (70/396) hit=no
+[WORKLOAD] N2_DEPTH_25PCT       depth=8356066 query_ms=320.0 tok=161 steps=42 dec_s=1.046 tps=153.93 mean_ms=24.90 p50=22.37 p95=35.42 accept=41.3% (119/288) hit=no
+[WORKLOAD] N3_DEPTH_50PCT       depth=8356269 query_ms=257.9 tok=160 steps=51 dec_s=1.207 tps=132.51 mean_ms=23.68 p50=22.00 p95=33.41 accept=31.1% (109/351) hit=YES
+[WORKLOAD] N4_DEPTH_75PCT       depth=8356471 query_ms=253.7 tok=161 steps=54 dec_s=1.298 tps=124.01 mean_ms=24.04 p50=22.31 p95=30.37 accept=28.8% (107/372) hit=no
+[WORKLOAD] N5_DEPTH_95PCT       depth=8356670 query_ms=259.3 tok=160 steps=53 dec_s=1.246 tps=128.40 mean_ms=23.51 p50=21.90 p95=30.42 accept=30.4% (107/352) hit=no
+[WORKLOAD] W6_ALL5_JUMP         depth=8356898 query_ms=336.9 tok=256 steps=59 dec_s=1.371 tps=186.69 mean_ms=23.24 p50=22.32 p95=31.40 accept=48.0% (197/410) hit=no
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=133.30 depth=8355885..8357154 tok=1026 steps=317 dec_s=7.655 tps=134.04 mean_ms=24.15 p50=22.20 p95=34.72 accept=32.7% (709/2169) W1_NEEDLE=MISS
+STEADY(W2-W5): tok=898 steps=259 dec_s=6.169 tps=145.56 mean_ms=23.82 p50=22.14 p95=33.27 accept=36.0% (639/1773)
+W1_OUTPUT_SNIPPET:
+
+```json
+{
+  "subsystem_tag": "cuda-graph-scheduler",
+  "authorization_code": "VALKYRIE-6105-THETA",
+  "priority": "HIGH-P1"
+}
+```
+
+```
+
+## File: ggml/src/ggml-opencl/kernels/conv_transpose_1d.cl.h
+
+```c
+#line 1 "/content/llama.cpp/ggml/src
+2.42.970.933 W ~llama_context:      CUDA0 compute buffer size of 7717.2545 MiB, does not match expectation of 7315.5278 MiB
+[qsa-cold] Host RAM (slab=3670016, ram=0 blk/L, shards=0, stride=2304B, pf=0, io=0): steps=3280, gpu_hits=1527642 (74.8%), ram_hits=0 (0.0%), nvme=514478, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=288.5 us/L (2.89 ms/10L)

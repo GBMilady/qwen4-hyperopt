@@ -1,0 +1,31 @@
+0.00.190.956 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.01.253.999 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.01.328.043 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.07.963.554 W resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)
+0.07.963.564 W resolve_fused_ops: direct depthwise conv not supported, set to disabled
+0.07.996.425 I cmn          init: llama threadpool init, n_threads = 6
+0.07.996.594 I common_speculative_init_result: loading draft model '/content/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+0.08.528.289 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.08.528.302 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00
+0.08.528.303 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.08.528.704 I init: DFlash target features via device buffer
+[WORKLOAD] W1_NEEDLE_JSON       depth=33 query_ms=343.6 tok=46 steps=8 dec_s=0.191 tps=241.08 mean_ms=23.85 p50=14.50 p95=81.68 accept=67.9% (38/56) hit=no
+[WORKLOAD] W2_CODEGEN_CPP       depth=162 query_ms=71.7 tok=263 steps=43 dec_s=0.615 tps=427.31 mean_ms=14.31 p50=12.52 p95=24.73 accept=73.3% (220/300) hit=no
+[WORKLOAD] W3_REASONING_AUDIT   depth=496 query_ms=55.4 tok=256 steps=59 dec_s=0.822 tps=311.30 mean_ms=13.94 p50=12.68 p95=22.47 accept=47.8% (197/412) hit=no
+[WORKLOAD] W4_TABLE_SYNTHESIS   depth=805 query_ms=49.2 tok=256 steps=41 dec_s=0.611 tps=419.06 mean_ms=14.90 p50=12.73 p95=26.60 accept=76.2% (215/282) hit=no
+[WORKLOAD] W5_SUSTAINED_REPORT  depth=1137 query_ms=56.6 tok=384 steps=118 dec_s=1.544 tps=248.69 mean_ms=13.09 p50=12.64 p95=12.94 accept=32.3% (266/823) hit=no
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=0.00 depth=33..1521 tok=1205 steps=269 dec_s=3.784 tps=318.48 mean_ms=14.07 p50=12.66 p95=22.47 accept=50.0% (936/1873) W1_NEEDLE=MISS
+STEADY(W2-W5): tok=1159 steps=261 dec_s=3.593 tps=322.59 mean_ms=13.77 p50=12.65 p95=18.86 accept=49.4% (898/1817)
+W1_OUTPUT_SNIPPET:
+
+
+```json
+{
+  "code": "MEMO-0001",
+  "source": "MEMO-0001",
+  "status": "classified"
+}
+```

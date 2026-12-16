@@ -1,0 +1,36 @@
+0.00.265.036 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.01.425.409 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.01.497.639 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.12.077.710 W resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)
+0.12.077.721 W resolve_fused_ops: direct depthwise conv not supported, set to disabled
+0.12.143.307 I cmn          init: llama threadpool init, n_threads = 6
+0.12.143.443 I common_speculative_init_result: loading draft model '/content/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+[bench] Prefilling real non-repetitive corpus /content/a100_results/real_codebase_corpus.txt (3611953 bytes -> 965328 tokens)...
+[bench] prefill progress: 131072 / 965328 tok (1396.6 t/s)
+[bench] prefill progress: 262144 / 965328 tok (1382.5 t/s)
+[bench] prefill progress: 393216 / 965328 tok (1351.8 t/s)
+[bench] prefill progress: 524288 / 965328 tok (1313.7 t/s)
+[bench] prefill progress: 655360 / 965328 tok (1281.2 t/s)
+[bench] prefill progress: 786432 / 965328 tok (1250.5 t/s)
+[bench] prefill progress: 917504 / 965328 tok (1213.0 t/s)
+[bench] Prefilled real corpus: depth=965328 tokens in 802.94 s (1202.2 t/s)
+13.36.188.339 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+13.36.188.349 I common_speculative_impl_draft_dflash: - n_max=5, n_min=0, p_min=0.00
+13.36.188.350 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+13.36.189.006 I init: DFlash target features via device buffer
+[WORKLOAD] N1_DEPTH_0PCT        depth=965373 query_ms=204.9 tok=128 steps=37 dec_s=1.297 tps=98.68 mean_ms=35.06 p50=31.41 p95=53.62 accept=49.5% (91/184) hit=YES
+[WORKLOAD] N2_DEPTH_25PCT       depth=965554 query_ms=136.1 tok=165 steps=37 dec_s=1.341 tps=123.01 mean_ms=36.25 p50=31.54 p95=46.70 accept=69.2% (128/185) hit=YES
+[WORKLOAD] N3_DEPTH_50PCT       depth=965761 query_ms=75.0 tok=160 steps=34 dec_s=1.033 tps=154.88 mean_ms=30.38 p50=28.80 p95=37.01 accept=75.4% (126/167) hit=YES
+[WORKLOAD] N4_DEPTH_75PCT       depth=965963 query_ms=75.4 tok=162 steps=33 dec_s=1.054 tps=153.76 mean_ms=31.93 p50=29.27 p95=39.51 accept=83.2% (129/155) hit=YES
+[WORKLOAD] N5_DEPTH_95PCT       depth=966163 query_ms=71.7 tok=160 steps=34 dec_s=1.023 tps=156.41 mean_ms=30.09 p50=28.62 p95=36.17 accept=74.1% (126/170) hit=YES
+[WORKLOAD] W6_ALL5_JUMP         depth=966391 query_ms=89.6 tok=256 steps=59 dec_s=1.656 tps=154.62 mean_ms=28.06 p50=27.53 p95=32.72 accept=67.5% (197/292) hit=YES
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=802.94 depth=965373..966647 tok=1031 steps=234 dec_s=7.404 tps=139.25 mean_ms=31.64 p50=29.06 p95=40.75 accept=69.1% (797/1153) W1_NEEDLE=EXACT HIT
+STEADY(W2-W5): tok=903 steps=197 dec_s=6.107 tps=147.87 mean_ms=31.00 p50=28.83 p95=40.51 accept=72.9% (706/969)
+W1_OUTPUT_SNIPPET:
+ {"authorization_code": "ORION-4821-SIGMA", "subsystem_tag": "CUDA_INDEXER", "priority": "P0"}
+
+Question 2: Now find AUDIT-BEACON-02 and return its exact authorization code, subsystem tag, and priority in JSON.
+Answer: {"authorization_code"
+[qsa-cold] Host RAM (slab=262144, ram=0 blk/L, shards=0, stride=8192B, pf=0): steps=82580, gpu_hits=575462065 (94.4%), ram_hits=0 (0.0%), nvme=33828001, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=1709.3 us/L (17.09 ms/10L)

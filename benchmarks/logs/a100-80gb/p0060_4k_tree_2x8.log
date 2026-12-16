@@ -1,0 +1,34 @@
+0.00.193.272 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.01.241.194 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.01.316.208 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.07.839.161 W resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)
+0.07.839.173 W resolve_fused_ops: direct depthwise conv not supported, set to disabled
+0.07.871.106 I cmn          init: llama threadpool init, n_threads = 6
+0.07.871.189 I common_speculative_init_result: loading draft model '/content/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+[bench] GPU backend greedy argmax enabled on ctx_tgt [DUAL-SEQ TREE 2x8=16] (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /content/a100_results/seed_4k_rs_n7.state: depth=4532 tokens (142117492 bytes) in 0.07 s
+0.08.468.624 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+0.08.468.635 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00
+0.08.468.637 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+0.08.468.986 I init: DFlash target features via device buffer
+[TREE] W1_NEEDLE_JSON       tree_rescues=2 bonus_toks=+3
+[WORKLOAD] W1_NEEDLE_JSON       depth=4565 query_ms=340.0 tok=50 steps=12 dec_s=0.374 tps=133.61 mean_ms=31.18 p50=21.82 p95=33.36 accept=45.2% (38/84) hit=YES
+[TREE] W2_CODEGEN_CPP       tree_rescues=7 bonus_toks=+18
+[WORKLOAD] W2_CODEGEN_CPP       depth=4698 query_ms=66.0 tok=263 steps=59 dec_s=1.131 tps=232.48 mean_ms=19.17 p50=16.97 p95=28.14 accept=49.4% (204/413) hit=YES
+[TREE] W3_REASONING_AUDIT   tree_rescues=14 bonus_toks=+21
+[WORKLOAD] W3_REASONING_AUDIT   depth=5032 query_ms=56.3 tok=256 steps=89 dec_s=1.763 tps=145.17 mean_ms=19.81 p50=17.17 p95=28.73 accept=27.2% (167/613) hit=YES
+[TREE] W4_TABLE_SYNTHESIS   tree_rescues=7 bonus_toks=+19
+[WORKLOAD] W4_TABLE_SYNTHESIS   depth=5341 query_ms=49.4 tok=256 steps=53 dec_s=1.061 tps=241.19 mean_ms=20.03 p50=17.07 p95=30.15 accept=55.2% (203/368) hit=YES
+[TREE] W5_SUSTAINED_REPORT  tree_rescues=28 bonus_toks=+47
+[WORKLOAD] W5_SUSTAINED_REPORT  depth=5673 query_ms=56.9 tok=384 steps=129 dec_s=2.604 tps=147.49 mean_ms=20.18 p50=17.34 p95=28.61 accept=28.4% (255/897) hit=YES
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=0.07 depth=4565..6057 tok=1209 steps=342 dec_s=6.934 tps=174.36 mean_ms=20.27 p50=17.20 p95=29.98 accept=36.5% (867/2375) W1_NEEDLE=EXACT HIT
+STEADY(W2-W5): tok=1159 steps=330 dec_s=6.560 tps=176.68 mean_ms=19.88 p50=17.17 p95=28.84 accept=36.2% (829/2291)
+W1_OUTPUT_SNIPPET:
+
+{
+  "code": "FALCON-9314-OMEGA",
+  "source": "CONFIDENTIAL MEMO-0001",
+  "status": "CONFIDENTIAL"
+}

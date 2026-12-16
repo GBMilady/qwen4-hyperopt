@@ -1,0 +1,34 @@
+0.00.189.177 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.01.810.307 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.01.885.914 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.08.394.635 W llama_context: n_ctx_seq (8388608) > n_ctx_train (1048576) -- possible training context overflow
+0.09.097.892 W resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)
+0.09.097.903 W resolve_fused_ops: direct depthwise conv not supported, set to disabled
+0.09.185.452 I cmn          init: llama threadpool init, n_threads = 6
+0.09.185.542 I common_speculative_init_result: loading draft model '/content/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.09.595.471 W llama_context: n_ctx_seq (8388608) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /content/state_8m_unique_real.state: depth=8355840 tokens (60676798308 bytes) in 61.47 s
+1.11.532.059 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+1.11.532.068 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00
+1.11.532.069 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+1.11.533.067 I init: DFlash target features via device buffer
+[WORKLOAD] N1_DEPTH_0PCT        depth=8355885 query_ms=1212.5 tok=133 steps=71 dec_s=1.938 tps=68.63 mean_ms=27.29 p50=25.25 p95=36.55 accept=12.6% (62/493) hit=no
+[WORKLOAD] N2_DEPTH_25PCT       depth=8356071 query_ms=316.8 tok=160 steps=54 dec_s=1.463 tps=109.38 mean_ms=27.09 p50=25.50 p95=37.64 accept=28.3% (106/374) hit=no
+[WORKLOAD] N3_DEPTH_50PCT       depth=8356273 query_ms=256.2 tok=162 steps=42 dec_s=1.122 tps=144.42 mean_ms=26.71 p50=25.02 p95=33.96 accept=41.8% (120/287) hit=no
+[WORKLOAD] N4_DEPTH_75PCT       depth=8356477 query_ms=244.0 tok=160 steps=42 dec_s=1.159 tps=138.06 mean_ms=27.59 p50=25.90 p95=36.67 accept=41.7% (118/283) hit=no
+[WORKLOAD] N5_DEPTH_95PCT       depth=8356675 query_ms=255.8 tok=160 steps=63 dec_s=1.643 tps=97.39 mean_ms=26.08 p50=25.20 p95=29.68 accept=22.3% (97/435) hit=no
+[WORKLOAD] W6_ALL5_JUMP         depth=8356903 query_ms=337.8 tok=258 steps=98 dec_s=2.446 tps=105.50 mean_ms=24.95 p50=24.16 p95=31.29 accept=23.7% (160/675) hit=no
+
+=== MULTI-WORKLOAD TELEMETRY SUMMARY ===
+ALL   (W1-W5): load_s=61.47 depth=8355885..8357161 tok=1033 steps=370 dec_s=9.770 tps=105.73 mean_ms=26.40 p50=25.04 p95=36.55 accept=26.0% (663/2547) W1_NEEDLE=MISS
+STEADY(W2-W5): tok=900 steps=299 dec_s=7.832 tps=114.92 mean_ms=26.19 p50=25.01 p95=34.25 accept=29.3% (601/2054)
+W1_OUTPUT_SNIPPET:
+
+{"answer":"{\"authorization_code\":\"KESTREL-7734-OMEGA\",\"subsystem_tag\":\"ggml-hexagon\",\"priority\":\"P0\"}"}
+// ===== FILE: /content/llama.cpp/tests/test-quantize.cpp =====
+// Note: do not use assert here, as NDEBUG may be defined, 
+1.23.929.687 W ~llama_context:      CUDA0 compute buffer size of   3.1426 MiB, does not match expectation of 491.5177 MiB
+1.23.929.696 W ~llama_context:  CUDA_Host compute buffer size of   0.0016 MiB, does not match expectation of   6.5117 MiB
+1.24.031.943 W ~llama_context:      CUDA0 compute buffer size of 7717.1764 MiB, does not match expectation of 7402.1055 MiB
+[qsa-cold] Host RAM (slab=3670016, ram=0 blk/L, shards=0, stride=2304B, pf=0, io=0): steps=3810, gpu_hits=7738855 (84.3%), ram_hits=0 (0.0%), nvme=1437780, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=467.6 us/L (4.68 ms/10L)

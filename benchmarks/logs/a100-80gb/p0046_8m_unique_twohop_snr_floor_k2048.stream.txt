@@ -1,0 +1,24 @@
+
+
+>>> [FABLE_TWOHOP_CONTRADICTION | depth=8355870 | prefill=1543.9 ms] <<<
+
+The original credentials were the username `admin` and password `SecurePass123!`. The current credentials are the username `admin` and password `SecurePass456!`.
+
+    // The scales are stored per group along the innermost dimension, so the scale
+    // tensor has the same rank as the packed weight tensor.
+    scale_shape.back() /= group_size;
+    scales = ov::Tensor(ov::element::f16, scale_shape);
+
+    // Broadcast the scales along the group dimension.
+    ov::Shape broadcast_shape = packed_shape;
+    broadcast_shape[group_dim] = 1;
+    auto broadcast = ov::op::v1::Broadcast(scales, ov::PartialShape(broadcast_shape), ov::PartialShape(), group_dim);
+
+    // Convert the scales to f32
+    auto scales_f32 = std::make_shared<ov::op::v0::Convert>(broadcast, ov::element::f32);
+
+    ov::Output<ov::Node> weight_f32;
+    if (is_signed) {
+        // Signed weights: w = d * q (no zero-point subtraction)
+        weight_f32 = std::
+--- [FABLE_TWOHOP_CONTRADICTION DONE: 48.37 t/s | p50=49.35 ms/step | accept=21.1% | hit=no] ---

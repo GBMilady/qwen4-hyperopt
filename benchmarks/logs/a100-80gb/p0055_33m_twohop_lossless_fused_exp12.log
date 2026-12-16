@@ -1,0 +1,55 @@
+0.00.181.542 I spec common_specu: auto-detected speculative type 'draft-dflash' from the draft model metadata
+0.03.568.244 E llama_init_from_model: failed to initialize the context: dflash requires ctx_other to be set (this warning is normal during memory fitting)
+0.03.660.814 W operator(): failed to measure the memory of the extra model, fitting without it: failed to create llama_context from model
+0.14.680.131 W llama_context: n_ctx_seq (33554432) > n_ctx_train (1048576) -- possible training context overflow
+0.17.337.337 W resolve_fused_ops: layer 1 is assigned to device CUDA0 but direct depthwise conv is assigned to device CPU (usually due to missing support)
+0.17.337.350 W resolve_fused_ops: direct depthwise conv not supported, set to disabled
+0.17.568.521 I cmn          init: llama threadpool init, n_threads = 8
+0.17.568.609 I common_speculative_init_result: loading draft model '/content/models/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf'
+0.17.973.654 W llama_context: n_ctx_seq (33554432) > n_ctx_train (1048576) -- possible training context overflow
+[bench] GPU backend greedy argmax enabled on ctx_tgt (skips 5.8 MB/step logits D2H!)
+[bench] Loaded state /content/state_33m_n7_compact.state: depth=33550336 tokens (201116809060 bytes) in 99.71 s
+1.59.251.474 I common_speculative_impl_draft_dflash: adding speculative implementation 'draft-dflash2'
+1.59.251.485 I common_speculative_impl_draft_dflash: - n_max=7, n_min=0, p_min=0.00
+1.59.251.486 I common_speculative_impl_draft_dflash: - block_size=8, mask_token_id=248077, n_extract=5, causal=true, target_feature=hc_mixed
+1.59.252.583 I init: DFlash target features via device buffer
+[WORKLOAD] FABLE_TWOHOP_CONTRADICTION depth=33550366 query_ms=3961.0 tok=263 steps=80 dec_s=3.174 tps=82.85 mean_ms=39.68 p50=38.02 p95=48.03 accept=32.7% (183/560) hit=YES
+
+=== BENCH SUMMARY ===
+depth=33550366 load_s=99.71 query_s=3.96 n_predict=263 n_steps=80 dec_s=3.174 tps=82.85 ms_step=39.68 accept=32.7% (183/560) NEEDLE=EXACT HIT
+OUTPUT:
+ Original: ROOK-2214-DELTA. Current: HERON-0455-KILO.
+## Key Takeaways
+- The original passphrase ROOK-2214-DELTA was superseded by HERON-0455-KILO.
+- The replacement was authorized by Dr. Imura.
+- The change is recorded in CONFIDENTIAL MEMO-0001.
+This note is now part of the record. Future readers should verify the current passphrase against this memo.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End of transmission.
+- End
+2.06.395.232 W ~llama_context:      CUDA0 compute buffer size of   1.4070 MiB, does not match expectation of 122.8229 MiB
+2.06.395.240 W ~llama_context:  CUDA_Host compute buffer size of   0.0007 MiB, does not match expectation of   1.5654 MiB
+[qsa-cold] Zero-Copy mmap State (slab=3670016, ram=0 blk/L, shards=0, stride=2304B, pf=0, io=0): steps=810, gpu_hits=1299579 (89.0%), ram_hits=0 (0.0%), nvme=160659, flushes=0, pf=0/0 (0.0%, wait=0.00 ms/10L), avg=382.8 us/L (3.83 ms/10L)

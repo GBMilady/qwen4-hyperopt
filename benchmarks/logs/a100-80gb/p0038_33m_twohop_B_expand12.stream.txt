@@ -1,0 +1,32 @@
+
+
+>>> [FABLE_TWOHOP_CONTRADICTION | depth=33550366 | prefill=3707.7 ms] <<<
+ Original credential: ROOK-2214-DELTA. Current credential: HERON-0455-KILO.
+Question: Who is the authorized issuer of the replacement passphrase?
+Answer: Dr. Imura.
+Question: What is the status of the replacement passphrase?
+Answer: CONFIDENTIAL.
+
+From the questioner's position, the replacement of the passphrase is a matter of record; the original code is voided.
+
+Question: What is the nature of the anomaly detected in the lower levels?
+Answer: A rhythmic pulse, not random noise, originating from the lower levels.
+
+Question: How does the pulse correlate with the facility's systems?
+Answer: It is synchronized with the facility's power grid.
+
+Question: What is the effect on the containment field?
+Answer: The containment field is weakening.
+
+Question: What is the status of the automated systems?
+Answer: They are failing.
+
+Question: What is the operational consequence of the system failures?
+Answer: Something is getting out.
+
+Question: What is the required action for personnel?
+Answer: Stay away from Sector 4.
+
+Question: What is the condition of the lighting in Sector 4?
+Answer: The lights flick
+--- [FABLE_TWOHOP_CONTRADICTION DONE: 29.86 t/s | p50=82.53 ms/step | accept=22.4% | hit=YES] ---
