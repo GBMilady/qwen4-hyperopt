@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="Qwen4 Hyperopt — 7–8 Figure Context Windows on Modest Hardware (33.55M on 1x A100-80GB, 8.39M on 36 GB M3 Pro)" width="100%" />
+</p>
+
 # Qwen4 Hyperopt — Extreme-Context & Roofline-Saturated `llama.cpp` Fork
 
 > **61 verified patches (`68` commits over upstream `llama.cpp` `03ab4fa`) · Zero further weight quantization · Zero SSD wear**
