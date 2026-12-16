@@ -1,0 +1,198 @@
+name: Qwen4 Hyperopt CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  hygiene-and-python:
+    name: PR Hygiene, IG Calibration & Offline Replay (CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout qwen4-hyperopt
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight numerical dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install numpy
+
+      - name: Verify PR Hygiene, Patch Headers, Lean Static Audit & Zero Path Leaks
+        run: python scripts/verify_pr_receipts.py
+
+      - name: Run 16-pt IG Blind-Head Calibrator Self-Test (--synthetic)
+        run: python scripts/ig_head_calibrate.py --synthetic
+
+      - name: Run Offline Morse-MAD + CVSA Plateau-Crowding Replay (--quick)
+        run: python scripts/bench_morse_cvsa_replay.py --quick
+
+  lean4-exactness:
+    name: Lean 4 Exactness Proofs (0 sorry, standard axioms)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout qwen4-hyperopt
+        uses: actions/checkout@v4
+
+      - name: Install elan & pinned Lean 4 toolchain
+        run: |
+          TOOLCHAIN="$(tr -d '\r\n ' < formalization/lean-toolchain)"
+          echo "Pinned Lean 4 toolchain: $TOOLCHAIN"
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain "$TOOLCHAIN"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lean 4 build artifacts (.lake)
+        uses: actions/cache@v4
+        with:
+          path: formalization/.lake/build
+          key: lean4-${{ hashFiles('formalization/lean-toolchain', 'formalization/lakefile.toml', 'formalization/**/*.lean') }}
+
+      - name: Build Lean 4 exactness suite & verify standard axioms only
+        working-directory: formalization
+        run: |
+          lean --version
+          lake build
+          python3 ../scripts/verify_pr_receipts.py --repo-root ..
+          AXIOM_OUT="$(lake env lean --stdin <<'EOF'
+          import HyperoptExactness
+          open Qwen4Hyperopt.Exactness
+          #print axioms q8_nibble_split_exact
+          #print axioms q8_hi_nibble_residual_bounds
+          #print axioms bitplane_nibble_decomp_dot
+          #print axioms bitplane_v1_l1_error_bound
+          #print axioms bitplane_v2_cauchy_schwarz_bound
+          #print axioms bitplane_v2_grouped_cauchy_schwarz_bound
+          #print axioms bitplane_v2_fp16_activation_bound
+          #print axioms bitplane_v2_patch0061_fp16_constant
+          #print axioms bitplane_pruning_preserves_exact_argmax
+          #print axioms bitplane_v1_argmax_exact
+          #print axioms bitplane_v2_argmax_exact
+          #print axioms li_topk_lower_bound_pruning_exact
+          #print axioms li_fused_survivor_topk_equiv
+          #print axioms li_topk_early_exit_sound
+          #print axioms li_multihead_early_exit_sound
+          #print axioms lark_morse_shield_budget_conservation
+          #print axioms morse_rejects_monotone_ramp
+          #print axioms morse_rejects_flat_plateau
+          #print axioms morse_strictly_positive_on_spike
+          #print axioms morse_prod_pos_iff_strict_extremum
+          #print axioms morse_peak_affine_invariance
+          #print axioms mad_zscore_affine_invariance
+          #print axioms morse_mad_gate_affine_invariance
+          #print axioms cvsa_coverage_bounds
+          #print axioms cvsa_coverage_strict_mono_add
+          #print axioms cvsa_coverage_mono_subset
+          #print axioms cvsa_residual_error_identity
+          #print axioms cvsa_residual_error_diam_bound
+          EOF
+          )"
+          echo "$AXIOM_OUT"
+          python3 - "$AXIOM_OUT" <<'PY'
+          import re, sys
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          lines = [ln.strip() for ln in sys.argv[1].splitlines() if "depends on axioms:" in ln]
+          assert len(lines) == 28, f"Expected 28 #print axioms lines, got {len(lines)}"
+          for ln in lines:
+              m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", ln)
+              assert m is not None, f"Could not parse axiom line: {ln}"
+              used = {tok.strip() for tok in m.group(1).split(",") if tok.strip()}
+              extra = used - allowed
+              assert not extra, f"Forbidden axiom(s) {extra} in: {ln}"
+          print(f"[PASS] Verified all {len(lines)} headline theorems use standard Lean axioms only.")
+          PY
+
+  cpu-patch-replay:
+    name: CPU Patch 0064 Replay & test-backend-ops (TOP_K + LIGHTNING_INDEXER)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout qwen4-hyperopt
+        uses: actions/checkout@v4
+        with:
+          path: qwen4-hyperopt
+
+      - name: Checkout GBMilady/llama.cpp (m3pro-hyperopt)
+        uses: actions/checkout@v4
+        with:
+          repository: GBMilady/llama.cpp
+          ref: m3pro-hyperopt
+          fetch-depth: 10
+          path: llama.cpp
+
+      - name: Install Ninja & ccache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build ccache
+
+      - name: Cache ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-cpu-test-backend-ops-${{ hashFiles('qwen4-hyperopt/patches/0064-*.patch') }}
+          restore-keys: |
+            ccache-cpu-test-backend-ops-
+
+      - name: Verify & Apply Patch 0064 cleanly
+        run: |
+          if git -C llama.cpp apply --reverse --check "$(pwd)/qwen4-hyperopt/patches/0064-darksnail-morse-mad-shield-perhead-li-cvsa-telemetry.patch" 2>/dev/null; then
+            echo "Patch 0064 is already applied on llama.cpp HEAD; verifying PR receipts without re-applying."
+            python3 qwen4-hyperopt/scripts/verify_pr_receipts.py --repo-root qwen4-hyperopt
+          else
+            python3 qwen4-hyperopt/scripts/verify_pr_receipts.py \
+              --repo-root qwen4-hyperopt \
+              --check-replay llama.cpp \
+              --replay-glob "0064-*.patch"
+            cd llama.cpp
+            git config user.name "Hyperopt CI"
+            git config user.email "ci@local"
+            git am ../qwen4-hyperopt/patches/0064-*.patch
+            git log -2 --oneline
+          fi
+
+      - name: Configure & Build CPU test-backend-ops (Ninja + ccache)
+        working-directory: llama.cpp
+        run: |
+          cmake -B build-cpu -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=OFF \
+            -DGGML_METAL=OFF \
+            -DGGML_VULKAN=OFF \
+            -DGGML_OPENMP=OFF \
+            -DGGML_CCACHE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build-cpu --target test-backend-ops -j"$(nproc)"
+
+      - name: Run CPU test-backend-ops (Default Unset -> Bit-Exact Baseline)
+        working-directory: llama.cpp
+        run: |
+          ./build-cpu/bin/test-backend-ops test -b CPU -o TOP_K
+          ./build-cpu/bin/test-backend-ops test -b CPU -o LIGHTNING_INDEXER
+
+      - name: Run CPU test-backend-ops (Opt-In Morse-MAD Shield + CVSA Telemetry + Per-Head LI)
+        working-directory: llama.cpp
+        run: |
+          GGML_TOP_K_MORSE_SHIELD=32:4 GGML_TOP_K_CVSA_STATS=1 GGML_TOP_K_CVSA_INTERVAL=0 \
+            ./build-cpu/bin/test-backend-ops test -b CPU -o TOP_K
+          GGML_LI_HEAD_BONUS=0.0,0.0,1.5,0.0 \
+            ./build-cpu/bin/test-backend-ops test -b CPU -o LIGHTNING_INDEXER
