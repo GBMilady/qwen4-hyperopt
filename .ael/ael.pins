@@ -1,0 +1,487 @@
+{
+  "entities": {
+    "constraint.zero_local_path_leaks": {
+      "verifier_symbols": {
+        "scripts::verify_pr_receipts::check_local_path_leaks": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "d45d82704440216350695ef9f5235b33993d7358a6c9d16279f4b57d272a206e",
+          "body_hash": "5c3c997f30bcdae6a088c53c78841dd282ec974843bdbd8b33ce89e7b4b6bbea"
+        },
+        "scripts::verify_pr_receipts::check_receipt_jsons": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "38c9e66cafe0a9f6a106d80232c439fe439cde3ced28c391fd1dcfd773123648",
+          "body_hash": "5b39e2623be1133384aeb0685d48920d36b603a42f325c80b42fc2f37bd22335"
+        }
+      }
+    },
+    "invariant.bitplane_exact_argmax": {
+      "verifier_files": {
+        "formalization/HyperoptExactness.lean": {
+          "content_hash": "47ec66bd276127f73776bd92c7cfaa856e86f091ddcf3acec0d90b7ef76fccca"
+        },
+        "scripts/bench_bitplane_lmhead.mm": {
+          "content_hash": "694bd48fefddf2aaf86748fa3de9ff3d59055218e85bb057db5684a9b6c27ab0"
+        }
+      },
+      "verifier_symbols": {
+        "scripts::bench_suite::run_greedy_verify": {
+          "file": "scripts/bench_suite.py",
+          "signature_hash": "4a7c397d9a06855b647480113d68defba8c25cd6adad0ad174a1a9d7f242663f",
+          "body_hash": "95595ae8ded53c43051a765bb5c644c355de9a41c8891e9b7741285dd2fbebc8"
+        }
+      }
+    },
+    "invariant.cvsa_coverage_contraction": {
+      "verifier_files": {
+        "formalization/HyperoptExactness.lean": {
+          "content_hash": "47ec66bd276127f73776bd92c7cfaa856e86f091ddcf3acec0d90b7ef76fccca"
+        }
+      },
+      "verifier_symbols": {
+        "scripts::bench_morse_cvsa_replay::evaluate_cvsa_separation": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "1836ad7d95c329235ab46d8b2feb88e9ea73915057079a54d7938f0342e1ae6e",
+          "body_hash": "3e99984b6202e3a2cb93a0a9316308865028044a7592d06dd44226acac8857b3"
+        },
+        "scripts::bench_morse_cvsa_replay::verify_mathematical_invariants": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "e34b70294736c4ace573a5a4e316f2a039719b8b2365867a0348c73267ca8e7b",
+          "body_hash": "c6c2e6fd3beb8f5cc2714bd194e47247b404462837619760b1820ad341623a0b"
+        }
+      }
+    },
+    "invariant.fused_li_topk_exactness": {
+      "verifier_files": {
+        "benchmarks/logs/a100-80gb/p0058_33m_lossless.log": {
+          "content_hash": "83c2dd8e5922d80e70c149eec451ca08ffdd9b0f74d2b6e339798eccca594363"
+        },
+        "formalization/HyperoptExactness.lean": {
+          "content_hash": "47ec66bd276127f73776bd92c7cfaa856e86f091ddcf3acec0d90b7ef76fccca"
+        }
+      }
+    },
+    "invariant.lean_zero_sorry_standard_axioms": {
+      "verifier_files": {
+        ".github/workflows/ci.yml": {
+          "content_hash": "86effb95469ffe2639b85e373134e7f8ce9089c854424a09f16fdb1e559b6cac"
+        }
+      },
+      "verifier_symbols": {
+        "scripts::verify_pr_receipts::check_formalization": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "4cc215477cdbac20c5b0fd1d6067ce451667b504f2136ef9082de90b61ed5982",
+          "body_hash": "b0ed36441a256e371512a61cf917f8297862544e7d7a5048e49188c2cbc2d08d"
+        }
+      }
+    },
+    "invariant.morse_shield_budget_conservation": {
+      "verifier_files": {
+        "formalization/HyperoptExactness.lean": {
+          "content_hash": "47ec66bd276127f73776bd92c7cfaa856e86f091ddcf3acec0d90b7ef76fccca"
+        }
+      },
+      "verifier_symbols": {
+        "scripts::bench_morse_cvsa_replay::verify_cpp_parity": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "11e5f382091894ff22386565e0789699c94b65f2991dc3df71832cc805625f4e",
+          "body_hash": "fd7ee765e4045a3002ce912b336ecf500a26a6740ee68e168c32f1eb97949787"
+        },
+        "scripts::bench_morse_cvsa_replay::verify_mathematical_invariants": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "e34b70294736c4ace573a5a4e316f2a039719b8b2365867a0348c73267ca8e7b",
+          "body_hash": "c6c2e6fd3beb8f5cc2714bd194e47247b404462837619760b1820ad341623a0b"
+        }
+      }
+    },
+    "invariant.strict_receipt_json_integrity": {
+      "verifier_symbols": {
+        "scripts::verify_pr_receipts::check_receipt_jsons": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "38c9e66cafe0a9f6a106d80232c439fe439cde3ced28c391fd1dcfd773123648",
+          "body_hash": "5b39e2623be1133384aeb0685d48920d36b603a42f325c80b42fc2f37bd22335"
+        },
+        "scripts::verify_pr_receipts::strict_json_loads": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "1360fad5a9f1688b4371a3064a9e995bbe1f43638f9245f117682d3e419cfeb3",
+          "body_hash": "d7d4eed8e49c590abe1e79399b74241e6d71e91c9b6e5511b7e615f43f45d42d"
+        }
+      }
+    },
+    "measure.a100_max_context": {
+      "verifier_files": {
+        "benchmarks/logs/a100-80gb/p0055_33m_twohop_lossless_fused_exp12.log": {
+          "content_hash": "181b1bf854497e800193e4fa49be56374ad9b28552778c99ba9dd084c397b587"
+        },
+        "benchmarks/logs/a100-80gb/p0058_33m_lossless.log": {
+          "content_hash": "83c2dd8e5922d80e70c149eec451ca08ffdd9b0f74d2b6e339798eccca594363"
+        }
+      }
+    },
+    "measure.cvsa_separation_auroc": {
+      "verifier_symbols": {
+        "scripts::bench_morse_cvsa_replay::evaluate_cvsa_separation": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "1836ad7d95c329235ab46d8b2feb88e9ea73915057079a54d7938f0342e1ae6e",
+          "body_hash": "3e99984b6202e3a2cb93a0a9316308865028044a7592d06dd44226acac8857b3"
+        },
+        "scripts::bench_morse_cvsa_replay::main": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "99876237dd1e968291e7d8b36f56de26419e529668128765e695ba8518aee119",
+          "body_hash": "585676490282070e25a76434664ee4aeda0d74567a202e7f2c936aa57b736934"
+        }
+      }
+    },
+    "measure.ig_completeness_error": {
+      "verifier_symbols": {
+        "scripts::ig_head_calibrate::compute_ig_head_attributions": {
+          "file": "scripts/ig_head_calibrate.py",
+          "signature_hash": "8cccc680dbdc6436da5cf5e3b47412f5ff78275e781be2dd5ba3735a966abf8e",
+          "body_hash": "681ac9dfb9b1c40e14adffc7c7e665d8c35955c80835dba24af3dc133a4c705c"
+        },
+        "scripts::ig_head_calibrate::main": {
+          "file": "scripts/ig_head_calibrate.py",
+          "signature_hash": "bd07b8c8d95571cbbcd5250dafc16417ba01d5538122eaf4dbb43c8bd3d24b0a",
+          "body_hash": "fef960308db46cd00b4111114017dcdd19a93680e76711d6b621787e7c3772bc"
+        }
+      }
+    },
+    "measure.m3pro_gpu_memory_gib": {
+      "verifier_files": {
+        "benchmarks/logs/m3pro/p0064_16m_trueyarn_lossless.log": {
+          "content_hash": "96fcc401ad216740ffa1e87fdd258aafea7dc85693693d635affb0f3bd945009"
+        }
+      }
+    },
+    "measure.m3pro_max_context": {
+      "verifier_files": {
+        "benchmarks/logs/m3pro/p0064_16m_trueyarn_lossless.log": {
+          "content_hash": "96fcc401ad216740ffa1e87fdd258aafea7dc85693693d635affb0f3bd945009"
+        }
+      }
+    },
+    "measure.ssd_write_bytes": {
+      "verifier_files": {
+        "benchmarks/logs/a100-80gb/p0058_33m_lossless.log": {
+          "content_hash": "83c2dd8e5922d80e70c149eec451ca08ffdd9b0f74d2b6e339798eccca594363"
+        },
+        "benchmarks/logs/m3pro/p0064_16m_trueyarn_lossless.log": {
+          "content_hash": "96fcc401ad216740ffa1e87fdd258aafea7dc85693693d635affb0f3bd945009"
+        }
+      }
+    },
+    "state.mission_control::monitor_state": {
+      "signatures": {
+        "scripts::qwen4_monitor_tui::MonitorState": {
+          "file": "scripts/qwen4_monitor_tui.py",
+          "signature_hash": "79868b174f6b119b160ba0344a7f7bfb4b0bea6961a21b49624837b98108e103"
+        }
+      }
+    },
+    "operation.benchmark_roofline::inspect_gguf": {
+      "signatures": {
+        "scripts::inspect_gguf::GGUFHeaderReader": {
+          "file": "scripts/inspect_gguf.py",
+          "signature_hash": "b8ab3d56e901f04262970f506bfd46a34cdb75c5b075355bfeaab710579f7151"
+        },
+        "scripts::inspect_gguf::categorize_tensor": {
+          "file": "scripts/inspect_gguf.py",
+          "signature_hash": "23f9aadfecabbe7ccd88385da376e2330f7553325584dcf812022c0a7aa5ef2d"
+        },
+        "scripts::inspect_gguf::inspect_gguf": {
+          "file": "scripts/inspect_gguf.py",
+          "signature_hash": "f47c984f5e4ef252d5ff0dd56f59e0e9e7b16c3e9a600affe7b378429fabeacb"
+        }
+      }
+    },
+    "operation.benchmark_roofline::run_greedy_verify": {
+      "signatures": {
+        "scripts::bench_suite::main": {
+          "file": "scripts/bench_suite.py",
+          "signature_hash": "f56c46663de5f403a799fbdb3c2316c79ccb04a11bfed39d53e96ba7a5ecb4c5"
+        },
+        "scripts::bench_suite::run_greedy_verify": {
+          "file": "scripts/bench_suite.py",
+          "signature_hash": "4a7c397d9a06855b647480113d68defba8c25cd6adad0ad174a1a9d7f242663f"
+        }
+      }
+    },
+    "operation.benchmark_roofline::run_llama_bench": {
+      "signatures": {
+        "scripts::bench_suite::run_llama_bench": {
+          "file": "scripts/bench_suite.py",
+          "signature_hash": "369b8b2696144b24a1f481dd931153ebb0ec263cf9139032ebe0413855c9c434"
+        }
+      }
+    },
+    "operation.ci_governance::check_formalization": {
+      "signatures": {
+        "scripts::verify_pr_receipts::check_formalization": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "4cc215477cdbac20c5b0fd1d6067ce451667b504f2136ef9082de90b61ed5982"
+        }
+      }
+    },
+    "operation.ci_governance::check_local_path_leaks": {
+      "signatures": {
+        "scripts::verify_pr_receipts::_collect_pr_files": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "33bfb86b4d982fd2deea4161d3f6cac23a62beeaf02821c3c01631a190b0fa7c"
+        },
+        "scripts::verify_pr_receipts::check_local_path_leaks": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "d45d82704440216350695ef9f5235b33993d7358a6c9d16279f4b57d272a206e"
+        }
+      }
+    },
+    "operation.ci_governance::check_patches": {
+      "signatures": {
+        "scripts::verify_pr_receipts::check_patches": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "76fe617d7650bfde31cd5bdc7b015fd1a86dcec3e0f9d3e46e75f2762346e521"
+        }
+      }
+    },
+    "operation.ci_governance::check_receipt_jsons": {
+      "signatures": {
+        "scripts::verify_pr_receipts::check_receipt_jsons": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "38c9e66cafe0a9f6a106d80232c439fe439cde3ced28c391fd1dcfd773123648"
+        }
+      }
+    },
+    "operation.ci_governance::strict_json_parse": {
+      "signatures": {
+        "scripts::verify_pr_receipts::StrictJSONError": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "8464dd6d80a2437de7195789c4f3f2c019f5a8abbc0f199b34d9379d4bde3dd9"
+        },
+        "scripts::verify_pr_receipts::strict_json_loads": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "1360fad5a9f1688b4371a3064a9e995bbe1f43638f9245f117682d3e419cfeb3"
+        }
+      }
+    },
+    "operation.ci_governance::strip_lean_comments": {
+      "signatures": {
+        "scripts::verify_pr_receipts::strip_lean_comments": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "65f906e47faf2c432ba01fc35097cd7ee404c43e18266e1228e7102a9aef3013"
+        }
+      }
+    },
+    "operation.ci_governance::verify_pr_gate": {
+      "signatures": {
+        "scripts::verify_pr_receipts::main": {
+          "file": "scripts/verify_pr_receipts.py",
+          "signature_hash": "bd07b8c8d95571cbbcd5250dafc16417ba01d5538122eaf4dbb43c8bd3d24b0a"
+        }
+      },
+      "verifier_files": {
+        ".github/workflows/ci.yml": {
+          "content_hash": "86effb95469ffe2639b85e373134e7f8ce9089c854424a09f16fdb1e559b6cac"
+        }
+      }
+    },
+    "operation.mission_control::parse_wl_lines": {
+      "signatures": {
+        "scripts::qwen4_monitor_tui::parse_run_label": {
+          "file": "scripts/qwen4_monitor_tui.py",
+          "signature_hash": "e925d199f1e9940200d11228eab6386dc0a58f0ec8ee23dd8c1398b53a6af1a0"
+        },
+        "scripts::qwen4_monitor_tui::parse_wl_lines": {
+          "file": "scripts/qwen4_monitor_tui.py",
+          "signature_hash": "6b3de7cdcfdde77616657cef5ebaca6fd3b9c59a899c06b64707795c83b0b176"
+        }
+      }
+    },
+    "operation.mission_control::request_run_detail": {
+      "signatures": {
+        "scripts::qwen4_monitor_tui::request_run_detail": {
+          "file": "scripts/qwen4_monitor_tui.py",
+          "signature_hash": "2eab5e7d96aa6ad9daecf37a6da15d11a94750e9fd2b7212f321463541e09f7f"
+        }
+      }
+    },
+    "operation.mission_control::start_reader": {
+      "signatures": {
+        "scripts::qwen4_monitor_tui::start_reader": {
+          "file": "scripts/qwen4_monitor_tui.py",
+          "signature_hash": "2f66ac00c1b08858d2f89bedc677915bd5431cfffcc2c8f735d57a1fa742b049"
+        }
+      }
+    },
+    "operation.mission_control::ui_loop": {
+      "signatures": {
+        "scripts::qwen4_monitor_tui::main": {
+          "file": "scripts/qwen4_monitor_tui.py",
+          "signature_hash": "f56c46663de5f403a799fbdb3c2316c79ccb04a11bfed39d53e96ba7a5ecb4c5"
+        },
+        "scripts::qwen4_monitor_tui::ui_loop": {
+          "file": "scripts/qwen4_monitor_tui.py",
+          "signature_hash": "86e6adaf5757e6c8f36e7e2dec534977c44cea34b123cd23a7fa43a62dc2a935"
+        }
+      }
+    },
+    "operation.retrieval_lab::calibrate_ig_heads": {
+      "signatures": {
+        "scripts::ig_head_calibrate::build_synthetic_plateau_trace": {
+          "file": "scripts/ig_head_calibrate.py",
+          "signature_hash": "fd9ea5f2df27d96c4a42f80ed3c44a6cc04c01ddd8ac204e66b4cc07e0ed762b"
+        },
+        "scripts::ig_head_calibrate::compute_ig_head_attributions": {
+          "file": "scripts/ig_head_calibrate.py",
+          "signature_hash": "8cccc680dbdc6436da5cf5e3b47412f5ff78275e781be2dd5ba3735a966abf8e"
+        },
+        "scripts::ig_head_calibrate::main": {
+          "file": "scripts/ig_head_calibrate.py",
+          "signature_hash": "bd07b8c8d95571cbbcd5250dafc16417ba01d5538122eaf4dbb43c8bd3d24b0a"
+        }
+      },
+      "verifier_files": {
+        ".github/workflows/ci.yml": {
+          "content_hash": "86effb95469ffe2639b85e373134e7f8ce9089c854424a09f16fdb1e559b6cac"
+        }
+      }
+    },
+    "operation.retrieval_lab::compute_cvsa_coverage": {
+      "signatures": {
+        "scripts::bench_morse_cvsa_replay::cvsa_proxy_coverage": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "50083277182702a3e11861f4f7098f19a2a63d2fd1a7787531ebc51e094fa736"
+        }
+      },
+      "verifier_symbols": {
+        "scripts::bench_morse_cvsa_replay::verify_mathematical_invariants": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "e34b70294736c4ace573a5a4e316f2a039719b8b2365867a0348c73267ca8e7b",
+          "body_hash": "c6c2e6fd3beb8f5cc2714bd194e47247b404462837619760b1820ad341623a0b"
+        }
+      }
+    },
+    "operation.retrieval_lab::morse_mad_shield_select": {
+      "signatures": {
+        "scripts::bench_morse_cvsa_replay::morse_mad_shield_top_k": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "5b4a416e0f922f9c7806ab7612e683f0498212eb8bc5ba084e8a5238ea5c8a6b"
+        }
+      },
+      "verifier_symbols": {
+        "scripts::bench_morse_cvsa_replay::verify_cpp_parity": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "11e5f382091894ff22386565e0789699c94b65f2991dc3df71832cc805625f4e",
+          "body_hash": "fd7ee765e4045a3002ce912b336ecf500a26a6740ee68e168c32f1eb97949787"
+        },
+        "scripts::bench_morse_cvsa_replay::verify_mathematical_invariants": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "e34b70294736c4ace573a5a4e316f2a039719b8b2365867a0348c73267ca8e7b",
+          "body_hash": "c6c2e6fd3beb8f5cc2714bd194e47247b404462837619760b1820ad341623a0b"
+        }
+      }
+    },
+    "operation.retrieval_lab::run_morse_cvsa_replay": {
+      "signatures": {
+        "scripts::bench_morse_cvsa_replay::evaluate_cvsa_separation": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "1836ad7d95c329235ab46d8b2feb88e9ea73915057079a54d7938f0342e1ae6e"
+        },
+        "scripts::bench_morse_cvsa_replay::generate_e036_plateau_scene": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "7501ae8810403f5ba9a79da29f121404efc0aad07e5397dc894060d626b0a118"
+        },
+        "scripts::bench_morse_cvsa_replay::main": {
+          "file": "scripts/bench_morse_cvsa_replay.py",
+          "signature_hash": "99876237dd1e968291e7d8b36f56de26419e529668128765e695ba8518aee119"
+        }
+      },
+      "verifier_files": {
+        ".github/workflows/ci.yml": {
+          "content_hash": "86effb95469ffe2639b85e373134e7f8ce9089c854424a09f16fdb1e559b6cac"
+        }
+      }
+    },
+    "operation.state_tooling::apply_splice": {
+      "signatures": {
+        "scripts::splice_fable_eval::apply_splice": {
+          "file": "scripts/splice_fable_eval.py",
+          "signature_hash": "8be336e2ffc62d0567ae72c3352fa75290ac08196161a37cb3e5385bed89b21e"
+        },
+        "scripts::splice_fable_eval::parse_small_state": {
+          "file": "scripts/splice_fable_eval.py",
+          "signature_hash": "fd2abc77c6b4274138ae7c67647a43f49b1dfb4e2b1cd07851da58fa21438bac"
+        }
+      }
+    },
+    "operation.state_tooling::finalize_state": {
+      "signatures": {
+        "scripts::stitch_high_entropy_state::extract_recr_from_seed": {
+          "file": "scripts/stitch_high_entropy_state.py",
+          "signature_hash": "5ddac1fcbdc42e706d2617fc43e88d6f8a421e78514ba3ab8f8970a65770ca49"
+        },
+        "scripts::stitch_high_entropy_state::finalize_state": {
+          "file": "scripts/stitch_high_entropy_state.py",
+          "signature_hash": "b10c486024e658e05b7a5df6b154762ef40a77351202942d13d7ac85030a7d33"
+        }
+      }
+    },
+    "operation.state_tooling::ingest_chunk": {
+      "signatures": {
+        "scripts::stitch_high_entropy_state::ingest_chunk": {
+          "file": "scripts/stitch_high_entropy_state.py",
+          "signature_hash": "9583b2e50158c6599c0662a1a163d7b6d678c0a9e5a306d75057b7bbec790b3d"
+        }
+      }
+    },
+    "operation.state_tooling::make_corpus": {
+      "signatures": {
+        "scripts::stitch_high_entropy_state::collect_unique_source_files": {
+          "file": "scripts/stitch_high_entropy_state.py",
+          "signature_hash": "ec932735edf1d290cc0b51559f84d027047156ead833a5397f45c2645193c523"
+        },
+        "scripts::stitch_high_entropy_state::make_corpus": {
+          "file": "scripts/stitch_high_entropy_state.py",
+          "signature_hash": "4e5203081d74f7395217c4ebaa1f8a0fd0727558708f815009ad5e582f3f00aa"
+        }
+      }
+    },
+    "operation.state_tooling::patch_state_recr": {
+      "signatures": {
+        "scripts::stitch_high_entropy_state::patch_state_recr": {
+          "file": "scripts/stitch_high_entropy_state.py",
+          "signature_hash": "b2fa5e0b58d2cd1bf00ab339915bb3ad1c5c9158f08177876d94140dd850db21"
+        }
+      }
+    },
+    "operation.state_tooling::restore_backups": {
+      "signatures": {
+        "scripts::splice_fable_eval::restore_backups": {
+          "file": "scripts/splice_fable_eval.py",
+          "signature_hash": "1ea2c6f1aea6ae9fc39750d7e7b68c29c5faba9e0317e9d741a32dc63fad3cbc"
+        }
+      }
+    },
+    "operation.state_tooling::scan_target_layout": {
+      "signatures": {
+        "scripts::splice_fable_eval::scan_target_layout": {
+          "file": "scripts/splice_fable_eval.py",
+          "signature_hash": "0afddb2c28a910b5da6afa001f4b1181ac59a3c4811e035e25ed96790d755da9"
+        }
+      }
+    },
+    "operation.state_tooling::tile_state": {
+      "signatures": {
+        "scripts::tile_state::main": {
+          "file": "scripts/tile_state.py",
+          "signature_hash": "f56c46663de5f403a799fbdb3c2316c79ccb04a11bfed39d53e96ba7a5ecb4c5"
+        },
+        "scripts::tile_state::write_kv_section": {
+          "file": "scripts/tile_state.py",
+          "signature_hash": "42ab1fecf5f5fc693350d812f9c1d2fe72fd603520dee0298587241108f35ef8"
+        },
+        "scripts::tile_state::write_tiled_rows": {
+          "file": "scripts/tile_state.py",
+          "signature_hash": "2c156028000e89c88b3518024ccbf3a4d2fb8538f0ae6b73b3190ff428a08229"
+        }
+      }
+    }
+  }
+}

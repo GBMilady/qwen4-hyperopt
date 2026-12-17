@@ -48,6 +48,7 @@ REQUIRED_RECEIPT_KEYS: Tuple[str, ...] = (
 
 IGNORED_DIRS: Set[str] = {
     ".git",
+    ".gen",
     ".lake",
     "__pycache__",
     ".pytest_cache",
