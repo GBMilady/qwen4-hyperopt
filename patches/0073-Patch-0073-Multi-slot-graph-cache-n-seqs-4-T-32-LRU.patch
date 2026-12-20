@@ -1,0 +1,172 @@
+From adb010c4378dd525a65f6375f604ec89e681d375 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:57:16 -0500
+Subject: [PATCH] Patch 0073: Extend LLAMA_MULTI_SLOT_GRAPH &
+ DFLASH_INJECT_SLOTS to n_seqs<=4, T<=32 with LRU key cache
+
+Key small-batch persistent (sched, gf_res) slots by ((n_seqs << 8) | n_tokens)
+with bounded LRU eviction (SMALL_SLOT_COUNT=24, SMALL_SLOT_MAX_T=32,
+SMALL_SLOT_MAX_SEQS=4) while keeping the first seen key on the primary
+scheduler (0 extra RAM for fixed n_max / AR).
+
+Eliminates per-step 7,554-node Metal sched_graph_realloc thrash during
+concurrent multi-slot DFlash2 decoding (-np 2 -kvu B=12 TAU=0.15):
+- Steady-state 2-slot graph reuse: 92.9% (26 reuses / 2 reallocs vs 22/23 before)
+- 2-way aggregate wall tok/s: 31.74 -> 46.33 t/s (+46%; 52.65 t/s pure decode)
+---
+ src/llama-context.cpp | 62 +++++++++++++++++++++++++++++++++----------
+ src/llama-context.h   | 21 ++++++++++-----
+ 2 files changed, 62 insertions(+), 21 deletions(-)
+
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index af9f33f..00a581b 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -889,14 +889,45 @@ void llama_context::select_small_slot(int slot_idx) {
+     }
+ }
+ 
++int llama_context::select_small_slot_for_key(uint32_t key) {
++    // 1. Exact key hit (including currently active slot)
++    for (int i = 0; i < SMALL_SLOT_COUNT; ++i) {
++        if (small_slots[i].key == key) {
++            small_slots[i].last_used = ++small_slot_tick;
++            select_small_slot(i);
++            return i;
++        }
++    }
++    // 2. Find first empty slot, or evict LRU slot cleanly after parking active slot
++    int victim = -1;
++    for (int i = 0; i < SMALL_SLOT_COUNT; ++i) {
++        if (small_slots[i].key == 0) {
++            victim = i;
++            break;
++        }
++        if (victim < 0 || small_slots[i].last_used < small_slots[victim].last_used) {
++            victim = i;
++        }
++    }
++    select_small_slot(-1);
++    small_slots[victim].key           = key;
++    small_slots[victim].last_used     = ++small_slot_tick;
++    small_slots[victim].gf_res_active = nullptr;
++    select_small_slot(victim);
++    return victim;
++}
++
+ void llama_context::reset_small_slots() {
+     select_small_slot(-1);
+     for (auto & s : small_slots) {
+         s.sched.reset();
+         s.gf_res.reset();
+         s.gf_res_active = nullptr;
++        s.key           = 0;
++        s.last_used     = 0;
+     }
+-    primary_small_nt = -1;
++    primary_small_key = 0;
++    small_slot_tick   = 0;
+ }
+ 
+ void llama_context::select_sched_slot(bool use_alt) {
+@@ -2016,36 +2047,39 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             return !e || e[0] == '\0' || std::atoi(e) != 0;
+         }();
+         const int nt = (int) ubatch.n_tokens;
++        const int ns = (int) ubatch.n_seqs;
+         if (is_inject && dflash_inject_slots_en && !graph_reuse_disable &&
+-            ubatch.n_seqs == 1 && nt >= SMALL_SLOT_MIN_T && nt <= SMALL_SLOT_MAX_T) {
++            ns >= 1 && ns <= SMALL_SLOT_MAX_SEQS &&
++            nt >= SMALL_SLOT_MIN_T && nt <= SMALL_SLOT_MAX_T) {
+             select_sched_slot(false);
+-            select_small_slot(nt - SMALL_SLOT_MIN_T);
++            select_small_slot_for_key(((uint32_t) ns << 8) | (uint32_t) nt);
+         } else {
+             select_small_slot(-1);
+             select_sched_slot(is_inject);
+         }
+     } else if (model.arch != LLM_ARCH_DFLASH) {
+-        // Patch 0056+0057: Multi-slot small-batch graph cache for dynamic speculative decode
+-        // (LLAMA_DFLASH2_ADAPTIVE [2..8] and LLAMA_DFLASH2_SUFFIX [9..16]):
+-        // First distinct T in [2..16] stays on primary reserved sched (0 extra RAM for fixed n_max=7 / AR!),
+-        // subsequent distinct T in [2..16] lazily allocate dedicated slots -> 90%+ CUDA Graph reuse!
++        // Patch 0056+0057+0073: Multi-slot small-batch graph cache for dynamic speculative decode
++        // and multi-user concurrency (n_seqs in [1..4], T in [2..32], keyed by (n_seqs, T) with LRU cap 24):
++        // First distinct key stays on primary reserved sched (0 extra RAM for fixed n_max / AR!).
+         static const bool multi_slot_en = []() {
+             const char * e = std::getenv("LLAMA_MULTI_SLOT_GRAPH");
+             return !e || e[0] == '\0' || std::atoi(e) != 0;
+         }();
++        const int nt = (int) ubatch.n_tokens;
++        const int ns = (int) ubatch.n_seqs;
+         const bool small_ok = multi_slot_en && !graph_reuse_disable &&
+             gtype == LLM_GRAPH_TYPE_DEFAULT && n_outputs == (int32_t) ubatch.n_tokens &&
+-            ubatch.n_seqs == 1 &&
+-            (int) ubatch.n_tokens >= 2 && (int) ubatch.n_tokens <= SMALL_SLOT_MAX_T;
++            ns >= 1 && ns <= SMALL_SLOT_MAX_SEQS &&
++            nt >= 2 && nt <= SMALL_SLOT_MAX_T;
+         if (small_ok) {
+-            const int nt = (int) ubatch.n_tokens;
+-            if (primary_small_nt < 0) {
+-                primary_small_nt = nt;
++            const uint32_t key = ((uint32_t) ns << 8) | (uint32_t) nt;
++            if (primary_small_key == 0) {
++                primary_small_key = key;
+             }
+-            if (nt == primary_small_nt) {
++            if (key == primary_small_key) {
+                 select_small_slot(-1);
+             } else {
+-                select_small_slot(nt - SMALL_SLOT_MIN_T);
++                select_small_slot_for_key(key);
+             }
+         } else {
+             select_small_slot(-1);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 6e12a63..38b9503 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -307,6 +307,7 @@ private:
+     llm_graph_result * get_gf_res_prev();
+     void select_sched_slot(bool use_alt);
+     void select_small_slot(int slot_idx);
++    int  select_small_slot_for_key(uint32_t key);
+     void reset_small_slots();
+ 
+     llm_graph_params graph_params(
+@@ -486,19 +487,25 @@ private:
+     bool                   sched_slot_is_alt = false;
+     bool                   ctx_synced        = true; // Patch 0053: skip redundant synchronize() across 8x get_sampled_token_ith()!
+ 
+-    // Patch 0056: Multi-slot small-batch (sched, gf_res) cache for dynamic speculative decode (LLAMA_DFLASH2_ADAPTIVE):
+-    // Keeps distinct persistent graphs for n_tokens in [2..8] (first seen T stays on primary sched -> 0 extra RAM when fixed n_max!).
++    // Patch 0056+0073: Multi-slot small-batch (sched, gf_res) cache for dynamic speculative decode
++    // and multi-user concurrency (ubatch.n_seqs <= 4, n_tokens <= 32).
++    // Keyed by (n_seqs << 8) | n_tokens with LRU eviction at SMALL_SLOT_COUNT (24) so memory stays
++    // strictly bounded and first seen key stays on primary reserved sched (0 extra RAM when fixed!).
+     struct small_sched_slot {
+         ggml_backend_sched_ptr sched;
+         llm_graph_result_ptr   gf_res;
+         llm_graph_result *     gf_res_active = nullptr;
++        uint32_t               key           = 0;
++        uint64_t               last_used     = 0;
+     };
+-    static constexpr int SMALL_SLOT_MIN_T = 1;
+-    static constexpr int SMALL_SLOT_MAX_T = 16;
+-    static constexpr int SMALL_SLOT_COUNT = SMALL_SLOT_MAX_T - SMALL_SLOT_MIN_T + 1;
++    static constexpr int SMALL_SLOT_MIN_T    = 1;
++    static constexpr int SMALL_SLOT_MAX_T    = 32;
++    static constexpr int SMALL_SLOT_MAX_SEQS = 4;
++    static constexpr int SMALL_SLOT_COUNT    = 24;
+     std::array<small_sched_slot, SMALL_SLOT_COUNT> small_slots;
+-    int     active_small_slot = -1; // -1 = primary reserved sched
+-    int     primary_small_nt  = -1; // first small T seen stays on primary sched
++    int      active_small_slot = -1; // -1 = primary reserved sched
++    uint32_t primary_small_key = 0;  // first small (n_seqs, T) seen stays on primary sched
++    uint64_t small_slot_tick   = 0;
+     int64_t t_graph_build_us  = 0;
+     int64_t t_graph_alloc_us  = 0;
+     int32_t n_graph_builds    = 0;
+-- 
+2.45.2
+

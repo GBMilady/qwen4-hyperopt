@@ -91,7 +91,14 @@ export LLAMA_PLE_CACHE="${LLAMA_PLE_CACHE:-$PLE_CACHE}"
 [[ "$PLE_STATS" == "1" ]] && export LLAMA_PLE_CACHE_STATS=1
 
 # Compact QSA indexer + Tiered Cold KV (1M Q8_0)
-export LLAMA_QSA_COMPACT_IDX="${LLAMA_QSA_COMPACT_IDX:-1}"
+# Patch 0023 compact_idx assumes single-sequence cell alignment (rep/4 & 4096-row raw ring),
+# so only enable it when PARALLEL==1; for PARALLEL>1, enable -kvu (--kv-unified) so n_stream==1
+# keeps Tiered Cold KV active and allows cross-slot prefix sharing.
+if [[ "$PARALLEL" -gt 1 ]]; then
+    export LLAMA_QSA_COMPACT_IDX="${LLAMA_QSA_COMPACT_IDX:-0}"
+else
+    export LLAMA_QSA_COMPACT_IDX="${LLAMA_QSA_COMPACT_IDX:-1}"
+fi
 export LLAMA_QSA_IDX_TYPE="${LLAMA_QSA_IDX_TYPE:-$IDX_TYPE}"
 export LLAMA_QSA_COLD_KV="${LLAMA_QSA_COLD_KV:-$COLD_KV}"
 export LLAMA_QSA_COLD_RAM_MB="${LLAMA_QSA_COLD_RAM_MB:-$COLD_RAM_MB}"
@@ -100,6 +107,9 @@ export LLAMA_QSA_COLD_MAX_UBATCH="${LLAMA_QSA_COLD_MAX_UBATCH:-$COLD_MAX_UBATCH}
 [[ "$COLD_STATS" == "1" ]] && export LLAMA_QSA_COLD_STATS=1
 
 SERVER_EXTRA=()
+if [[ "$PARALLEL" -gt 1 ]]; then
+    SERVER_EXTRA+=(-kvu)
+fi
 if [[ "$IDLE_COMPACT" == "1" && "$PRESERVE_THINK" == "0" ]]; then
     export LLAMA_SERVER_IDLE_THINK_COMPACT="${LLAMA_SERVER_IDLE_THINK_COMPACT:-1}"
     SERVER_EXTRA+=(--no-reasoning-preserve)
