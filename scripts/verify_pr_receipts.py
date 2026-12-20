@@ -458,6 +458,39 @@ def check_local_path_leaks(repo_root: Path, base_ref: Optional[str] = None) -> T
     return len(errors) == 0, errors
 
 
+def check_1m_cold_ubatch_guard(repo_root: Path) -> Tuple[bool, List[str]]:
+    """Static regression gate: ensure run_qwen4_m3pro.sh auto-unclamps LLAMA_QSA_COLD_MAX_UBATCH=512
+    for <=2M cold-KV contexts so Patch 0061's 63-tok ultra-long-ctx clamp cannot silently regress 1M prefill."""
+    errors: List[str] = []
+    launcher = repo_root / "scripts" / "run_qwen4_m3pro.sh"
+    if not launcher.is_file():
+        errors.append("scripts/run_qwen4_m3pro.sh missing (cannot verify 1M cold-KV ubatch guard)")
+    else:
+        text = launcher.read_text(encoding="utf-8", errors="replace")
+        if "LLAMA_QSA_COLD_MAX_UBATCH" not in text:
+            errors.append(
+                "scripts/run_qwen4_m3pro.sh missing LLAMA_QSA_COLD_MAX_UBATCH auto-unclamp "
+                "(1M cold-KV prefill silently clamps to 63-tok ubatches without it!)"
+            )
+        if "--cold-max-ubatch" not in text:
+            errors.append("scripts/run_qwen4_m3pro.sh missing --cold-max-ubatch CLI override")
+        if "LLAMA_QSA_COLD_MAX_UBATCH:-512" not in text:
+            errors.append(
+                "scripts/run_qwen4_m3pro.sh must default LLAMA_QSA_COLD_MAX_UBATCH to 512 for <=2M ctx"
+            )
+
+    bench = repo_root / "scripts" / "bench_suite.py"
+    if bench.is_file():
+        btext = bench.read_text(encoding="utf-8", errors="replace")
+        if "run_prefill_1m_regression" not in btext or "--prefill-1m-regression" not in btext:
+            errors.append("scripts/bench_suite.py missing --prefill-1m-regression live A/B harness")
+
+    print(
+        f"[{'PASS' if not errors else 'FAIL'}] 1M cold-KV prefill ubatch regression guard"
+    )
+    return len(errors) == 0, errors
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Verify qwen4-hyperopt PR patch hygiene, Lean 4 zero-sorry, receipt JSON schema, and zero local path leaks."
@@ -526,6 +559,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     ok4, err4 = check_local_path_leaks(repo_root, base_ref=args.base_ref or None)
     all_errors.extend(err4)
+
+    ok5, err5 = check_1m_cold_ubatch_guard(repo_root)
+    all_errors.extend(err5)
 
     if all_errors:
         print("\nVerification FAILED with diagnostics:", file=sys.stderr)

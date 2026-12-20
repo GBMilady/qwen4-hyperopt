@@ -16,10 +16,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path("/Volumes/External NVMe/Models")
+ROOT = Path(__file__).resolve().parent.parent
 LLAMA_BIN = ROOT / "llama.cpp" / "build" / "bin"
 
 CANONICAL_PROMPTS = {
@@ -124,6 +125,107 @@ def run_greedy_verify(bin_dir: Path, model: Path, extra_args: list[str], env: di
     return results
 
 
+def run_prefill_1m_regression(
+    bin_dir: Path,
+    model: Path,
+    env: dict,
+    ctx_size: int = 1048576,
+    slab_cells: int = 131072,
+    prompt_words: int = 1600,
+    min_speedup: float = 1.25,
+    min_unclamped_tps: float = 350.0,
+    extra_args: list[str] | None = None,
+) -> dict:
+    """Regression check for 1M Tiered Cold QSA prefill ubatch clamping (Patch 0061/0065/0070).
+
+    Compares 1M-ctx prefill speed with LLAMA_QSA_COLD_MAX_UBATCH unset (reproducing the
+    conservative 63-tok clamp) vs LLAMA_QSA_COLD_MAX_UBATCH=512, asserting both the
+    speedup ratio and absolute unclamped prefill floor so the -65% regression cannot
+    silently reappear.
+    """
+    prompt_text = " ".join(f"token{i}" for i in range(prompt_words)) + "\nSummarize."
+    arms: dict[str, dict] = {}
+    with tempfile.TemporaryDirectory(prefix="qsa_prefill_1m_reg_") as td:
+        prompt_file = Path(td) / "prompt_8k.txt"
+        prompt_file.write_text(prompt_text, encoding="utf-8")
+
+        for arm_name, max_ub in (("clamped_default", None), ("unclamped_512", "512")):
+            cold_dir = Path(td) / f"cold_{arm_name}"
+            cold_dir.mkdir(parents=True, exist_ok=True)
+            arm_env = env.copy()
+            arm_env.setdefault("GGML_METAL_SPIN_MS", "20")
+            arm_env.setdefault("GGML_METAL_KEEPALIVE_MS", "500")
+            arm_env.setdefault("GGML_METAL_N_CB", "2")
+            arm_env.setdefault("GGML_METAL_BITPLANE_LMHEAD", "1")
+            arm_env["LLAMA_QSA_COMPACT_IDX"] = "1"
+            arm_env["LLAMA_PLE_CACHE"] = "1"
+            arm_env["LLAMA_QSA_COLD_KV"] = str(slab_cells)
+            arm_env["LLAMA_QSA_COLD_RAM_MB"] = "2048"
+            arm_env["LLAMA_QSA_COLD_DIR"] = str(cold_dir)
+            arm_env["LLAMA_QSA_IDX_TYPE"] = "q8_0"
+            if max_ub is None:
+                arm_env.pop("LLAMA_QSA_COLD_MAX_UBATCH", None)
+            else:
+                arm_env["LLAMA_QSA_COLD_MAX_UBATCH"] = max_ub
+
+            cmd = [
+                str(bin_dir / "llama-cli"),
+                "-m", str(model),
+                "-ngl", "99",
+                "-fa", "on",
+                "--no-warmup",
+                "-t", "6",
+                "-c", str(ctx_size),
+                "-fit", "off",
+                "-ctk", "q8_0",
+                "-ctv", "q8_0",
+                "-f", str(prompt_file),
+                "-n", "4",
+                "--temp", "0",
+                "--single-turn",
+                "--simple-io",
+                "--no-display-prompt",
+            ] + (extra_args or [])
+            rc, out, err, dt = run_cmd(cmd, env=arm_env, timeout=300)
+            combined = out + "\n" + err
+            pr_m = re.search(r"Prompt:\s*([\d.]+)\s*t/s", combined)
+            gen_m = re.search(r"Generation:\s*([\d.]+)\s*t/s", combined)
+            pp_tps = float(pr_m.group(1)) if pr_m else None
+            tg_tps = float(gen_m.group(1)) if gen_m else None
+            entry = {
+                "rc": rc,
+                "max_ubatch_env": max_ub,
+                "pp_tps": pp_tps,
+                "tg_tps": tg_tps,
+                "wall_s": round(dt, 2),
+            }
+            if rc != 0:
+                entry["stderr_tail"] = err[-1000:]
+            arms[arm_name] = entry
+
+    c_tps = arms["clamped_default"].get("pp_tps")
+    u_tps = arms["unclamped_512"].get("pp_tps")
+    speedup = round(u_tps / c_tps, 3) if (c_tps and u_tps and c_tps > 0) else None
+    passed = (
+        arms["clamped_default"]["rc"] == 0
+        and arms["unclamped_512"]["rc"] == 0
+        and speedup is not None
+        and speedup >= min_speedup
+        and u_tps is not None
+        and u_tps >= min_unclamped_tps
+    )
+    return {
+        "ctx_size": ctx_size,
+        "slab_cells": slab_cells,
+        "prompt_words": prompt_words,
+        "min_speedup": min_speedup,
+        "min_unclamped_tps": min_unclamped_tps,
+        "speedup": speedup,
+        "passed": passed,
+        "arms": arms,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="Benchmark & lossless verification runner.")
     ap.add_argument("--tag", required=True, help="Experiment tag (e.g. E001_baseline)")
@@ -136,6 +238,10 @@ def main():
     ap.add_argument("--tg", default="128")
     ap.add_argument("--skip-bench", action="store_true")
     ap.add_argument("--skip-verify", action="store_true")
+    ap.add_argument("--prefill-1m-regression", action="store_true", help="Run 1M cold-KV prefill A/B (unset vs LLAMA_QSA_COLD_MAX_UBATCH=512)")
+    ap.add_argument("--cold-slab", type=int, default=131072, help="Cold-KV GPU slab size for --prefill-1m-regression")
+    ap.add_argument("--min-speedup", type=float, default=1.25, help="Min unclamped/clamped speedup ratio for --prefill-1m-regression")
+    ap.add_argument("--min-pp-tps", type=float, default=350.0, help="Min unclamped 1M prefill tok/s floor for --prefill-1m-regression")
     ap.add_argument("--bench-arg", action="append", default=[], help="Extra args for llama-bench")
     ap.add_argument("--cli-arg", action="append", default=[], help="Extra args for llama-cli")
     ap.add_argument("--env", action="append", default=[], help="KEY=VAL env vars")
@@ -177,9 +283,33 @@ def main():
         for k, v in artifact["greedy_verify"].items():
             print(f"  [{k}] sha256={v['sha256'][:16]}  tg={v['tg_tps']} t/s  pp={v['pp_tps']} t/s  rc={v['rc']}")
 
+    reg_failed = False
+    if args.prefill_1m_regression:
+        print(f"[{args.tag}] Running 1M cold-KV prefill ubatch regression check ({args.bin_dir})...")
+        reg = run_prefill_1m_regression(
+            args.bin_dir,
+            args.model,
+            env,
+            slab_cells=args.cold_slab,
+            min_speedup=args.min_speedup,
+            min_unclamped_tps=args.min_pp_tps,
+            extra_args=args.cli_arg,
+        )
+        artifact["prefill_1m_regression"] = reg
+        c = reg["arms"]["clamped_default"]
+        u = reg["arms"]["unclamped_512"]
+        print(
+            f"  [1M prefill] clamped={c['pp_tps']} t/s | unclamped_512={u['pp_tps']} t/s | "
+            f"speedup={reg['speedup']}x | status={'PASS' if reg['passed'] else 'FAIL'}"
+        )
+        if not reg["passed"]:
+            reg_failed = True
+
     out_path = ROOT / "benchmarks" / f"{ts}_{args.tag}.json"
     out_path.write_text(json.dumps(artifact, indent=2))
     print(f"Saved artifact: {out_path}")
+    if reg_failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
