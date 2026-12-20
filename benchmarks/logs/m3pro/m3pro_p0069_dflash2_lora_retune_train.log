@@ -1,0 +1,49 @@
+Device: mps (dtype=torch.bfloat16)
+Loaded dataset: {'n_seqs': 36, 'seq_len': 512, 'n_extract': 5, 'n_embd': 2048, 'top_k': 32, 'n_vocab': 248320, 'mask_tok': 248077, 'target_layers': [20, 24, 28, 32, 36]}
+Trainable LoRA params: 3,670,016 (rank=16, selector_rank=32, alpha=32.0)
+Stratified split: 30 train seqs, 6 val seqs ([5, 11, 17, 23, 29, 35])
+
+=== BEFORE RETUNING (Base DFlash2) ===
+  Val (96 blocks, B=12): full-block mean_len=2.927 (mean_acc=1.927/11)
+  Per-pos exact survival: p1=0.74 p2=0.47 p3=0.30 p4=0.19 p5=0.10 p6=0.06 p7=0.03 p8=0.02 p9=0.01 p10=0.00 p11=0.00
+  Calibrated tau=0.15: best LLAMA_DFLASH2_CONF_TEMP=1.50 -> avg_M=3.07, mean_len=2.781 (proxy=2.348)
+  Calibrated tau=0.20: best LLAMA_DFLASH2_CONF_TEMP=1.50 -> avg_M=2.74, mean_len=2.750 (proxy=2.362)
+
+Position weights (gamma=0.85): [1.982, 1.684, 1.432, 1.217, 1.034, 0.879, 0.747, 0.635, 0.54, 0.459, 0.39]
+  step    1/240 | loss=6.0735 (unary=4.1429, sel=1.9306) | lr=4.17e-06 | 1.5s
+  step   30/240 | loss=6.1215 (unary=3.9683, sel=2.1532) | lr=4.99e-05 | 6.5s
+  step   60/240 | loss=3.3827 (unary=2.5176, sel=0.8651) | lr=4.70e-05 | 11.6s
+  Val (96 blocks, B=12): full-block mean_len=2.948 (mean_acc=1.948/11)
+  Per-pos exact survival: p1=0.74 p2=0.47 p3=0.30 p4=0.18 p5=0.11 p6=0.07 p7=0.04 p8=0.02 p9=0.01 p10=0.00 p11=0.00
+  Calibrated tau=0.15: best LLAMA_DFLASH2_CONF_TEMP=1.50 -> avg_M=2.99, mean_len=2.823 (proxy=2.394)
+  Calibrated tau=0.20: best LLAMA_DFLASH2_CONF_TEMP=1.30 -> avg_M=3.04, mean_len=2.823 (proxy=2.387)
+  * New best val mean_len=2.948 (checkpoint saved)
+  step   90/240 | loss=5.2320 (unary=3.6281, sel=1.6039) | lr=4.04e-05 | 27.2s
+  step  120/240 | loss=3.6041 (unary=2.6216, sel=0.9825) | lr=3.14e-05 | 32.3s
+  Val (96 blocks, B=12): full-block mean_len=3.010 (mean_acc=2.010/11)
+  Per-pos exact survival: p1=0.73 p2=0.46 p3=0.31 p4=0.20 p5=0.14 p6=0.09 p7=0.05 p8=0.02 p9=0.01 p10=0.00 p11=0.00
+  Calibrated tau=0.15: best LLAMA_DFLASH2_CONF_TEMP=1.30 -> avg_M=3.10, mean_len=2.844 (proxy=2.397)
+  Calibrated tau=0.20: best LLAMA_DFLASH2_CONF_TEMP=0.95 -> avg_M=3.82, mean_len=2.958 (proxy=2.406)
+  * New best val mean_len=3.010 (checkpoint saved)
+  step  150/240 | loss=4.0406 (unary=2.6888, sel=1.3519) | lr=2.17e-05 | 47.8s
+  step  180/240 | loss=4.1912 (unary=3.1984, sel=0.9928) | lr=1.30e-05 | 53.0s
+  Val (96 blocks, B=12): full-block mean_len=3.073 (mean_acc=2.073/11)
+  Per-pos exact survival: p1=0.72 p2=0.47 p3=0.33 p4=0.22 p5=0.14 p6=0.10 p7=0.06 p8=0.02 p9=0.01 p10=0.00 p11=0.00
+  Calibrated tau=0.15: best LLAMA_DFLASH2_CONF_TEMP=1.00 -> avg_M=3.99, mean_len=3.021 (proxy=2.437)
+  Calibrated tau=0.20: best LLAMA_DFLASH2_CONF_TEMP=1.15 -> avg_M=3.08, mean_len=2.875 (proxy=2.426)
+  * New best val mean_len=3.073 (checkpoint saved)
+  step  210/240 | loss=4.3743 (unary=3.1340, sel=1.2404) | lr=7.11e-06 | 68.7s
+  step  240/240 | loss=3.3807 (unary=2.4105, sel=0.9702) | lr=5.00e-06 | 73.9s
+  Val (96 blocks, B=12): full-block mean_len=3.031 (mean_acc=2.031/11)
+  Per-pos exact survival: p1=0.72 p2=0.47 p3=0.33 p4=0.21 p5=0.12 p6=0.09 p7=0.05 p8=0.02 p9=0.01 p10=0.00 p11=0.00
+  Calibrated tau=0.15: best LLAMA_DFLASH2_CONF_TEMP=1.00 -> avg_M=3.99, mean_len=2.990 (proxy=2.412)
+  Calibrated tau=0.20: best LLAMA_DFLASH2_CONF_TEMP=1.00 -> avg_M=3.46, mean_len=2.906 (proxy=2.407)
+
+=== AFTER RETUNING (Best Val Checkpoint: DFlash2 + LoRA + selector_hidden) ===
+  Val (96 blocks, B=12): full-block mean_len=3.073 (mean_acc=2.073/11)
+  Per-pos exact survival: p1=0.72 p2=0.47 p3=0.33 p4=0.22 p5=0.14 p6=0.10 p7=0.06 p8=0.02 p9=0.01 p10=0.00 p11=0.00
+  Calibrated tau=0.15: best LLAMA_DFLASH2_CONF_TEMP=1.00 -> avg_M=3.99, mean_len=3.021 (proxy=2.437)
+  Calibrated tau=0.20: best LLAMA_DFLASH2_CONF_TEMP=1.15 -> avg_M=3.08, mean_len=2.875 (proxy=2.426)
+
+DELTA mean_len (B=12): 2.927 -> 3.073 (+0.146 tok/step!)
+Wrote GGUF v3 LoRA adapter: /tmp/dflash2_retuned_b12_lora.gguf (7.35 MB, 94 tensors, alpha=32.0)

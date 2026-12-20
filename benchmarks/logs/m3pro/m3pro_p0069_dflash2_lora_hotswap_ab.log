@@ -1,0 +1,46 @@
+
+=== BASE_DFLASH2 (no draft LoRA) ===
+  [CPP_KERNEL ] tok= 512 tps= 55.69 acc= 49.9% ( 373/ 748) sha=7eb8f3cacb50
+  [JSON_SVC   ] tok= 512 tps= 93.34 acc= 66.4% ( 443/ 667) sha=6fa994b6a7f0
+  [MATH_CRT   ] tok= 512 tps= 97.76 acc= 73.1% ( 444/ 607) sha=2cde0f740831
+  AGG BASE_DFLASH2 (no draft LoRA): tok=1536 agg_tps=77.27 agg_acc=62.3% (1260/2022)
+
+=== LIVE HOT-SWAP TEST WHILE TARGET KV + GDN STAY WARM ===
+  Turn 1 (pre-swap): prompt_n=1760 cache_n=0 pred_n=20 ans="Based on the telemetry log provided, item_77's latency is **"
+  POST /draft-lora-adapters (COLD load): {'ok': True, 'swap_ms': 13.073, 'n_active': 1, 'target_kv_preserved': True} (HTTP 14.02 ms)
+  POST /draft-lora-adapters (UNLOAD)   : {'ok': True, 'swap_ms': 0.106, 'n_active': 0, 'target_kv_preserved': True} (HTTP 0.61 ms)
+  POST /draft-lora-adapters (WARM swap): {'ok': True, 'swap_ms': 0.124, 'n_active': 1, 'target_kv_preserved': True} (HTTP 0.57 ms)
+  GET  /draft-lora-adapters            : [{'id': 0, 'path': '/tmp/dflash2_retuned_b12_lora.gguf', 'scale': 1.0}]
+  Turn 2 (post-swap!): cache_n=1779 prompt_n=23 prompt_ms=382.1ms ans="item_105's latency is **115ms**."
+
+=== RETUNED_DFLASH2_LORA (scale=1.0) ===
+  [CPP_KERNEL ] tok= 512 tps= 56.47 acc= 53.9% ( 371/ 688) sha=7eb8f3cacb50
+  [JSON_SVC   ] tok= 512 tps= 96.14 acc= 68.3% ( 442/ 647) sha=6fa994b6a7f0
+  [MATH_CRT   ] tok= 512 tps=104.94 acc= 76.2% ( 446/ 585) sha=2cde0f740831
+  AGG RETUNED_DFLASH2_LORA (scale=1.0): tok=1536 agg_tps=79.86 agg_acc=65.6% (1259/1920)
+
+SUMMARY Patch 0069:
+  Cold swap: 13.07 ms | Warm swap: 0.12 ms | Turn-2 cache_n=1779 (prompt_n=23)
+  SHA-256 Greedy Parity (LoRA vs Base): 3/3 bit-exact!
+  Eval B=12 tau=0.15: Base=77.27 t/s (62.3% acc) -> Retuned LoRA=79.86 t/s (65.6% acc)
+   [srv] 0.45.532.434 I slot print_timing: id  0 | task 0 | draft acceptance = 0.47059 (    8 accepted /    17 generated), mean len =  3.67
+   [srv] 0.45.936.097 I log_bypass_stats: seq=0 draft_calls=3 avg_M=8.67 tau_cuts=2 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.55.112.136 I slot print_timing: id  0 | task 7 | draft acceptance = 0.49866 (  373 accepted /   748 generated), mean len =  3.70
+   [srv] 0.55.550.709 I log_bypass_stats: seq=0 draft_calls=138 avg_M=5.46 tau_cuts=132 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 1.01.025.282 I slot print_timing: id  0 | task 149 | draft acceptance = 0.66417 (  443 accepted /   667 generated), mean len =  7.51
+   [srv] 1.01.448.942 I log_bypass_stats: seq=0 draft_calls=68 avg_M=9.88 tau_cuts=23 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 1.06.676.117 I slot print_timing: id  0 | task 221 | draft acceptance = 0.73147 (  444 accepted /   607 generated), mean len =  7.63
+   [srv] 1.10.465.549 I log_bypass_stats: seq=0 draft_calls=67 avg_M=9.19 tau_cuts=34 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 1.11.001.089 I slot print_timing: id  0 | task 292 | draft acceptance = 0.34146 (   14 accepted /    41 generated), mean len =  3.80
+   [srv] 1.11.023.800 I spec common_specu: draft LoRA hot-swap: 1 active adapter(s) in 13.07 ms (target KV/GDN preserved!)
+   [srv] 1.11.024.766 I spec common_specu: draft LoRA hot-swap: 0 active adapter(s) in 0.11 ms (target KV/GDN preserved!)
+   [srv] 1.11.025.585 I spec common_specu: draft LoRA hot-swap: 1 active adapter(s) in 0.12 ms (target KV/GDN preserved!)
+   [srv] 1.11.409.384 I log_bypass_stats: seq=0 draft_calls=5 avg_M=8.20 tau_cuts=4 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 1.11.710.197 I slot print_timing: id  0 | task 306 | draft acceptance = 0.66667 (   12 accepted /    18 generated), mean len =  7.00
+   [srv] 1.12.106.874 I log_bypass_stats: seq=0 draft_calls=2 avg_M=9.00 tau_cuts=1 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 1.21.155.859 I slot print_timing: id  0 | task 312 | draft acceptance = 0.53924 (  371 accepted /   688 generated), mean len =  3.65
+   [srv] 1.21.523.806 I log_bypass_stats: seq=0 draft_calls=140 avg_M=4.93 tau_cuts=137 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 1.26.838.926 I slot print_timing: id  0 | task 456 | draft acceptance = 0.68315 (  442 accepted /   647 generated), mean len =  7.41
+   [srv] 1.27.193.247 I log_bypass_stats: seq=0 draft_calls=69 avg_M=9.45 tau_cuts=32 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 1.32.062.902 I slot print_timing: id  0 | task 529 | draft acceptance = 0.76239 (  446 accepted /   585 generated), mean len =  7.86
+   [srv] 1.32.073.745 I log_bypass_stats: seq=0 draft_calls=65 avg_M=9.14 tau_cuts=34 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00

@@ -74,12 +74,15 @@ impl.Bind(ref.component("benchmark_roofline")) {
     owns = [
         impl.glob("scripts/inspect_gguf.py", purpose = "Universal GGUF header parser and hardware memory-bandwidth roofline calculator.")
         impl.glob("scripts/bench_suite.py", purpose = "Reproducible llama-bench and canonical 3-prompt greedy SHA-256 verification runner.")
+        impl.glob("scripts/train_dflash2_lora.py", purpose = "PyTorch CUDA/MPS DFlash2 LoRA retuner (joint selector_hidden + gamma=0.85 + full-vocab top-K KL + conf_temp calibration + GGUF v3 LoRA export).")
     ]
     code = [
         impl.file("scripts/bench_longctx_dflash2.cpp", purpose = "C++ extreme-context 0K-33.55M W1-W5, unique-code, Two-Hop, and Dual-Seq Tree benchmark harness.")
         impl.file("scripts/run_qwen4_m3pro.sh", purpose = "Turnkey macOS Apple Silicon launcher for 0K/1M/8M/16M lossless CLI, server, and vision runs.")
         impl.file("scripts/colab_a100_gauntlet.sh", purpose = "Automated multi-depth NVIDIA A100 gauntlet execution driver.")
         impl.file("scripts/bench_metal_kernels.cpp", purpose = "Exact-shape Apple9 Metal kernel microbenchmark and CPU numerical verifier.")
+        impl.file("scripts/harvest_dflash2_data.cpp", purpose = "C++ libllama teacher hc_mixed feature and top-K logit harvester for DFlash2 LoRA retuning.")
+        impl.file("scripts/export_gguf_tensors.cpp", purpose = "C++ libggml exact dequantizing GGUF tensor exporter for DFlash2 LoRA retuning.")
     ]
 }
 
