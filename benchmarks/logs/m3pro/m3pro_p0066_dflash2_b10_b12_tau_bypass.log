@@ -1,0 +1,99 @@
+=== PART 2A: DFlash2 B=8 vs B=10 vs B=12 + p_cum<tau Gate (Greedy T=0) ===
+
+--- B8_base (env={'LLAMA_DFLASH2_STATS': '1'}, n_max=7, temp=0.0) ---
+  [JSON_SCHEMA ] tok= 640 tps= 78.44 acc= 71.9% ( 532/ 740) sha=19cf2c046326
+  [PY_BOILER   ] tok= 640 tps= 81.59 acc= 71.0% ( 530/ 747) sha=71308bb013ae
+  [MATH_CRT    ] tok= 545 tps= 92.81 acc= 78.2% ( 460/ 588) sha=7f3af48bce6d
+  AGG B8_base: tok=1825 ms=21840 agg_tps=83.56 agg_acc=73.3%
+   [srv] 0.03.089.363 I slot print_timing: id  0 | task 0 | draft acceptance = 0.57143 (    8 accepted /    14 generated), mean len =  3.67
+   [srv] 0.03.558.434 I log_bypass_stats: seq=0 draft_calls=3 avg_M=7.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.11.705.057 I slot print_timing: id  0 | task 7 | draft acceptance = 0.71892 (  532 accepted /   740 generated), mean len =  5.97
+   [srv] 0.12.236.791 I log_bypass_stats: seq=0 draft_calls=107 avg_M=7.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.20.069.102 I slot print_timing: id  0 | task 118 | draft acceptance = 0.70950 (  530 accepted /   747 generated), mean len =  5.91
+   [srv] 0.20.540.448 I log_bypass_stats: seq=0 draft_calls=108 avg_M=7.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.26.402.988 I slot print_timing: id  0 | task 231 | draft acceptance = 0.78231 (  460 accepted /   588 generated), mean len =  6.48
+   [srv] 0.26.419.046 I log_bypass_stats: seq=0 draft_calls=84 avg_M=7.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+
+--- B10_tau020 (env={'LLAMA_DFLASH2_BLOCK_SIZE': '10', 'LLAMA_DFLASH2_TAU': '0.20', 'LLAMA_DFLASH2_STATS': '1'}, n_max=9, temp=0.0) ---
+  [JSON_SCHEMA ] tok= 640 tps= 77.56 acc= 66.1% ( 536/ 811) sha=f6c670db89a6
+  [PY_BOILER   ] tok= 640 tps= 92.98 acc= 69.7% ( 538/ 772) sha=71308bb013ae
+  [MATH_CRT    ] tok= 545 tps=105.57 acc= 79.8% ( 469/ 588) sha=7f3af48bce6d
+  AGG B10_tau020: tok=1825 ms=20265 agg_tps=90.06 agg_acc=71.1%
+   [srv] 0.01.970.698 I slot print_timing: id  0 | task 0 | draft acceptance = 0.53333 (    8 accepted /    15 generated), mean len =  3.67
+   [srv] 0.02.325.602 I log_bypass_stats: seq=0 draft_calls=3 avg_M=7.00 tau_cuts=1 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.10.564.769 I slot print_timing: id  0 | task 7 | draft acceptance = 0.66091 (  536 accepted /   811 generated), mean len =  6.20
+   [srv] 0.10.972.012 I log_bypass_stats: seq=0 draft_calls=103 avg_M=7.91 tau_cuts=29 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.17.844.772 I slot print_timing: id  0 | task 114 | draft acceptance = 0.69689 (  538 accepted /   772 generated), mean len =  6.38
+   [srv] 0.18.229.766 I log_bypass_stats: seq=0 draft_calls=100 avg_M=7.72 tau_cuts=41 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.23.382.661 I slot print_timing: id  0 | task 219 | draft acceptance = 0.79762 (  469 accepted /   588 generated), mean len =  7.25
+   [srv] 0.23.384.202 I log_bypass_stats: seq=0 draft_calls=75 avg_M=7.84 tau_cuts=30 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+
+--- B12_tau015 (env={'LLAMA_DFLASH2_BLOCK_SIZE': '12', 'LLAMA_DFLASH2_TAU': '0.15', 'LLAMA_DFLASH2_STATS': '1'}, n_max=11, temp=0.0) ---
+  [JSON_SCHEMA ] tok= 640 tps= 90.35 acc= 61.3% ( 545/ 889) sha=19cf2c046326
+  [PY_BOILER   ] tok= 640 tps= 74.48 acc= 60.4% ( 540/ 894) sha=71308bb013ae
+  [MATH_CRT    ] tok= 545 tps= 97.67 acc= 73.4% ( 474/ 646) sha=7f3af48bce6d
+  AGG B12_tau015: tok=1825 ms=21221 agg_tps=86.00 agg_acc=64.2%
+   [srv] 0.01.938.264 I slot print_timing: id  0 | task 0 | draft acceptance = 0.47059 (    8 accepted /    17 generated), mean len =  3.67
+   [srv] 0.02.300.768 I log_bypass_stats: seq=0 draft_calls=3 avg_M=8.67 tau_cuts=2 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.09.372.977 I slot print_timing: id  0 | task 7 | draft acceptance = 0.61305 (  545 accepted /   889 generated), mean len =  6.80
+   [srv] 0.09.772.016 I log_bypass_stats: seq=0 draft_calls=94 avg_M=9.64 tau_cuts=35 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.18.351.396 I slot print_timing: id  0 | task 105 | draft acceptance = 0.60403 (  540 accepted /   894 generated), mean len =  6.51
+   [srv] 0.18.803.957 I log_bypass_stats: seq=0 draft_calls=98 avg_M=9.12 tau_cuts=50 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.24.374.584 I slot print_timing: id  0 | task 208 | draft acceptance = 0.73375 (  474 accepted /   646 generated), mean len =  7.77
+   [srv] 0.24.389.337 I log_bypass_stats: seq=0 draft_calls=70 avg_M=9.23 tau_cuts=36 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+
+--- B12_tau020_ct085 (env={'LLAMA_DFLASH2_BLOCK_SIZE': '12', 'LLAMA_DFLASH2_TAU': '0.20', 'LLAMA_DFLASH2_CONF_TEMP': '0.85', 'LLAMA_DFLASH2_STATS': '1'}, n_max=11, temp=0.0) ---
+  [JSON_SCHEMA ] tok= 640 tps= 86.32 acc= 61.0% ( 545/ 894) sha=19cf2c046326
+  [PY_BOILER   ] tok= 640 tps= 75.25 acc= 60.3% ( 540/ 896) sha=71308bb013ae
+  [MATH_CRT    ] tok= 545 tps=100.91 acc= 73.3% ( 474/ 647) sha=7f3af48bce6d
+  AGG B12_tau020_ct085: tok=1825 ms=21285 agg_tps=85.74 agg_acc=64.0%
+   [srv] 0.01.900.229 I slot print_timing: id  0 | task 0 | draft acceptance = 0.47059 (    8 accepted /    17 generated), mean len =  3.67
+   [srv] 0.02.297.801 I log_bypass_stats: seq=0 draft_calls=3 avg_M=8.67 tau_cuts=2 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.09.700.601 I slot print_timing: id  0 | task 7 | draft acceptance = 0.60962 (  545 accepted /   894 generated), mean len =  6.80
+   [srv] 0.10.080.199 I log_bypass_stats: seq=0 draft_calls=94 avg_M=9.69 tau_cuts=33 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.18.571.377 I slot print_timing: id  0 | task 105 | draft acceptance = 0.60268 (  540 accepted /   896 generated), mean len =  6.51
+   [srv] 0.19.061.796 I log_bypass_stats: seq=0 draft_calls=98 avg_M=9.14 tau_cuts=50 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.24.452.572 I slot print_timing: id  0 | task 208 | draft acceptance = 0.73261 (  474 accepted /   647 generated), mean len =  7.77
+   [srv] 0.24.454.805 I log_bypass_stats: seq=0 draft_calls=70 avg_M=9.24 tau_cuts=34 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+
+SHA-256 Greedy Parity vs B8_base:
+  B10_tau020        : 2/3 bit-exact ({'JSON_SCHEMA': 'f6c670db89a6', 'PY_BOILER': '71308bb013ae', 'MATH_CRT': '7f3af48bce6d'})
+  B12_tau015        : 3/3 bit-exact ({'JSON_SCHEMA': '19cf2c046326', 'PY_BOILER': '71308bb013ae', 'MATH_CRT': '7f3af48bce6d'})
+  B12_tau020_ct085  : 3/3 bit-exact ({'JSON_SCHEMA': '19cf2c046326', 'PY_BOILER': '71308bb013ae', 'MATH_CRT': '7f3af48bce6d'})
+
+=== PART 2B: Adaptive DFlash2 Bypass (High-Temp T=1.2 Surreal vs Greedy T=0) ===
+
+--- AR_M1_T12 (env={}, n_max=0, temp=1.2) ---
+  [SURREAL_T12 ] tok= 512 tps= 28.28 acc=  0.0% (   0/   0) sha=17f7253c963e
+  AGG AR_M1_T12: tok=512 ms=18068 agg_tps=28.34 agg_acc=0.0%
+
+--- DFLASH2_OFF_T12 (env={'LLAMA_DFLASH2_STATS': '1'}, n_max=5, temp=1.2) ---
+  [SURREAL_T12 ] tok= 512 tps= 25.79 acc= 12.5% ( 196/1564) sha=bb32394c10c1
+  AGG DFLASH2_OFF_T12: tok=512 ms=19811 agg_tps=25.84 agg_acc=12.5%
+   [srv] 0.04.357.512 I slot print_timing: id  0 | task 0 | draft acceptance = 0.66667 (    8 accepted /    12 generated), mean len =  3.67
+   [srv] 0.04.723.180 I log_bypass_stats: seq=0 draft_calls=3 avg_M=5.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.24.534.914 I slot print_timing: id  0 | task 7 | draft acceptance = 0.12532 (  196 accepted /  1564 generated), mean len =  1.62
+   [srv] 0.24.536.798 I log_bypass_stats: seq=0 draft_calls=314 avg_M=5.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+
+--- DFLASH2_BYPASS_T12 (env={'LLAMA_DFLASH2_BYPASS': '1', 'LLAMA_DFLASH2_STATS': '1'}, n_max=5, temp=1.2) ---
+  [SURREAL_T12 ] tok= 512 tps= 26.60 acc= 13.1% (  32/ 245) sha=8b308f13db51
+  AGG DFLASH2_BYPASS_T12: tok=512 ms=19214 agg_tps=26.65 agg_acc=13.1%
+   [srv] 0.02.490.575 I slot print_timing: id  0 | task 0 | draft acceptance = 0.66667 (    8 accepted /    12 generated), mean len =  3.67
+   [srv] 0.02.845.953 I log_bypass_stats: seq=0 draft_calls=3 avg_M=5.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.22.060.419 I slot print_timing: id  0 | task 7 | draft acceptance = 0.13061 (   32 accepted /   245 generated), mean len =  1.65
+   [srv] 0.22.062.175 I log_bypass_stats: seq=0 draft_calls=49 avg_M=5.00 tau_cuts=0 bypass_steps=429 reprobes=4 reengages=2 ewma_ar_tps=27.77
+
+--- DFLASH2_BYPASS_T0 (env={'LLAMA_DFLASH2_BYPASS': '1', 'LLAMA_DFLASH2_STATS': '1'}, n_max=7, temp=0.0) ---
+  [JSON_SCHEMA ] tok= 640 tps= 84.03 acc= 71.9% ( 532/ 740) sha=19cf2c046326
+  [PY_BOILER   ] tok= 640 tps= 74.23 acc= 71.0% ( 530/ 747) sha=71308bb013ae
+  [MATH_CRT    ] tok= 545 tps= 91.70 acc= 78.2% ( 460/ 588) sha=7f3af48bce6d
+  AGG DFLASH2_BYPASS_T0: tok=1825 ms=22146 agg_tps=82.41 agg_acc=73.3%
+   [srv] 0.01.900.334 I slot print_timing: id  0 | task 0 | draft acceptance = 0.57143 (    8 accepted /    14 generated), mean len =  3.67
+   [srv] 0.02.381.134 I log_bypass_stats: seq=0 draft_calls=3 avg_M=7.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.09.985.452 I slot print_timing: id  0 | task 7 | draft acceptance = 0.71892 (  532 accepted /   740 generated), mean len =  5.97
+   [srv] 0.10.442.481 I log_bypass_stats: seq=0 draft_calls=107 avg_M=7.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.19.051.166 I slot print_timing: id  0 | task 118 | draft acceptance = 0.70950 (  530 accepted /   747 generated), mean len =  5.91
+   [srv] 0.19.492.574 I log_bypass_stats: seq=0 draft_calls=108 avg_M=7.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+   [srv] 0.25.425.347 I slot print_timing: id  0 | task 231 | draft acceptance = 0.78231 (  460 accepted /   588 generated), mean len =  6.48
+   [srv] 0.25.426.985 I log_bypass_stats: seq=0 draft_calls=84 avg_M=7.00 tau_cuts=0 bypass_steps=0 reprobes=0 reengages=0 ewma_ar_tps=0.00
+  BYPASS_T0 parity vs B8_base: 3/3 bit-exact

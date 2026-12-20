@@ -1,0 +1,27 @@
+
+=== COMPACT_OFF (COMPACT=0, chunk=512, idle_pause=4.0s) ===
+  Turn 1: prompt_n=99 pred_n=956 think_ch=348 ans_ch=4446 tps=37.11
+  Turn 2: cache_n=95 prompt_n=898 prompt_ms=2560.9ms pred_n=99 tps=50.58 sha=c96b63058a44
+  Turn 2 ans: 'Speculative decoding lets a small draft model propose several future tokens that the target model verifies in parallel, and when a proposal is rejected, "rollba'
+
+=== COMPACT_ON (COMPACT=1, chunk=512, idle_pause=4.0s) ===
+  Turn 1: prompt_n=99 pred_n=956 think_ch=348 ans_ch=4446 tps=38.69
+  Turn 2: cache_n=968 prompt_n=25 prompt_ms=350.7ms pred_n=99 tps=51.64 sha=c96b63058a44
+  Turn 2 ans: 'Speculative decoding lets a small draft model propose several future tokens that the target model verifies in parallel, and when a proposal is rejected, "rollba'
+   [srv] 0.01.518.063 I srv    load_model: idle <think>-strip KV compaction enabled (chunk=512, min_strip=16, open=248068, close=248069)
+   [srv] 0.26.826.146 I slot schedule_idl: id  0 | task -1 | queued idle <think>-strip compaction: stripping 86 reasoning tokens, re-prefilling 869 tail tokens in 512-tok chunks (ckpt @ 99)
+   [srv] 0.28.515.708 I slot idle_compact: id  0 | task -1 | idle <think>-strip compaction done: stripped 86 reasoning tokens, re-prefilled 869 tail tokens in 1689.49 ms (new n_tokens = 968)
+   [srv] 0.30.821.954 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.975 (> 0.100 thold), f_keep = 1.000
+   [srv] 0.33.087.963 I slot schedule_idl: id  0 | task -1 | queued idle <think>-strip compaction: stripping 19 reasoning tokens, re-prefilling 79 tail tokens in 512-tok chunks (ckpt @ 993)
+
+=== COMPACT_PREEMPT (COMPACT=1, chunk=64, idle_pause=0.15s) ===
+  Turn 1: prompt_n=99 pred_n=956 think_ch=348 ans_ch=4446 tps=37.05
+  Turn 2: cache_n=163 prompt_n=830 prompt_ms=1873.9ms pred_n=99 tps=51.68 sha=c96b63058a44
+  Turn 2 ans: 'Speculative decoding lets a small draft model propose several future tokens that the target model verifies in parallel, and when a proposal is rejected, "rollba'
+   [srv] 0.01.528.037 I srv    load_model: idle <think>-strip KV compaction enabled (chunk=64, min_strip=16, open=248068, close=248069)
+   [srv] 0.27.913.969 I slot schedule_idl: id  0 | task -1 | queued idle <think>-strip compaction: stripping 86 reasoning tokens, re-prefilling 869 tail tokens in 64-tok chunks (ckpt @ 99)
+   [srv] 0.28.140.155 I slot       select: id  0 | task -1 | selected slot by LCP similarity, f_sim_best = 0.164 (> 0.100 thold), f_keep = 1.000
+   [srv] 0.28.140.159 I slot abort_idle_t: id  0 | task -1 | preempted idle <think>-strip compaction (new_task) at 64/869 tail tokens (kept 163 valid cached tokens)
+   [srv] 0.31.919.305 I slot schedule_idl: id  0 | task -1 | queued idle <think>-strip compaction: stripping 19 reasoning tokens, re-prefilling 79 tail tokens in 64-tok chunks (ckpt @ 993)
+
+SUMMARY Turn-2 TTFT: OFF=2560.9ms (cache=95, prefill=898) -> ON=350.7ms (cache=968, prefill=25) | TTFT speedup=7.30x | sha_match=True

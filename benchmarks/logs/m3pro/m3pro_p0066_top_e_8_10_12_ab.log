@@ -1,0 +1,30 @@
+
+================ top_e = 8 (Metal Fused Patch 0066) ================
+  [CRT_MOD   ] pass=True  tok= 545 think_ch=  780 pred_s= 5.98s tps=90.93 acc= 86.9% (443/510) | ans='**368**'
+  [KNIGHTS   ] pass=True  tok= 347 think_ch=  710 pred_s= 5.52s tps=62.72 acc= 66.5% (266/400) | ans='**C**\n\nCheck: If C did it —\n- A ("B did it") — false\n- '
+  [PROB_DICE ] pass=True  tok= 328 think_ch=  709 pred_s= 4.66s tps=70.11 acc= 61.8% (247/400) | ans='**14/27**'
+  [FIB_MOD   ] pass=True  tok= 610 think_ch=  686 pred_s= 7.08s tps=86.03 acc= 79.8% (487/610) | ans='**0**\n\nThe Pisano period of Fibonacci numbers mod 10 is'
+  [COMB_GRID ] pass=True  tok= 165 think_ch=  230 pred_s= 2.07s tps=79.40 acc= 74.3% (130/175) | ans='**262**'
+  [HARD_POLY ] pass=True  tok= 634 think_ch=  672 pred_s= 7.18s tps=88.22 acc= 82.3% (510/620) | ans='**-1, 4**\n\n*Reasoning:* The left side factors as x(x−1)'
+  [CODE_SPSC ] pass=False tok=2048 think_ch= 7105 pred_s=39.66s tps=51.61 acc= 45.2% (1419/3136) | ans=''
+SUMMARY top_e=8: pass=6/7 tot_tok=4677 think_ch=10892 tot_pred_s=72.15s agg_tps=64.83 agg_acc=59.9%
+
+================ top_e = 10 (Metal Fused Patch 0066) ================
+  [CRT_MOD   ] pass=True  tok= 516 think_ch=  770 pred_s= 5.92s tps=87.04 acc= 87.5% (420/480) | ans='**368**'
+  [KNIGHTS   ] pass=True  tok= 277 think_ch=  525 pred_s= 4.41s tps=62.56 acc= 58.9% (206/350) | ans='**C**\n\nSince B\'s statement ("D did it") and D\'s stateme'
+  [PROB_DICE ] pass=True  tok= 291 think_ch=  622 pred_s= 4.29s tps=67.62 acc= 64.1% (221/345) | ans='**14/27**'
+  [FIB_MOD   ] pass=True  tok= 716 think_ch=  927 pred_s= 9.35s tps=76.47 acc= 82.9% (576/695) | ans='**0**'
+  [COMB_GRID ] pass=True  tok= 191 think_ch=  294 pred_s= 2.63s tps=72.37 acc= 71.0% (149/210) | ans='**262**'
+  [HARD_POLY ] pass=True  tok= 508 think_ch=  519 pred_s= 6.27s tps=80.81 acc= 80.4% (406/505) | ans='**-1, 4**\n\n*Reasoning:* The left side factors as x(x−1)'
+  [CODE_SPSC ] pass=False tok=2048 think_ch= 7592 pred_s=38.45s tps=53.23 acc= 50.8% (1468/2888) | ans='```cpp\n#pragma once\n\n#include <atomic>\n#include <cstdde'
+SUMMARY top_e=10: pass=6/7 tot_tok=4547 think_ch=11249 tot_pred_s=71.32s agg_tps=63.76 agg_acc=63.0%
+
+================ top_e = 12 (Metal Fused Patch 0066) ================
+  [CRT_MOD   ] pass=True  tok= 602 think_ch=  850 pred_s= 7.87s tps=76.33 acc= 91.3% (493/540) | ans='**368**'
+  [KNIGHTS   ] pass=True  tok= 232 think_ch=  439 pred_s= 4.11s tps=56.27 acc= 55.7% (170/305) | ans='**C**\n\nReasoning: B\'s claim ("D did it") and D\'s claim '
+  [PROB_DICE ] pass=True  tok= 414 think_ch=  943 pred_s= 6.65s tps=62.06 acc= 63.4% (314/495) | ans='**14/27**'
+  [FIB_MOD   ] pass=True  tok= 724 think_ch=  942 pred_s= 9.25s tps=78.17 acc= 84.0% (584/695) | ans='**0**'
+  [COMB_GRID ] pass=True  tok=  84 think_ch=  118 pred_s= 1.07s tps=77.88 acc= 83.8% (67/80) | ans='**262**'
+  [HARD_POLY ] pass=True  tok= 618 think_ch=  650 pred_s= 8.42s tps=73.27 acc= 85.5% (500/585) | ans='**-1, 4**\n\nSince x⁴ − 6x³ + 11x² − 6x = x(x−1)(x−2)(x−3'
+  [CODE_SPSC ] pass=False tok=2048 think_ch= 8048 pred_s=49.25s tps=41.57 acc= 39.2% (1355/3455) | ans=''
+SUMMARY top_e=12: pass=6/7 tot_tok=4722 think_ch=11990 tot_pred_s=86.61s agg_tps=54.52 agg_acc=56.6%

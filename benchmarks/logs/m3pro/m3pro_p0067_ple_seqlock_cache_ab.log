@@ -1,0 +1,16 @@
+
+=== PLE_CACHE_OFF (LLAMA_PLE_CACHE=0, B=10 tau=0.20) ===
+  [JSON_SCHEMA ] tok= 640 tps= 77.49 ms= 8245.8 sha=f6c670db89a6
+  [PY_BOILER   ] tok= 640 tps= 81.26 ms= 7863.6 sha=71308bb013ae
+  [MATH_CRT    ] tok= 545 tps= 82.85 ms= 6566.4 sha=7f3af48bce6d
+  [PROSE_LONG  ] tok= 640 tps= 60.37 ms=10585.4 sha=f053b40efa3b
+  AGG PLE_CACHE_OFF: tok=2465 ms=33261 agg_tps=74.11
+
+=== PLE_CACHE_ON (LLAMA_PLE_CACHE=1, B=10 tau=0.20) ===
+  [JSON_SCHEMA ] tok= 640 tps= 85.04 ms= 7513.7 sha=f6c670db89a6
+  [PY_BOILER   ] tok= 640 tps= 75.62 ms= 8450.6 sha=71308bb013ae
+  [MATH_CRT    ] tok= 545 tps= 96.17 ms= 5656.6 sha=7f3af48bce6d
+  [PROSE_LONG  ] tok= 640 tps= 59.53 ms=10734.8 sha=f053b40efa3b
+  AGG PLE_CACHE_ON: tok=2465 ms=32356 agg_tps=76.18
+
+PARITY (PLE_CACHE_ON vs OFF): 4/4 SHA-256 bit-exact! Speedup: 74.11 -> 76.18 t/s (+2.80%)

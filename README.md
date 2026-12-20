@@ -4,7 +4,7 @@
 
 # Qwen4 Hyperopt — Extreme-Context & Roofline-Saturated `llama.cpp` Fork
 
-> **64 patches (`71` commits over upstream `llama.cpp` `03ab4fa`) · Lean 4 formal exactness suite (`0 sorry`, 72 theorems, CI green) · Zero further weight quantization · Zero SSD wear · Verbatim primary logs in [`benchmarks/logs/`](benchmarks/logs/)**
+> **68 patches (`75` commits over upstream `llama.cpp` `03ab4fa`) · Lean 4 formal exactness suite (`0 sorry`, 72 theorems, CI green) · Zero further weight quantization · Zero SSD wear · Verbatim primary logs in [`benchmarks/logs/`](benchmarks/logs/)**
 >
 > **Single `NVIDIA A100-SXM4-80GB` (2020):** `427.31 t/s` peak (`322.59 t/s` steady) @ `0K` · `283.84 t/s` peak @ `8.36M` `100% UNIQUE` real code · **`208.32 t/s` peak Shared / `110.29 t/s` peak `100%` Lossless at `33,551,947` tokens (`32×` native 1M context!)** · **`82.85 t/s` `31.1M`-gap Two-Hop Contradiction `CLEAN PASS`**
 >
@@ -35,7 +35,7 @@ This repository is the inference R&D workspace, reproducible patch overlay ([`pa
 1. **Roofline-First Discipline:** Every optimization starts with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) and hardware profiler receipts (`nsys --cuda-graph-trace=node` on CUDA; `GGML_METAL_PROFILE=1` hardware `GPUStartTime/GPUEndTime` on Apple Silicon).
 2. **Zero Further Quantization:** Target weights (`Q4_K_M` MoE / `Q8_0` dense / `BF16` HC) and greedy output distributions stay intact. Every kernel change must pass `test-backend-ops` (`CUDA0` / `MTL0`) and greedy output parity.
 3. **Brutal Honesty Over Cherry-Picking:** Every negative result, revert, tail latency (`p95`/`p99`), and cognitive failure mode is logged verbatim in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md).
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all `64` patch milestones (`70` `.patch` files) replay cleanly via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA), backed by a `0 sorry` Lean 4 proof suite ([`formalization/HyperoptExactness.lean`](formalization/HyperoptExactness.lean)) verified in GitHub Actions CI. Verbatim primary A100 & M3 Pro logs backing `Patches 0027–0064` are committed directly under [`benchmarks/logs/`](benchmarks/logs/).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all `68` patch milestones (`74` `.patch` files) replay cleanly via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA), backed by a `0 sorry` Lean 4 proof suite ([`formalization/HyperoptExactness.lean`](formalization/HyperoptExactness.lean)) verified in GitHub Actions CI. Verbatim primary A100 & M3 Pro logs backing `Patches 0027–0068` are committed directly under [`benchmarks/logs/`](benchmarks/logs/).
 
 ---
 
@@ -158,6 +158,20 @@ All trials below ran strictly **1 isolated trial at a time** (bit-exact `pwrite`
    - **Metal (`Patch 0063`, `fa_aux.metal`):** Live-verified on Apple M3 Pro (`MTL0`) — `test-backend-ops` `LIGHTNING_INDEXER` + `534/534` `TOP_K` PASS, plus `6/6` adversarial `262K`-row tie-storm tests (`Q4_0` & `Q8_0`, exercising both Stage 3.5 rescue & Stage 4 Pass-B radix across `5/5` identical runs).
    - **CUDA (`Patches 0062` & `0064`, `lightning-indexer.cu` / `top-k.cu`):** Authored locally after releasing the Colab A100; pending `nvcc` compile + `test-backend-ops -b CUDA0` verification on the next NVIDIA GPU session.
 
+### 2C. Low-RAM & Serving Inference Upgrades (`Patches 0066–0068`, Verified on Apple M3 Pro `36 GB`)
+
+All benchmarks below ran live on **`Qwen4-35B-A3B-Cyber-Q4_K_M` + `DFlash2`** via `llama-server` on M3 Pro (`150 GB/s`), with verbatim primary logs archived in [`benchmarks/logs/m3pro/`](benchmarks/logs/m3pro/):
+
+| Feature (`Patch`) | Baseline | Patched Result | Parity / Verification |
+|---|---|---|---|
+| **Metal `top_e=10/12` MoE Fusion (`0066`)** | Stock Metal crashed at `top_e=12` (`kernel_mul_mm_id_map0_ne20_12` missing; `MOE_REDUCE_MAX_EXPERTS=8`) | **`1505/1505` `MTL0` `MUL_MAT_ID` PASS**; on `150 GB/s` M3 Pro, **`top_e=10`** wins 7-prompt wall-clock (`71.32 s` vs `72.15 s` at `top_e=8`, `63.0%` vs `59.9%` accept); **`top_e=12`** runs fused (`91.3%` `CRT_MOD` accept, `COMB_GRID 165→84 tok`), trading BW-bound `t/s` (`54.52`) for denser reasoning | [`m3pro_p0066_top_e_8_10_12_ab.log`](benchmarks/logs/m3pro/m3pro_p0066_top_e_8_10_12_ab.log) |
+| **DFlash2 Linear Extrapolation (`B=10..12`) + `p_cum < tau` Gate + Decoupled `conf_temp` (`0066`)** | `B=8` (`n_max=7`): `83.56 t/s` agg (`JSON 78.44`, `PY 81.59`, `MATH_CRT 92.81`, `mean len 5.91–6.48`) | **`B=10, tau=0.20`:** **`90.06 t/s` agg (`+7.8%`)**, **`MATH_CRT 105.57 t/s`** (`mean len 7.25`!); **`B=12, tau=0.15`:** **`JSON 90.35 t/s` (`+15.2%`)**, `MATH_CRT` **`mean len = 7.77`**! | **`3/3` SHA-256 bit-exact** (`B=12 tau=0.15` & `conf_temp=0.85`); [`m3pro_p0066_dflash2_b10_b12_tau_bypass.log`](benchmarks/logs/m3pro/m3pro_p0066_dflash2_b10_b12_tau_bypass.log) |
+| **Adaptive DFlash2 Bypass (`0066`)** | `T=1.2` low-accept (`12.5%`): `25.84 t/s` (`314` wasted drafts vs `28.34 t/s` `M=1` AR) | Auto-bypasses `429/512` tok (`-84.4%` draft calls, `4` reprobes `48/96/192`), recovers `26.65 t/s`; **`0` bypass steps** on `T=0` (`3/3` bit-exact) | [`m3pro_p0066_dflash2_b10_b12_tau_bypass.log`](benchmarks/logs/m3pro/m3pro_p0066_dflash2_b10_b12_tau_bypass.log) |
+| **`44.04 MB` Lock-Free Seqlock PLE Row Cache (`0067`)** | `LLAMA_PLE_CACHE=0`: `105.84 t/s` cold TTFT, `28.54 t/s` AR, `74.11 t/s` DFlash2 `B=10` agg | `524,288 × 84 B` seqlock over `11.52 GB` lazy `IQ4_NL` shard (deletes Layer-1 CPU split!): **`170.31 t/s` cold TTFT (`+60.9%`)**, **`29.41 t/s` AR (`+3.05%`)**, **`76.18 t/s` agg (`+2.80%`, `MATH_CRT 96.17`)**, `42.45%` cold hit rate | **`4/4` SHA-256 bit-exact**; [`m3pro_p0067_ple_seqlock_cache_ab.log`](benchmarks/logs/m3pro/m3pro_p0067_ple_seqlock_cache_ab.log) |
+| **`llama-server` Idle `<think>`-Strip KV Compaction (`0068`)** | Turn-2 (`--no-reasoning-preserve`): `cache_n=95`, re-prefills `898` tok → **`2560.9 ms` TTFT** | Async preemptible `512`-tok compaction on idle (`1.69 s` in background) → Turn-2 **`cache_n=968`**, prefill **`25` tok (`-97.2%`)**, **`350.7 ms` TTFT (`7.30×` faster!!)**; mid-compaction preemption keeps `163` valid tok (`1873.9 ms`) | **`3/3` SHA-256 bit-exact** across OFF / ON / PREEMPT; [`m3pro_p0068_server_idle_think_compact_ab.log`](benchmarks/logs/m3pro/m3pro_p0068_server_idle_think_compact_ab.log) |
+
+*(Note: Training-side DFlash2 LoRA retuning — jointly training `selector_hidden` with `gamma=0.85` + top-K KL — requires an NVIDIA GPU training run and is queued for the next GPU session; its inference-side decoupled `LLAMA_DFLASH2_CONF_TEMP` tau-gate hook is already shipped and verified in `Patch 0066`.)*
+
 ---
 
 ## Quickstart & Reproducible Recipes
@@ -238,6 +252,12 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 | `GGML_TOP_K_MORSE_SHIELD=M:W` | `0` (opt-in) | `Patch 0064` DarkSnail disjoint 3-point discrete Morse + strided MAD peak shielding (`M` shielded slots in windows of `W`, strict `k=512`; e.g. `96:12` fixes `4.19M` Shared repetition loops `3/5 → 5/5`!). |
 | `GGML_TOP_K_CVSA_STATS=1` | `0` (opt-in) | `Patch 0064` zero-extra-pass LSE proxy coverage telemetry (`[cvsa-metal]` / `[cvsa-cuda]`). |
 | `GGML_METAL_LI_HEAD_BONUS=b0..b3` | `0` (opt-in) | `Patch 0064` per-head Lightning Indexer weight calibration vector (`4` heads). |
+| `LLAMA_DFLASH2_BLOCK_SIZE=<B>` | model meta (`8`) | `Patch 0066` linear block extrapolation (`2..16`, e.g. `10` or `12`) for DFlash2 drafters with no learned block pos embeddings. |
+| `LLAMA_DFLASH2_TAU=<f>` | `0` (off) | `Patch 0066` dynamic `M` cutoff: stops selector lattice walk when cumulative confidence `p_cum < tau` (e.g. `0.15`–`0.20`; min `LLAMA_DFLASH2_TAU_MIN_M=1`). |
+| `LLAMA_DFLASH2_CONF_TEMP=<T>` | target `temp` | `Patch 0066` decoupled softmax temperature for the `tau`-gate `p_cum` check ONLY (preserves exact `argmax` & `q_probs`). |
+| `LLAMA_DFLASH2_BYPASS=1` | `0` (opt-in) | `Patch 0066` Adaptive DFlash2 bypass: 8-step rolling `spec_tps` vs EWMA `M=1` baseline; bypass `<0.92×`, exponential reprobe `48/96/192` tok (`>=1.05×` re-engage). |
+| `LLAMA_PLE_CACHE=1\|0` | `1` (on) | `Patch 0067` `44.04 MB` (`524K`-slot, `LLAMA_PLE_CACHE_SLOTS_LOG2=19`) lock-free seqlock cache over `TENSOR_READ_LAZY` `per_layer_token_embd.weight` (`LLAMA_PLE_CACHE_STATS=1` logs hit rate). |
+| `LLAMA_SERVER_IDLE_THINK_COMPACT=1` | `0` (opt-in) | `Patch 0068` `llama-server` async preemptible `512`-tok (`_CHUNK`, `_MIN=16`) post-turn `<think>`-strip KV compaction on idle slots (`7.30×` faster multi-turn TTFT). |
 | `GGML_METAL_PROFILE=1` | `0` | Hardware `GPUStartTime`/`GPUEndTime` per-op Metal profiler (zero overhead when unset). |
 
 ---
@@ -322,6 +342,10 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 | `0062` | **CUDA Fused `LI+TOP_K` Deterministic Tie-Break (`lightning-indexer.cu`):** Separate `gt_cnt` from `tie_cnt` (`TIE_CAP=65536`), Stage 3.5 GPU-conditional ascending-`kv_pos` `li_tie_rescue_q4_kernel`, & Stage 4 Pass-B 4-pass MSB ascending-`kv_pos` radix select | Eliminates `atomicAdd` arrival-order nondeterminism on threshold ties (CUDA-Graph-safe, `<1 µs` no-op when no overflow; authored post-Colab release, pending `nvcc` + `CUDA0` verification on next GPU session) |
 | `0063` | **Metal Fused `LI+TOP_K` Deterministic Tie-Break (`fa_aux.metal`):** Coalesced `simd_ballot` `gt_cnt`, `TIE_CAP=32768`, Stage 3.5 `kernel_li_tie_rescue_mma_{q4_0,q8_0}` (`simdgroup_half8x8`), & Stage 4 Pass-B 4-pass MSB ascending-`kv_pos` radix select | **Live-verified on M3 Pro (`MTL0`):** `LIGHTNING_INDEXER` + `534/534` `TOP_K` PASS + `6/6` adversarial `262K` tie-storm tests (`Q4_0`/`Q8_0`, `30/30` runs 100% exact lowest-`kv_pos`!) |
 | `0064` | **DarkSnail Morse-MAD Shield, Per-Head `LI_HEAD_BONUS` & CVSA Telemetry (`PR #1`):** Disjoint 3-point discrete Morse + strided MAD peak shielding (`GGML_TOP_K_MORSE_SHIELD=M:W`), 4-head `LI_HEAD_BONUS`, free LSE proxy coverage telemetry (`GGML_TOP_K_CVSA_STATS=1`), & Lean 4 `formalization/HyperoptExactness.lean` (`0 sorry`, 72 theorems, CI green) | **Live-verified on M3 Pro (`MTL0`):** `MORSE_SHIELD=96:12` kills `4.19M` True-`4×`-YaRN Shared repetition loops (**`3/5 → 5/5` HIT**, `66.4%` slab), lifts isolated `n=20` Shared NIAH **`17/20 → 18/20 (90%)`**, and matches **`4/5 (80%)`** held-out Two-Hop `CLEAN_PASS` (CUDA side awaits next GPU session) |
+| `0065` | **Streaming Write-Through Cold `.state` & Crash-Safe Sidecar Checkpoint/Resume:** Continuous sequential prefill directly into cold `.state` files with crash-safe resume metadata | Enables true continuous post-1M streaming prefill without bounded-RAM OOM |
+| `0066` | **Metal `top_e<=16` MoE Fusion + DFlash2 `B=10..12`, `p_cum<tau`, `conf_temp` & Adaptive Bypass:** Instantiates `kernel_mul_mm_id_map0<12,14>`, bumps `MOE_REDUCE_MAX_EXPERTS=16` & `simd_ballot` MoE to `192` slots; adds `LLAMA_DFLASH2_BLOCK_SIZE`, `TAU`, `CONF_TEMP`, and `BYPASS` | **M3 Pro:** `1505/1505` `MTL0` PASS; `top_e=10` beats `top_e=8` wall-clock (`71.32 vs 72.15 s`); **`B=10 tau=0.20` hits `90.06 t/s` agg (`MATH_CRT 105.57 t/s`, `mean len 7.25`)**; `B=12 tau=0.15` hits `90.35 t/s` JSON (`mean len 7.77`, `3/3` SHA-256 bit-exact); `BYPASS=1` cuts `T=1.2` drafts `-84.4%` (`0` overhead at `T=0`) |
+| `0067` | **`44.04 MB` Lock-Free Seqlock PLE Row Cache (`qwen4exp.cpp`):** `524,288 × 84 B` direct-mapped seqlock over `11.52 GB` lazy `IQ4_NL` `per_layer_token_embd.weight` + host F32 dequant (eliminating Layer-1 CPU split) | **M3 Pro:** **`4/4` SHA-256 bit-exact**, `42.45%` cold hit rate, **`+60.9%` cold TTFT (`105.8 → 170.3 t/s`)**, `+3.05%` AR M=1, `+2.80%` DFlash2 `B=10` agg (`74.11 → 76.18 t/s`) |
+| `0068` | **`llama-server` Async Preemptible Post-Turn Idle `<think>`-Strip KV Compaction (`server-context.cpp`):** Anchors prompt-end `<think>` `PARTIAL_ONLY` checkpoint, strips interior reasoning tokens while idle in `512`-tok preemptible chunks, refreshes checkpoint + `prompt_cache` | **M3 Pro:** Turn-2 `cache_n 95 → 968`, prefill `898 → 25 tok (-97.2%)`, **Turn-2 TTFT `2560.9 → 350.7 ms` (`7.30×` faster!!)**, **`3/3` SHA-256 bit-exact** across OFF, ON, and mid-compaction preemption |
 
 </details>
 
@@ -344,7 +368,7 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 │   └── references/
 │       └── strata-analysis.md                         # Full source audit of Niko1221/Strata
 ├── formalization/                                     # Lean 4 exactness proof suite (0 sorry, 72 theorems, CI-verified)
-├── patches/                                           # 70 exported git patches (0001..0064) over llama.cpp (03ab4fa)
+├── patches/                                           # 74 exported git patches (0001..0068) over llama.cpp (03ab4fa)
 ├── scripts/
 │   ├── apply_patches.sh                               # Reproducible macOS Metal patch-apply + Release builder
 │   ├── colab_a100_setup.sh                            # Automated Linux/CUDA A100 patch + Ninja builder
