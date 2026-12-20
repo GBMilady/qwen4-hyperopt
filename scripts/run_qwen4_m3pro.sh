@@ -32,6 +32,7 @@ PORT=8080
 PARALLEL=1     # Default -np 1 for single-user M3 Pro serving: enables Patch 0023 compact_idx (8x smaller mem_idx) and avoids 4x GDN/DFlash2 slot bloat
 CTX=32768
 CACHE_RAM=256  # Cap llama-server CPU prompt-checkpoint cache to 256 MiB (default 8192 MiB causes 21 GB swap on 36 GB UMA!)
+RSET_KEEPALIVE_S=20 # Patch 0072: Release Metal MTLResidencySet wired pages after 20s idle (or instantly on macOS VM pressure!)
 THREADS=6      # M3 Pro has exactly 6 P-cores; pinning to 6 avoids E-core stragglers
 BLOCK_SIZE=12  # Patch 0066: DFlash2 linear extrapolation B=12 (11 draft slots, zero learned block pos emb)
 DRAFT_MAX=""   # Auto = BLOCK_SIZE - 1 unless overridden via --draft-max
@@ -80,6 +81,7 @@ Core Options:
   --host <addr>       Server bind host (default: 127.0.0.1)
   --port <p>          Server port for --mode server (default: 8080)
   --cache-ram <MiB>   Server prompt-checkpoint RAM cap -cram (default: 256 MiB; prevents UMA swap bloat)
+  --rset-keepalive <s> Metal residency set idle release timeout in seconds (default: 20s; yields wired GPU RAM to local training!)
   --parallel <n>      Server slots -np for --mode server (default: 1; keeps compact_idx active & avoids 4x slot RAM bloat)
   --threads <n>       CPU threads for lazy PLE / sampling (default: 6 P-cores)
   --margin <f>        Bit-plane exactness margin in logits (default: 0.0; empirical M3 Pro optimum)
@@ -123,6 +125,7 @@ while [[ $# -gt 0 ]]; do
         --host)              HOST="$2"; shift 2 ;;
         --port)              PORT="$2"; shift 2 ;;
         --cache-ram)         CACHE_RAM="$2"; shift 2 ;;
+        --rset-keepalive)    RSET_KEEPALIVE_S="$2"; shift 2 ;;
         --parallel)          PARALLEL="$2"; shift 2 ;;
         --margin)            MARGIN="$2"; shift 2 ;;
         --threads)           THREADS="$2"; shift 2 ;;
@@ -169,6 +172,7 @@ fi
 export DYLD_LIBRARY_PATH="$BIN_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
 export GGML_METAL_SPIN_MS="${GGML_METAL_SPIN_MS:-20}"
 export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-500}"
+export GGML_METAL_RESIDENCY_KEEP_ALIVE_S="${GGML_METAL_RESIDENCY_KEEP_ALIVE_S:-$RSET_KEEPALIVE_S}"
 export GGML_METAL_N_CB="${GGML_METAL_N_CB:-2}"
 export LLAMA_DFLASH_DUAL_SCHED="${LLAMA_DFLASH_DUAL_SCHED:-1}"
 export LLAMA_MULTI_SLOT_GRAPH="${LLAMA_MULTI_SLOT_GRAPH:-1}"
