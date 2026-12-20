@@ -1,0 +1,84 @@
+From 11575b8ab16370a15d2cd598392a38bb0844526d Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 13:20:50 -0500
+Subject: [PATCH] Patch 0071: Gate DFlash2 Adaptive Bypass to stochastic
+ temp>=0.7 (100% deterministic greedy) & exact n_kv_view in direct-GPU cold-KV
+ mode
+
+- Gate LLAMA_DFLASH2_BYPASS in common/speculative.cpp to probabilistic sampling with dp.temp >= LLAMA_DFLASH2_BYPASS_MIN_TEMP (default 0.7f), plus add mean_tok < 2.2 guard to the calibrating_ar exit path. Eliminates contention-induced non-deterministic bypasses on greedy (T=0) / low-temp streams while preserving the -84.4% wasted-draft rescue at T=1.2.
+- Fix llama_kv_cache::get_k()/get_v() n_kv_view to use std::min(n_kv, cold_slab_size) whenever is_cold_kv() is false (Patch 0070 direct-GPU mode), avoiding oversized 131K K/V views on short/early-prefill graphs.
+---
+ common/speculative.cpp | 19 ++++++++++++++++---
+ src/llama-kv-cache.cpp |  4 ++--
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 91f1427..89e1451 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1807,6 +1807,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             const char * env = std::getenv("LLAMA_DFLASH2_BYPASS");
+             return env && env[0] != '\0' && std::atoi(env) != 0;
+         }();
++        static const float bypass_min_temp = []() {
++            const char * env = std::getenv("LLAMA_DFLASH2_BYPASS_MIN_TEMP");
++            if (!env || env[0] == '\0') {
++                return 0.7f; // Patch 0071: gate bypass to high-temp stochastic streams; keeps greedy/low-temp 100% deterministic
++            }
++            return std::strtof(env, nullptr);
++        }();
+         const int64_t t_now_us = bypass_en ? ggml_time_us() : 0;
+ 
+         batch.clear();
+@@ -1828,7 +1835,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 continue;
+             }
+ 
+-            if (bypass_en) {
++            const bool seq_bypass_en = bypass_en && params.probabilistic && dp.result_q && (dp.temp >= bypass_min_temp);
++            if (seq_bypass_en) {
+                 auto & st = bypass_st[seq_id];
+                 if (st.prev_pos0 >= 0 && dp.pos0 > st.prev_pos0 && st.t_prev_us > 0) {
+                     const int64_t dt_us = t_now_us - st.t_prev_us;
+@@ -1903,9 +1911,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                             if (st.calibrating_ar && --st.cal_ar_rem <= 0) {
+                                 st.calibrating_ar = false;
+                                 double mean_tps = 0.0;
+-                                for (int i = 0; i < st.spec_ring_cnt; ++i) mean_tps += st.spec_tps_ring[i];
++                                double mean_tok = 0.0;
++                                for (int i = 0; i < st.spec_ring_cnt; ++i) {
++                                    mean_tps += st.spec_tps_ring[i];
++                                    mean_tok += (double) st.spec_tok_ring[i];
++                                }
+                                 mean_tps = st.spec_ring_cnt > 0 ? mean_tps / (double) st.spec_ring_cnt : 0.0;
+-                                if (st.ewma_ar_tps > 0.0 && mean_tps < 0.92 * st.ewma_ar_tps) {
++                                mean_tok = st.spec_ring_cnt > 0 ? mean_tok / (double) st.spec_ring_cnt : 0.0;
++                                if (st.ewma_ar_tps > 0.0 && mean_tps < 0.92 * st.ewma_ar_tps && mean_tok < 2.2) {
+                                     st.bypassed   = true;
+                                     st.bypass_rem = st.reprobe_interval;
+                                 }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 7767c34..4a18cd0 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1514,7 +1514,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
+     auto * k = layers[ikv].k;
+ 
+     const uint64_t kv_size      = cold_slab_size > 0 ? (uint64_t) cold_slab_size : get_size();
+-    const uint32_t n_kv_view    = cold_slab_size > 0 ? cold_slab_size : n_kv;
++    const uint32_t n_kv_view    = is_cold_kv() ? cold_slab_size : (cold_slab_size > 0 ? std::min(n_kv, cold_slab_size) : n_kv);
+     const uint64_t n_embd_k_gqa = k->ne[0];
+ 
+     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+@@ -1535,7 +1535,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
+     auto * v = layers[ikv].v;
+ 
+     const uint64_t kv_size      = cold_slab_size > 0 ? (uint64_t) cold_slab_size : get_size();
+-    const uint32_t n_kv_view    = cold_slab_size > 0 ? cold_slab_size : n_kv;
++    const uint32_t n_kv_view    = is_cold_kv() ? cold_slab_size : (cold_slab_size > 0 ? std::min(n_kv, cold_slab_size) : n_kv);
+     const uint64_t n_embd_v_gqa = v->ne[0];
+ 
+     // [TAG_V_CACHE_VARIABLE]
+-- 
+2.45.2
+
