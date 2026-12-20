@@ -50,6 +50,7 @@ PROFILE=0
 COLD_KV=""
 COLD_DIR=""
 COLD_RAM_MB=""
+COLD_MAX_UBATCH=""
 COLD_STATS=0
 IDX_TYPE=""
 COMPACT_IDX=1
@@ -102,6 +103,7 @@ Long-Context Tiered QSA Options:
   --cold-kv <cells>   Enable 100% lossless Tiered Neural-Index QSA with fixed GPU slab (8192 AR / 65536 @ 1M-16M DFlash2)
   --cold-dir <dir>    Spill cold QSA KV 4-tok blocks to 16-shard F_NOCACHE NVMe (use /tmp for internal PCIe SSD)
   --cold-ram-mb <mb>  Bounded Tier B Host RAM LRU cache (MiB) between GPU slab and Tier C NVMe
+  --cold-max-ubatch N Override LLAMA_QSA_COLD_MAX_UBATCH (auto=512 for <=2M ctx & >=64K slab; fixes 63-tok clamp!)
   --cold-stats        Log Tiered QSA slab hit-rate, Tier B RAM hits, async prefetch, and NVMe I/O telemetry on exit
   --idx-type <type>   Independent compact QSA indexer precision: f16|q8_0|q4_0 (q4_0 uses Apple9 simdgroup_matrix MMA!)
   --shared-idx        [OPT-IN] Amortized speculative QSA indexing (Patch 0024)
@@ -140,6 +142,7 @@ while [[ $# -gt 0 ]]; do
         --cold-kv)           COLD_KV="$2"; shift 2 ;;
         --cold-dir)          COLD_DIR="$2"; shift 2 ;;
         --cold-ram-mb)       COLD_RAM_MB="$2"; shift 2 ;;
+        --cold-max-ubatch)   COLD_MAX_UBATCH="$2"; shift 2 ;;
         --cold-stats)        COLD_STATS=1; shift ;;
         --idx-type)          IDX_TYPE="$2"; shift 2 ;;
         --shared-idx)        SHARED_IDX=1; shift ;;
@@ -213,6 +216,12 @@ if [ "$PROFILE" = "1" ]; then
 fi
 if [ -n "$COLD_KV" ]; then
     export LLAMA_QSA_COLD_KV="$COLD_KV"
+    # Auto-unclamp Patch 0061's conservative 63-tok ubatch cap to 512 for 1M-2M ctx (score_dst is only 512 MiB at 1M; +65% prefill!)
+    if [ -n "$COLD_MAX_UBATCH" ]; then
+        export LLAMA_QSA_COLD_MAX_UBATCH="$COLD_MAX_UBATCH"
+    elif [ "$CTX" -le 2097152 ] && [ "$COLD_KV" -ge 65536 ]; then
+        export LLAMA_QSA_COLD_MAX_UBATCH="${LLAMA_QSA_COLD_MAX_UBATCH:-512}"
+    fi
     EXTRA_ARGS=(-fit off "${EXTRA_ARGS[@]}")
 fi
 if [ -n "$COLD_DIR" ]; then
