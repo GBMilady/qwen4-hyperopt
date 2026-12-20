@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENGINE_HOME="${QWEN4_ENGINE_HOME:-$HOME/.local/share/qwen4-engine}"
+CONFIG_FILE="${QWEN4_CONFIG_FILE:-$ENGINE_HOME/config.env}"
+if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+fi
+
+BIN_DIR="$ENGINE_HOME/current/bin"
+LIB_DIR="$ENGINE_HOME/current/lib"
+
+HOST="${HOST:-127.0.0.1}"
+PORT="${QWEN4_BIND_PORT:-${BACKEND_PORT:-18441}}"
+MODEL_ALIAS="${MODEL_ALIAS:-qwen4-cyber}"
+MODEL="${MODEL:-$ENGINE_HOME/models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}"
+DRAFTER="${DRAFTER:-$ENGINE_HOME/models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf}"
+
+CTX="${CTX:-1048576}"
+PARALLEL="${PARALLEL:-1}"
+THREADS="${THREADS:-6}"
+CACHE_RAM="${CACHE_RAM:-256}"
+KV_TYPE_K="${KV_TYPE_K:-q8_0}"
+KV_TYPE_V="${KV_TYPE_V:-q8_0}"
+IDX_TYPE="${IDX_TYPE:-q8_0}"
+COLD_KV="${COLD_KV:-131072}"
+COLD_RAM_MB="${COLD_RAM_MB:-2048}"
+COLD_DIR="${COLD_DIR:-/tmp/qwen4-engine-cold}"
+COLD_MAX_UBATCH="${COLD_MAX_UBATCH:-512}"
+RSET_KEEPALIVE_S="${RSET_KEEPALIVE_S:-20}"
+
+BLOCK_SIZE="${BLOCK_SIZE:-12}"
+DRAFT_MAX="${DRAFT_MAX:-$((BLOCK_SIZE - 1))}"
+TAU="${TAU:-0.15}"
+BYPASS="${BYPASS:-1}"
+PLE_CACHE="${PLE_CACHE:-1}"
+IDLE_COMPACT="${IDLE_COMPACT:-1}"
+PRESERVE_THINK="${PRESERVE_THINK:-0}"
+BITPLANE_LMHEAD="${BITPLANE_LMHEAD:-1}"
+BITPLANE_MARGIN="${BITPLANE_MARGIN:-0.0}"
+
+COLD_STATS="${COLD_STATS:-1}"
+DFLASH2_STATS="${DFLASH2_STATS:-1}"
+PLE_STATS="${PLE_STATS:-1}"
+
+# Wait briefly if external volume is still mounting right after wake/login
+for _ in 1 2 3 4 5; do
+    [[ -f "$MODEL" && -f "$DRAFTER" ]] && break
+    sleep 1
+done
+
+if [[ ! -f "$MODEL" ]]; then
+    echo "[qwen4-serve] ERROR: Target GGUF not found: $MODEL (is model volume mounted?)" >&2
+    exit 1
+fi
+if [[ ! -f "$DRAFTER" ]]; then
+    echo "[qwen4-serve] ERROR: Drafter GGUF not found: $DRAFTER" >&2
+    exit 1
+fi
+
+mkdir -p "$COLD_DIR"
+
+# Belt-and-suspenders library path (binaries also have clean @loader_path/../lib RPATH)
+export DYLD_LIBRARY_PATH="$LIB_DIR${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+
+# Metal low-latency & Patch 0072 wired-VRAM residency release
+export GGML_METAL_SPIN_MS="${GGML_METAL_SPIN_MS:-20}"
+export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-500}"
+export GGML_METAL_RESIDENCY_KEEP_ALIVE_S="${GGML_METAL_RESIDENCY_KEEP_ALIVE_S:-$RSET_KEEPALIVE_S}"
+export GGML_METAL_N_CB="${GGML_METAL_N_CB:-2}"
+export GGML_METAL_BITPLANE_LMHEAD="${GGML_METAL_BITPLANE_LMHEAD:-$BITPLANE_LMHEAD}"
+export GGML_METAL_BITPLANE_MARGIN="${GGML_METAL_BITPLANE_MARGIN:-$BITPLANE_MARGIN}"
+
+# DFlash2 + multi-slot graph
+export LLAMA_DFLASH_DUAL_SCHED="${LLAMA_DFLASH_DUAL_SCHED:-1}"
+export LLAMA_MULTI_SLOT_GRAPH="${LLAMA_MULTI_SLOT_GRAPH:-1}"
+export LLAMA_DFLASH_INJECT_SLOTS="${LLAMA_DFLASH_INJECT_SLOTS:-1}"
+export LLAMA_DFLASH2_BLOCK_SIZE="${LLAMA_DFLASH2_BLOCK_SIZE:-$BLOCK_SIZE}"
+if [[ -n "$TAU" && "$TAU" != "0" ]]; then
+    export LLAMA_DFLASH2_TAU="${LLAMA_DFLASH2_TAU:-$TAU}"
+    export LLAMA_DFLASH2_ADAPTIVE="${LLAMA_DFLASH2_ADAPTIVE:-0}"
+else
+    export LLAMA_DFLASH2_ADAPTIVE="${LLAMA_DFLASH2_ADAPTIVE:-3.0}"
+fi
+export LLAMA_DFLASH2_BYPASS="${LLAMA_DFLASH2_BYPASS:-$BYPASS}"
+[[ "$DFLASH2_STATS" == "1" ]] && export LLAMA_DFLASH2_STATS=1
+
+# 44 MB lock-free seqlock PLE cache
+export LLAMA_PLE_CACHE="${LLAMA_PLE_CACHE:-$PLE_CACHE}"
+[[ "$PLE_STATS" == "1" ]] && export LLAMA_PLE_CACHE_STATS=1
+
+# Compact QSA indexer + Tiered Cold KV (1M Q8_0)
+export LLAMA_QSA_COMPACT_IDX="${LLAMA_QSA_COMPACT_IDX:-1}"
+export LLAMA_QSA_IDX_TYPE="${LLAMA_QSA_IDX_TYPE:-$IDX_TYPE}"
+export LLAMA_QSA_COLD_KV="${LLAMA_QSA_COLD_KV:-$COLD_KV}"
+export LLAMA_QSA_COLD_RAM_MB="${LLAMA_QSA_COLD_RAM_MB:-$COLD_RAM_MB}"
+export LLAMA_QSA_COLD_DIR="${LLAMA_QSA_COLD_DIR:-$COLD_DIR}"
+export LLAMA_QSA_COLD_MAX_UBATCH="${LLAMA_QSA_COLD_MAX_UBATCH:-$COLD_MAX_UBATCH}"
+[[ "$COLD_STATS" == "1" ]] && export LLAMA_QSA_COLD_STATS=1
+
+SERVER_EXTRA=()
+if [[ "$IDLE_COMPACT" == "1" && "$PRESERVE_THINK" == "0" ]]; then
+    export LLAMA_SERVER_IDLE_THINK_COMPACT="${LLAMA_SERVER_IDLE_THINK_COMPACT:-1}"
+    SERVER_EXTRA+=(--no-reasoning-preserve)
+fi
+
+exec "$BIN_DIR/llama-server" \
+    -m "$MODEL" \
+    -ngl 99 \
+    -fa on \
+    --no-warmup \
+    -t "$THREADS" \
+    -c "$CTX" \
+    -md "$DRAFTER" \
+    --spec-draft-n-max "$DRAFT_MAX" \
+    --spec-draft-n-min 0 \
+    --spec-draft-p-min 0 \
+    --host "$HOST" \
+    --port "$PORT" \
+    -np "$PARALLEL" \
+    -cram "$CACHE_RAM" \
+    -fit off \
+    -ctk "$KV_TYPE_K" \
+    -ctv "$KV_TYPE_V" \
+    --alias "$MODEL_ALIAS" \
+    "${SERVER_EXTRA[@]}" \
+    "$@"

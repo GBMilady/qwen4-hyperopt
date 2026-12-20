@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENGINE_HOME="${QWEN4_ENGINE_HOME:-$HOME/.local/share/qwen4-engine}"
+CONFIG_FILE="$ENGINE_HOME/config.env"
+RUN_DIR="$ENGINE_HOME/run"
+SOURCE_REPO_FILE="$ENGINE_HOME/SOURCE_REPO"
+LOG_DIR="$HOME/Library/Logs/qwen4-engine"
+SERVER_LOG="$LOG_DIR/server.log"
+PROXY_LOG="$LOG_DIR/proxy.log"
+LABEL="com.qwen4.engine"
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+UID_NUM="$(id -u)"
+
+if [[ -f "$CONFIG_FILE" ]]; then
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+fi
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-18440}"
+BACKEND_PORT="${BACKEND_PORT:-18441}"
+
+proxy_running() {
+    if [[ -f "$RUN_DIR/proxy.pid" ]]; then
+        local pid
+        pid=$(cat "$RUN_DIR/proxy.pid" 2>/dev/null || true)
+        [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && return 0
+    fi
+    return 1
+}
+
+server_pid() {
+    if [[ -f "$RUN_DIR/server.pid" ]]; then
+        local pid
+        pid=$(cat "$RUN_DIR/server.pid" 2>/dev/null || true)
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            echo "$pid"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+cmd_status() {
+    local rel
+    rel="$(basename "$(readlink "$ENGINE_HOME/current" 2>/dev/null || echo unknown)")"
+    echo "qwen4-engine ($LABEL)"
+    echo "  release  : $rel"
+    echo "  endpoint : http://$HOST:$PORT/v1 (alias: ${MODEL_ALIAS:-qwen4-cyber})"
+    if launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
+        echo "  launchd  : armed (socket-activated on $HOST:$PORT)"
+    else
+        echo "  launchd  : NOT loaded (run: qwen4-ctl enable)"
+    fi
+
+    if proxy_running; then
+        local ppid
+        ppid="$(cat "$RUN_DIR/proxy.pid")"
+        echo "  proxy    : running (PID $ppid)"
+        if spid="$(server_pid)"; then
+            local ps_info
+            ps_info="$(ps -p "$spid" -o ni=,stat=,rss= | awk '{printf "NI=%s STAT=%s RSS=%.1f MiB", $1, $2, $3/1024}')"
+            echo "  engine   : WARM (PID $spid, $ps_info, internal :$BACKEND_PORT)"
+            curl -sf --max-time 2 "http://$HOST:$PORT/_qwen4/status" 2>/dev/null | python3 -c '
+import sys, json
+d = json.load(sys.stdin)
+print(f"  idle     : {d.get('\''idle_seconds'\'', 0)}s / {d.get('\''idle_shutdown_s'\'', 0)}s (active_reqs={d.get('\''active_requests'\'', 0)})")
+' 2>/dev/null || true
+            curl -sf --max-time 2 "http://127.0.0.1:$BACKEND_PORT/slots" 2>/dev/null | python3 -c '
+import sys, json
+for s in json.load(sys.stdin):
+    print(f"  slot {s.get('\''id'\'')}   : processing={s.get('\''is_processing'\'')} n_ctx={s.get('\''n_ctx'\'')}")
+' 2>/dev/null || true
+        else
+            echo "  engine   : SLEEPING (0 B RAM/GPU — auto-wakes on next request)"
+        fi
+    else
+        echo "  proxy    : IDLE (0 processes — kernel launchd listening on $HOST:$PORT)"
+        echo "  engine   : COLD (0 B RAM/GPU — auto-wakes on next request)"
+    fi
+}
+
+cmd_wake() {
+    echo "Waking qwen4-engine via http://$HOST:$PORT/_qwen4/wake ..."
+    curl -sf --max-time 150 -X POST "http://$HOST:$PORT/_qwen4/wake"
+    cmd_status
+}
+
+cmd_sleep() {
+    local force_q=""
+    [[ "${1:-}" == "--force" || "${1:-}" == "-f" ]] && force_q="?force=1"
+    if ! proxy_running; then
+        echo "Already cold (0 processes running)."
+        return 0
+    fi
+    curl -s --max-time 20 -X POST "http://$HOST:$PORT/_qwen4/sleep$force_q"
+}
+
+cmd_enable() {
+    if [[ ! -f "$PLIST" ]]; then
+        echo "ERROR: LaunchAgent plist not found: $PLIST" >&2
+        exit 1
+    fi
+    launchctl bootstrap "gui/$UID_NUM" "$PLIST" 2>/dev/null || true
+    echo "Armed $LABEL (socket-activated on $HOST:$PORT; 0 processes until inference requested)."
+}
+
+cmd_disable() {
+    cmd_sleep --force >/dev/null 2>&1 || true
+    launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+    echo "Unloaded $LABEL."
+}
+
+cmd_restart() {
+    if proxy_running; then
+        local ppid
+        ppid="$(cat "$RUN_DIR/proxy.pid")"
+        kill -TERM "$ppid" 2>/dev/null || true
+        for _ in $(seq 1 50); do
+            kill -0 "$ppid" 2>/dev/null || break
+            sleep 0.1
+        done
+    fi
+    cmd_enable
+    if [[ "${1:-}" == "--wake" ]]; then
+        cmd_wake
+    else
+        echo "Reset to cold armed state (will auto-wake on next inference request; pass --wake to pre-warm)."
+    fi
+}
+
+cmd_logs() {
+    local target="$SERVER_LOG"
+    if [[ "${1:-}" == "--proxy" ]]; then
+        target="$PROXY_LOG"
+        shift
+    fi
+    if [[ "${1:-}" == "-f" ]]; then
+        tail -n 80 -f "$target"
+    else
+        tail -n 80 "$target"
+    fi
+}
+
+fix_rpath() {
+    local f="$1" want="$2"
+    [[ -f "$f" && ! -L "$f" ]] || return 0
+    while IFS= read -r rp; do
+        [[ -n "$rp" ]] || continue
+        install_name_tool -delete_rpath "$rp" "$f" 2>/dev/null || true
+    done < <(otool -l "$f" | awk '/cmd LC_RPATH/{f=1; next} f && /path /{sub(/^[[:space:]]*path /, ""); sub(/ \(offset [0-9]+\)$/, ""); print; f=0}')
+    install_name_tool -add_rpath "$want" "$f"
+    codesign -f -s - "$f" >/dev/null 2>&1
+}
+
+cmd_deploy() {
+    local rd_dir="${1:-}"
+    if [[ -z "$rd_dir" ]]; then
+        if [[ -f "$SOURCE_REPO_FILE" ]]; then
+            rd_dir="$(cat "$SOURCE_REPO_FILE")/llama.cpp"
+        else
+            echo "ERROR: Pass path to llama.cpp checkout (or reinstall via deploy/macos/install.sh to record SOURCE_REPO)." >&2
+            exit 1
+        fi
+    fi
+    local src_bin="$rd_dir/build/bin"
+    if [[ ! -x "$src_bin/llama-server" ]]; then
+        echo "ERROR: llama-server not found at $src_bin/llama-server" >&2
+        exit 1
+    fi
+    local sha tag rel_dir
+    sha="$(git -C "$rd_dir" rev-parse --short HEAD 2>/dev/null || date +%Y%m%d%H%M%S)"
+    tag="${2:-$(date +%Y%m%d)-$sha}"
+    rel_dir="$ENGINE_HOME/releases/$tag"
+    echo "Deploying $src_bin -> $rel_dir ..."
+    rm -rf "$rel_dir"
+    mkdir -p "$rel_dir/bin" "$rel_dir/lib"
+    for b in llama-server llama-cli llama-export-lora llama-quantize; do
+        [[ -x "$src_bin/$b" ]] && cp -p "$src_bin/$b" "$rel_dir/bin/"
+    done
+    cp -a "$src_bin"/lib*.dylib "$rel_dir/lib/"
+    for b in "$rel_dir"/bin/*; do
+        fix_rpath "$b" "@loader_path/../lib"
+    done
+    for l in "$rel_dir"/lib/*.dylib; do
+        fix_rpath "$l" "@loader_path"
+    done
+    python3 -c '
+import json, sys, time
+json.dump({"release": sys.argv[1], "source": sys.argv[2], "git_sha": sys.argv[3], "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, open(sys.argv[4], "w"), indent=2)
+' "$tag" "$rd_dir" "$sha" "$rel_dir/VERSION.json"
+
+    if [[ -L "$ENGINE_HOME/current" ]]; then
+        local old_rel
+        old_rel="$(readlink "$ENGINE_HOME/current")"
+        if [[ "$old_rel" != "releases/$tag" ]]; then
+            ln -sfn "$old_rel" "$ENGINE_HOME/previous"
+        fi
+    fi
+    ln -sfn "releases/$tag" "$ENGINE_HOME/current"
+    echo "Switched current -> releases/$tag. Restarting proxy/engine..."
+    cmd_restart
+}
+
+cmd_upgrade() {
+    if [[ ! -f "$SOURCE_REPO_FILE" ]]; then
+        echo "ERROR: $SOURCE_REPO_FILE not found. Run deploy/macos/install.sh directly from your qwen4-hyperopt checkout." >&2
+        exit 1
+    fi
+    local repo
+    repo="$(cat "$SOURCE_REPO_FILE")"
+    local installer="$repo/deploy/macos/install.sh"
+    if [[ ! -x "$installer" ]]; then
+        echo "ERROR: Installer not found at $installer" >&2
+        exit 1
+    fi
+    exec "$installer" "$@"
+}
+
+cmd_rollback() {
+    if [[ ! -L "$ENGINE_HOME/previous" ]]; then
+        echo "ERROR: No previous release recorded." >&2
+        exit 1
+    fi
+    local prev
+    prev="$(readlink "$ENGINE_HOME/previous")"
+    ln -sfn "$prev" "$ENGINE_HOME/current"
+    echo "Rolled back current -> $prev"
+    cmd_restart
+}
+
+case "${1:-status}" in
+    status)   cmd_status ;;
+    wake)     cmd_wake ;;
+    sleep)    shift; cmd_sleep "$@" ;;
+    enable|start) cmd_enable ;;
+    disable|stop) cmd_disable ;;
+    restart)  shift; cmd_restart "$@" ;;
+    logs)     shift; cmd_logs "$@" ;;
+    deploy)   shift; cmd_deploy "$@" ;;
+    upgrade)  shift; cmd_upgrade "$@" ;;
+    rollback) cmd_rollback ;;
+    -h|--help|help)
+        cat <<EOF
+Usage: qwen4-ctl <command>
+
+Commands:
+  status                 Show launchd/proxy/engine state without waking a cold engine
+  wake                   Pre-warm llama-server immediately and wait until ready
+  sleep [--force]        Stop llama-server (0 B RAM/GPU), keep :$PORT auto-wake armed
+  enable | disable       Load or unload the macOS launchd socket-activated agent
+  restart [--wake]       Reset proxy/engine (stays cold unless --wake is passed)
+  logs [--proxy] [-f]    Show or tail server.log (or proxy.log)
+  deploy [rd_dir] [tag]  Snapshot a fresh llama.cpp build into an isolated release + rewrite RPATHs
+  upgrade [flags...]     Re-run deploy/macos/install.sh from SOURCE_REPO (updates scripts + binaries, preserves config.env)
+  rollback               Revert current symlink to previous release and restart
+EOF
+        ;;
+    *)
+        echo "Unknown command: $1 (try: qwen4-ctl help)" >&2
+        exit 1
+        ;;
+esac

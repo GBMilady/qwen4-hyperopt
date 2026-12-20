@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+"""
+qwen4-proxy: Zero-dependency macOS launchd socket-activated on-demand activator
+for Qwen4-35B-A3B-Cyber (llama-server).
+
+Lifecycle:
+  - Cold state (boot / after idle sleep): 0 processes, 0 B RAM, 0 B GPU.
+    launchd holds HOST:PORT in the kernel.
+  - First inference request -> launchd spawns qwen4-proxy -> wakes llama-server
+    on 127.0.0.1:BACKEND_PORT (~1-2s warm page cache) -> splices raw HTTP/SSE.
+  - Passive GET /health & GET /v1/models when cold answer immediately without
+    waking the 31 GB model.
+  - After IDLE_SHUTDOWN_S of quiet, gracefully SIGTERMs llama-server; after
+    PROXY_IDLE_EXIT_S with backend asleep, exits 0 so launchd re-arms HOST:PORT.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import json
+import os
+import shlex
+import signal
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+ENGINE_HOME = Path(os.environ.get("QWEN4_ENGINE_HOME", Path.home() / ".local/share/qwen4-engine"))
+CONFIG_FILE = Path(os.environ.get("QWEN4_CONFIG_FILE", ENGINE_HOME / "config.env"))
+LOG_DIR = Path.home() / "Library/Logs/qwen4-engine"
+SERVER_LOG = LOG_DIR / "server.log"
+RUN_DIR = ENGINE_HOME / "run"
+STATE_FILE = RUN_DIR / "state.json"
+SERVER_PID_FILE = RUN_DIR / "server.pid"
+PROXY_PID_FILE = RUN_DIR / "proxy.pid"
+SERVE_BIN = ENGINE_HOME / "bin/qwen4-serve"
+
+
+def load_config() -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    if not CONFIG_FILE.exists():
+        return cfg
+    for raw in CONFIG_FILE.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        try:
+            parts = shlex.split(v)
+            v = parts[0] if parts else ""
+        except ValueError:
+            v = v.strip("\"'")
+        v = v.replace("$HOME", str(Path.home()))
+        cfg[k] = v
+    return cfg
+
+
+def activate_launchd_sockets(name: str = "Listeners") -> list[socket.socket]:
+    """Retrieve listening socket(s) handed over by macOS launchd Sockets."""
+    try:
+        libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        fds_ptr = ctypes.POINTER(ctypes.c_int)()
+        cnt = ctypes.c_size_t(0)
+        rc = libsystem.launch_activate_socket(
+            name.encode("utf-8"), ctypes.byref(fds_ptr), ctypes.byref(cnt)
+        )
+        if rc != 0 or cnt.value == 0:
+            return []
+        sockets = []
+        for i in range(cnt.value):
+            fd = fds_ptr[i]
+            s = socket.socket(fileno=fd)
+            s.setblocking(False)
+            sockets.append(s)
+        libsystem.free(fds_ptr)
+        return sockets
+    except Exception as exc:
+        log(f"launch_activate_socket unavailable ({exc}); falling back to direct bind")
+        return []
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] [qwen4-proxy] {msg}", flush=True)
+
+
+def current_release() -> str:
+    cur = ENGINE_HOME / "current"
+    try:
+        return cur.resolve().name
+    except Exception:
+        return "unknown"
+
+
+class Qwen4Activator:
+    def __init__(self, cfg: dict[str, str], socket_activated: bool) -> None:
+        self.cfg = cfg
+        self.host = cfg.get("HOST", "127.0.0.1")
+        self.port = int(cfg.get("PORT", "18440"))
+        self.backend_port = int(cfg.get("BACKEND_PORT", "18441"))
+        self.model_alias = cfg.get("MODEL_ALIAS", "qwen4-cyber")
+        self.idle_shutdown_s = int(cfg.get("IDLE_SHUTDOWN_S", "1800"))
+        self.proxy_idle_exit_s = int(cfg.get("PROXY_IDLE_EXIT_S", "60"))
+        self.startup_timeout_s = int(cfg.get("STARTUP_TIMEOUT_S", "120"))
+        self.socket_activated = socket_activated
+
+        self.proc: subprocess.Popen | None = None
+        self.server_log_fh = None
+        self.wake_lock = asyncio.Lock()
+        self.active_requests = 0
+        self.last_activity_ts = time.time()
+        self.backend_started_at: float | None = None
+        self.state = "cold"  # cold | starting | warm
+        self.shutting_down = False
+        self.shutdown_event = asyncio.Event()
+
+    def write_state(self) -> None:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "state": self.state,
+            "proxy_pid": os.getpid(),
+            "server_pid": self.proc.pid if (self.proc and self.proc.poll() is None) else None,
+            "host": self.host,
+            "port": self.port,
+            "backend_port": self.backend_port,
+            "model_alias": self.model_alias,
+            "release": current_release(),
+            "active_requests": self.active_requests,
+            "last_activity_ts": self.last_activity_ts,
+            "backend_started_at": self.backend_started_at,
+            "idle_shutdown_s": self.idle_shutdown_s,
+            "socket_activated": self.socket_activated,
+            "updated_at": time.time(),
+        }
+        tmp = STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        tmp.replace(STATE_FILE)
+
+    def _backend_alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    async def _probe_backend_json(self, path: str, timeout: float = 1.5) -> tuple[int, bytes]:
+        try:
+            r, w = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", self.backend_port), timeout=timeout
+            )
+        except Exception:
+            return 0, b""
+        try:
+            req = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.backend_port}\r\nConnection: close\r\n\r\n"
+            w.write(req.encode("ascii"))
+            await w.drain()
+            data = await asyncio.wait_for(r.read(65536), timeout=timeout)
+            if not data or b"\r\n\r\n" not in data:
+                return 0, b""
+            head, body = data.split(b"\r\n\r\n", 1)
+            status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+            parts = status_line.split()
+            code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            return code, body
+        except Exception:
+            return 0, b""
+        finally:
+            w.close()
+            try:
+                await w.wait_closed()
+            except Exception:
+                pass
+
+    async def _backend_slot_busy(self) -> bool:
+        code, body = await self._probe_backend_json("/slots", timeout=1.5)
+        if code != 200:
+            return False
+        try:
+            slots = json.loads(body.decode("utf-8", errors="replace"))
+            return any(bool(s.get("is_processing")) for s in slots)
+        except Exception:
+            return False
+
+    def _cleanup_stale_backend(self) -> None:
+        if not SERVER_PID_FILE.exists():
+            return
+        try:
+            old_pid = int(SERVER_PID_FILE.read_text().strip())
+            if old_pid > 1 and old_pid != os.getpid():
+                os.kill(old_pid, 0)
+                log(f"Reaping orphan backend PID {old_pid}")
+                os.kill(old_pid, signal.SIGTERM)
+                for _ in range(30):
+                    time.sleep(0.1)
+                    try:
+                        os.kill(old_pid, 0)
+                    except ProcessLookupError:
+                        break
+        except Exception:
+            pass
+        try:
+            SERVER_PID_FILE.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    async def ensure_awake(self) -> tuple[bool, str]:
+        if self._backend_alive() and self.state == "warm":
+            return True, ""
+
+        async with self.wake_lock:
+            if self._backend_alive() and self.state == "warm":
+                return True, ""
+
+            self._cleanup_stale_backend()
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            RUN_DIR.mkdir(parents=True, exist_ok=True)
+            self.state = "starting"
+            self.write_state()
+
+            env = os.environ.copy()
+            env["QWEN4_BIND_PORT"] = str(self.backend_port)
+            env["QWEN4_ENGINE_HOME"] = str(ENGINE_HOME)
+
+            if self.server_log_fh is not None:
+                try:
+                    self.server_log_fh.close()
+                except Exception:
+                    pass
+            self.server_log_fh = open(SERVER_LOG, "ab", buffering=0)
+            banner = f"\n=== [qwen4-proxy] cold wake @ {time.strftime('%Y-%m-%d %H:%M:%S')} (release={current_release()}) ===\n"
+            self.server_log_fh.write(banner.encode("utf-8"))
+
+            t0 = time.monotonic()
+            log(f"Cold wake requested -> spawning {SERVE_BIN} on 127.0.0.1:{self.backend_port}")
+            self.proc = subprocess.Popen(
+                [str(SERVE_BIN)],
+                stdout=self.server_log_fh,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+            SERVER_PID_FILE.write_text(f"{self.proc.pid}\n")
+            self.write_state()
+
+            deadline = t0 + self.startup_timeout_s
+            while time.monotonic() < deadline:
+                if self.proc.poll() is not None:
+                    rc = self.proc.returncode
+                    self.proc = None
+                    self.state = "cold"
+                    SERVER_PID_FILE.unlink(missing_ok=True)
+                    self.write_state()
+                    tail = self._read_log_tail(20)
+                    msg = f"llama-server exited early (rc={rc}): {tail}"
+                    log(f"ERROR: {msg}")
+                    return False, msg
+
+                code, _ = await self._probe_backend_json("/health", timeout=0.5)
+                if code == 200:
+                    elapsed = time.monotonic() - t0
+                    self.state = "warm"
+                    self.backend_started_at = time.time()
+                    self.last_activity_ts = time.time()
+                    self.write_state()
+                    log(f"Backend READY in {elapsed:.2f}s (PID {self.proc.pid})")
+                    return True, ""
+
+                await asyncio.sleep(0.1)
+
+            await self.sleep_backend(force=True)
+            msg = f"llama-server timed out after {self.startup_timeout_s}s"
+            log(f"ERROR: {msg}")
+            return False, msg
+
+    def _read_log_tail(self, lines: int = 20) -> str:
+        try:
+            data = SERVER_LOG.read_text(errors="replace").splitlines()
+            return " | ".join(data[-lines:])
+        except Exception:
+            return "(no server log)"
+
+    async def sleep_backend(self, force: bool = False) -> tuple[bool, str]:
+        async with self.wake_lock:
+            if not self._backend_alive():
+                self.proc = None
+                self.state = "cold"
+                self.backend_started_at = None
+                SERVER_PID_FILE.unlink(missing_ok=True)
+                self.write_state()
+                return True, "already cold"
+
+            if not force:
+                if self.active_requests > 0:
+                    return False, f"busy ({self.active_requests} active requests)"
+                if await self._backend_slot_busy():
+                    return False, "busy (slot processing)"
+
+            pid = self.proc.pid
+            log(f"Putting backend PID {pid} to sleep (SIGTERM)")
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGTERM)
+            except Exception:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+
+            for _ in range(100):
+                if self.proc.poll() is not None:
+                    break
+                await asyncio.sleep(0.1)
+
+            if self.proc.poll() is None:
+                log(f"Backend PID {pid} did not exit in 10s -> SIGKILL")
+                try:
+                    os.killpg(os.getpgid(pid), signal.SIGKILL)
+                except Exception:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+                try:
+                    self.proc.wait(timeout=3)
+                except Exception:
+                    pass
+
+            self.proc = None
+            self.state = "cold"
+            self.backend_started_at = None
+            SERVER_PID_FILE.unlink(missing_ok=True)
+            if self.server_log_fh is not None:
+                try:
+                    self.server_log_fh.close()
+                except Exception:
+                    pass
+                self.server_log_fh = None
+            self.write_state()
+            log("Backend asleep (0 B RAM / 0 B GPU)")
+            return True, "sleeping"
+
+    async def send_json(self, writer: asyncio.StreamWriter, status: int, reason: str, obj: dict) -> None:
+        body = (json.dumps(obj) + "\n").encode("utf-8")
+        resp = (
+            f"HTTP/1.1 {status} {reason}\r\n"
+            f"Content-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n"
+            f"Connection: close\r\n\r\n"
+        ).encode("ascii") + body
+        writer.write(resp)
+        await writer.drain()
+
+    async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            # Read HTTP request headers (cap at 512 KiB)
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = await asyncio.wait_for(reader.read(8192), timeout=30.0)
+                if not chunk:
+                    return
+                buf += chunk
+                if len(buf) > 524288:
+                    await self.send_json(writer, 431, "Request Header Fields Too Large", {"error": "headers too large"})
+                    return
+
+            head_bytes, rest = buf.split(b"\r\n\r\n", 1)
+            head_lines = head_bytes.split(b"\r\n")
+            req_line = head_lines[0].decode("latin1", errors="replace")
+            parts = req_line.split()
+            if len(parts) < 2:
+                await self.send_json(writer, 400, "Bad Request", {"error": "malformed request"})
+                return
+            method, target = parts[0].upper(), parts[1]
+            path = target.split("?", 1)[0]
+            query = target.split("?", 1)[1] if "?" in target else ""
+
+            # Proxy control endpoints (never auto-wake unless explicitly /_qwen4/wake)
+            if path == "/_qwen4/status":
+                now = time.time()
+                idle_for = max(0.0, now - self.last_activity_ts)
+                await self.send_json(
+                    writer,
+                    200,
+                    "OK",
+                    {
+                        "state": self.state if self._backend_alive() else "cold",
+                        "proxy_pid": os.getpid(),
+                        "server_pid": self.proc.pid if self._backend_alive() else None,
+                        "release": current_release(),
+                        "model_alias": self.model_alias,
+                        "active_requests": self.active_requests,
+                        "idle_seconds": round(idle_for, 1),
+                        "idle_shutdown_s": self.idle_shutdown_s,
+                        "socket_activated": self.socket_activated,
+                    },
+                )
+                return
+
+            if path == "/_qwen4/wake" and method in ("POST", "GET"):
+                self.last_activity_ts = time.time()
+                ok, err = await self.ensure_awake()
+                if ok:
+                    await self.send_json(
+                        writer,
+                        200,
+                        "OK",
+                        {"status": "warm", "server_pid": self.proc.pid if self.proc else None},
+                    )
+                else:
+                    await self.send_json(writer, 503, "Service Unavailable", {"error": err})
+                return
+
+            if path == "/_qwen4/sleep" and method in ("POST", "GET"):
+                force = "force=1" in query
+                ok, msg = await self.sleep_backend(force=force)
+                if ok:
+                    await self.send_json(writer, 200, "OK", {"status": msg})
+                else:
+                    await self.send_json(writer, 409, "Conflict", {"error": msg})
+                return
+
+            # Passive non-waking responses when backend is cold
+            if not self._backend_alive() and self.state == "cold":
+                if path == "/health" and method == "GET":
+                    await self.send_json(
+                        writer,
+                        200,
+                        "OK",
+                        {"status": "sleeping", "on_demand": True, "model": self.model_alias},
+                    )
+                    return
+                if path in ("/v1/models", "/models") and method == "GET":
+                    await self.send_json(
+                        writer,
+                        200,
+                        "OK",
+                        {
+                            "object": "list",
+                            "data": [
+                                {
+                                    "id": self.model_alias,
+                                    "object": "model",
+                                    "owned_by": "qwen4-engine",
+                                    "status": "sleeping (auto-wakes on inference)",
+                                }
+                            ],
+                        },
+                    )
+                    return
+
+            # Real request -> track activity and wake backend if cold!
+            self.active_requests += 1
+            self.last_activity_ts = time.time()
+            try:
+                ok, err = await self.ensure_awake()
+                if not ok:
+                    await self.send_json(
+                        writer,
+                        503,
+                        "Service Unavailable",
+                        {"error": {"message": f"qwen4-engine cold wake failed: {err}", "type": "server_error"}},
+                    )
+                    return
+
+                # Rewrite Connection header -> Connection: close for clean 1:1 SSE/body splice
+                out_headers = [head_lines[0]]
+                for h in head_lines[1:]:
+                    low = h.lower()
+                    if low.startswith(b"connection:") or low.startswith(b"keep-alive:") or low.startswith(b"proxy-connection:"):
+                        continue
+                    out_headers.append(h)
+                out_headers.append(b"Connection: close")
+                fwd_head = b"\r\n".join(out_headers) + b"\r\n\r\n"
+
+                try:
+                    b_reader, b_writer = await asyncio.wait_for(
+                        asyncio.open_connection("127.0.0.1", self.backend_port), timeout=10.0
+                    )
+                except Exception as exc:
+                    await self.send_json(
+                        writer,
+                        502,
+                        "Bad Gateway",
+                        {"error": {"message": f"backend connect failed: {exc}", "type": "server_error"}},
+                    )
+                    return
+
+                try:
+                    b_writer.write(fwd_head)
+                    if rest:
+                        b_writer.write(rest)
+                    await b_writer.drain()
+
+                    async def c2b() -> None:
+                        try:
+                            while True:
+                                data = await reader.read(65536)
+                                if not data:
+                                    if b_writer.can_write_eof():
+                                        b_writer.write_eof()
+                                    return
+                                b_writer.write(data)
+                                await b_writer.drain()
+                                self.last_activity_ts = time.time()
+                        except (asyncio.CancelledError, ConnectionError, OSError):
+                            return
+
+                    async def b2c() -> None:
+                        try:
+                            while True:
+                                data = await b_reader.read(65536)
+                                if not data:
+                                    return
+                                writer.write(data)
+                                await writer.drain()
+                                self.last_activity_ts = time.time()
+                        except (asyncio.CancelledError, ConnectionError, OSError):
+                            return
+
+                    t_c2b = asyncio.create_task(c2b())
+                    t_b2c = asyncio.create_task(b2c())
+                    await t_b2c
+                    if not t_c2b.done():
+                        t_c2b.cancel()
+                        try:
+                            await t_c2b
+                        except asyncio.CancelledError:
+                            pass
+                finally:
+                    b_writer.close()
+                    try:
+                        await b_writer.wait_closed()
+                    except Exception:
+                        pass
+            finally:
+                self.active_requests = max(0, self.active_requests - 1)
+                self.last_activity_ts = time.time()
+                self.write_state()
+        except asyncio.TimeoutError:
+            pass
+        except Exception as exc:
+            log(f"client handler error: {exc}")
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def watchdog_loop(self) -> None:
+        while not self.shutting_down:
+            await asyncio.sleep(5)
+            now = time.time()
+
+            # Detect unexpected backend crash
+            if self.proc is not None and self.proc.poll() is not None:
+                log(f"Backend PID {self.proc.pid} exited (rc={self.proc.returncode})")
+                self.proc = None
+                self.state = "cold"
+                self.backend_started_at = None
+                SERVER_PID_FILE.unlink(missing_ok=True)
+                self.write_state()
+
+            # Idle auto-sleep for llama-server
+            if (
+                self._backend_alive()
+                and self.idle_shutdown_s > 0
+                and self.active_requests == 0
+                and (now - self.last_activity_ts) >= self.idle_shutdown_s
+            ):
+                if not await self._backend_slot_busy():
+                    log(f"Idle for {int(now - self.last_activity_ts)}s >= {self.idle_shutdown_s}s -> sleeping backend")
+                    await self.sleep_backend(force=False)
+                else:
+                    self.last_activity_ts = now
+
+            # Return to 0 processes under launchd socket activation once backend is cold
+            if (
+                self.socket_activated
+                and not self._backend_alive()
+                and self.state == "cold"
+                and self.active_requests == 0
+                and self.proxy_idle_exit_s > 0
+                and (now - self.last_activity_ts) >= self.proxy_idle_exit_s
+            ):
+                log(f"Backend cold & proxy idle for {int(now - self.last_activity_ts)}s -> handing :{self.port} back to launchd (0 procs)")
+                self.shutting_down = True
+                self.shutdown_event.set()
+                return
+
+
+async def main() -> None:
+    cfg = load_config()
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    PROXY_PID_FILE.write_text(f"{os.getpid()}\n")
+
+    launchd_socks = activate_launchd_sockets("Listeners")
+    activator = Qwen4Activator(cfg, socket_activated=bool(launchd_socks))
+    activator.write_state()
+
+    loop = asyncio.get_running_loop()
+
+    def _on_signal(signame: str) -> None:
+        log(f"Received {signame} -> shutting down")
+        activator.shutting_down = True
+        activator.shutdown_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        loop.add_signal_handler(sig, _on_signal, sig.name)
+
+    servers = []
+    if launchd_socks:
+        log(f"Started via launchd socket activation on {activator.host}:{activator.port} ({len(launchd_socks)} fd, idle_sleep={activator.idle_shutdown_s}s)")
+        for s in launchd_socks:
+            srv = await asyncio.start_server(activator.handle_client, sock=s)
+            servers.append(srv)
+    else:
+        log(f"Started standalone on {activator.host}:{activator.port} (idle_sleep={activator.idle_shutdown_s}s)")
+        srv = await asyncio.start_server(activator.handle_client, host=activator.host, port=activator.port)
+        servers.append(srv)
+
+    watchdog = asyncio.create_task(activator.watchdog_loop())
+    await activator.shutdown_event.wait()
+
+    for srv in servers:
+        srv.close()
+    watchdog.cancel()
+    try:
+        await watchdog
+    except asyncio.CancelledError:
+        pass
+
+    await activator.sleep_backend(force=True)
+    for srv in servers:
+        await srv.wait_closed()
+    PROXY_PID_FILE.unlink(missing_ok=True)
+    STATE_FILE.unlink(missing_ok=True)
+    log("Proxy exited cleanly")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

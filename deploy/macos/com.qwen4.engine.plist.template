@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.qwen4.engine</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>__ENGINE_HOME__/bin/qwen4-proxy</string>
+    </array>
+
+    <!-- Socket-activated on demand: 0 processes at boot; wakes automatically on first request to __HOST__:__PORT__ -->
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+
+    <key>Sockets</key>
+    <dict>
+        <key>Listeners</key>
+        <dict>
+            <key>SockNodeName</key>
+            <string>__HOST__</string>
+            <key>SockServiceName</key>
+            <string>__PORT__</string>
+            <key>SockType</key>
+            <string>stream</string>
+        </dict>
+    </dict>
+
+    <key>Nice</key>
+    <integer>0</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>QWEN4_ENGINE_HOME</key>
+        <string>__ENGINE_HOME__</string>
+        <key>PATH</key>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/proxy.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/proxy.log</string>
+</dict>
+</plist>
