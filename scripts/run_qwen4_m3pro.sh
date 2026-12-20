@@ -13,7 +13,15 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${BIN_DIR:-$ROOT_DIR/llama.cpp/build/bin}"
 
 MODEL="${MODEL:-$ROOT_DIR/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}"
-DRAFTER="${DRAFTER:-$ROOT_DIR/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf}"
+BAKED_DRAFTER="$ROOT_DIR/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf"
+BASE_DRAFTER="$ROOT_DIR/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf"
+if [ -n "${DRAFTER:-}" ]; then
+    DRAFTER="$DRAFTER"
+elif [ -f "$BAKED_DRAFTER" ]; then
+    DRAFTER="$BAKED_DRAFTER"
+else
+    DRAFTER="$BASE_DRAFTER"
+fi
 DEFAULT_DRAFT_LORA="$ROOT_DIR/dflash2_retuned_b12_lora.gguf"
 MMPROJ="${MMPROJ:-$ROOT_DIR/mmproj-Qwen4-35B-A3B-BF16.gguf}"
 
@@ -23,6 +31,7 @@ HOST="127.0.0.1"
 PORT=8080
 PARALLEL=1     # Default -np 1 for single-user M3 Pro serving: enables Patch 0023 compact_idx (8x smaller mem_idx) and avoids 4x GDN/DFlash2 slot bloat
 CTX=32768
+CACHE_RAM=256  # Cap llama-server CPU prompt-checkpoint cache to 256 MiB (default 8192 MiB causes 21 GB swap on 36 GB UMA!)
 THREADS=6      # M3 Pro has exactly 6 P-cores; pinning to 6 avoids E-core stragglers
 BLOCK_SIZE=12  # Patch 0066: DFlash2 linear extrapolation B=12 (11 draft slots, zero learned block pos emb)
 DRAFT_MAX=""   # Auto = BLOCK_SIZE - 1 unless overridden via --draft-max
@@ -30,7 +39,7 @@ TAU="0.15"     # Patch 0066: p_cum < tau dynamic M cutoff (default 0.15; set 0 t
 CONF_TEMP=""   # Patch 0066: optional decoupled conf_temp on tau-gate softmax only
 BYPASS=1       # Patch 0066: Adaptive DFlash2 bypass (<0.92x EWMA M=1 -> bypass, 48/96/192 reprobe)
 TOP_E=""       # Patch 0066: optional MoE active experts override (8, 10, or 12; Metal fused up to 16)
-DRAFT_LORA="auto" # Patch 0069: auto-attach dflash2_retuned_b12_lora.gguf if present; pass 'none' to disable
+DRAFT_LORA="auto" # Patch 0069: 'auto' uses baked Q4_K_M drafter (0 ms overhead!) if present, else runtime LoRA; pass 'none' or path[:scale]
 PLE_CACHE=1    # Patch 0067: 44.04 MB lock-free seqlock PLE row cache over 11.52 GB lazy shard
 PLE_STATS=0
 IDLE_COMPACT=1 # Patch 0068: llama-server async preemptible 512-tok post-turn idle <think>-strip compaction
@@ -69,6 +78,7 @@ Core Options:
   --ctx <n>           Context size (default: 32768)
   --host <addr>       Server bind host (default: 127.0.0.1)
   --port <p>          Server port for --mode server (default: 8080)
+  --cache-ram <MiB>   Server prompt-checkpoint RAM cap -cram (default: 256 MiB; prevents UMA swap bloat)
   --parallel <n>      Server slots -np for --mode server (default: 1; keeps compact_idx active & avoids 4x slot RAM bloat)
   --threads <n>       CPU threads for lazy PLE / sampling (default: 6 P-cores)
   --margin <f>        Bit-plane exactness margin in logits (default: 0.0; empirical M3 Pro optimum)
@@ -110,6 +120,7 @@ while [[ $# -gt 0 ]]; do
         --ctx)               CTX="$2"; shift 2 ;;
         --host)              HOST="$2"; shift 2 ;;
         --port)              PORT="$2"; shift 2 ;;
+        --cache-ram)         CACHE_RAM="$2"; shift 2 ;;
         --parallel)          PARALLEL="$2"; shift 2 ;;
         --margin)            MARGIN="$2"; shift 2 ;;
         --threads)           THREADS="$2"; shift 2 ;;
@@ -183,9 +194,9 @@ if [ "$PLE_STATS" = "1" ]; then
     export LLAMA_PLE_CACHE_STATS=1
 fi
 
-# Patch 0069: Retuned DFlash2 LoRA (also hot-swappable live via POST /draft-lora-adapters!)
+# Patch 0069: Retuned DFlash2 LoRA — skip runtime LoRA when baked merged drafter is already active (0 ms/step!)
 if [ "$DRAFT_LORA" = "auto" ]; then
-    if [ -f "$DEFAULT_DRAFT_LORA" ]; then
+    if [ "$DRAFTER" != "$BAKED_DRAFTER" ] && [ -f "$DEFAULT_DRAFT_LORA" ]; then
         export LLAMA_DFLASH2_LORA="${LLAMA_DFLASH2_LORA:-$DEFAULT_DRAFT_LORA}"
     fi
 elif [ "$DRAFT_LORA" != "none" ] && [ -n "$DRAFT_LORA" ]; then
@@ -286,6 +297,7 @@ case "$MODE" in
             --host "$HOST" \
             --port "$PORT" \
             -np "$PARALLEL" \
+            -cram "$CACHE_RAM" \
             "${SERVER_EXTRA[@]}" \
             "${EXTRA_ARGS[@]}"
         ;;

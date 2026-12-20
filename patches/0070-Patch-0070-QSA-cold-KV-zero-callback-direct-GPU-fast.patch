@@ -1,0 +1,269 @@
+From 9957021ac05391fc7c6f2e2339b347d87b04458f Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:40:46 -0500
+Subject: [PATCH] Patch 0070: QSA cold-KV zero-callback direct-GPU fast path
+ (<slab_size) & contention-safe DFlash2 bypass guard
+
+- Add direct_gpu_mode to llama_qsa_cold_kv (default on when !mmap_state_mode && !write_state_mode, opt-out via LLAMA_QSA_COLD_DIRECT_GPU=0): while all active KV cells stay < slab_size (e.g. 64K-128K), is_cold_kv() returns false so qwen4exp takes the pure-GPU SET_ROWS + FLASH_ATTN_KV_ROWS path with zero CPU callbacks and zero Metal command-buffer splits.
+- On the first ubatch crossing slab_size (llama_kv_cache::check_cold_direct_gpu() inside llama_kv_cache_context::apply()), adopt_direct_gpu_slab() registers all [0..n_slab_blocks) identity-resident GPU blocks as SLOT_DIRTY in O(n_slab_blocks) (~10 us, zero copies) and flips built_cold_kv in llm_graph_input_attn_kv/mem_hybrid::can_reuse() for a seamless 100% lossless transition into Tiered Neural-Index QSA out to 1M+ tokens.
+- Direct-GPU identity fast paths in read_cell_range/write_cell_range preserve zero-callback mode across slot checkpoints <= slab_size and reset on clear().
+- Guard Patch 0066 Adaptive DFlash2 bypass with mean_tok < 2.2 (and re-engage on mean_tok >= 2.2) so external GPU contention (e.g. browser WebGPU/WindowServer) cannot false-trigger bypass on healthy speculative streams.
+---
+ common/speculative.cpp |  7 ++--
+ src/llama-graph.cpp    |  3 ++
+ src/llama-graph.h      |  1 +
+ src/llama-kv-cache.cpp | 11 ++++++-
+ src/llama-kv-cache.h   |  1 +
+ src/llama-qsa-cold.cpp | 72 ++++++++++++++++++++++++++++++++++++++++++
+ src/llama-qsa-cold.h   |  6 ++++
+ 7 files changed, 98 insertions(+), 3 deletions(-)
+
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 9eb1504..91f1427 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1858,7 +1858,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                                 st.reprobe_steps++;
+                                 if (st.reprobe_steps >= 8) {
+                                     const double mean_tps = ring_mean_tps();
+-                                    if (st.ewma_ar_tps > 0.0 && mean_tps >= 1.05 * st.ewma_ar_tps) {
++                                    const double mean_tok = ring_mean_tok();
++                                    if ((st.ewma_ar_tps > 0.0 && mean_tps >= 1.05 * st.ewma_ar_tps) || mean_tok >= 2.2) {
+                                         st.reprobing        = false;
+                                         st.bypassed         = false;
+                                         st.reprobe_interval = 48;
+@@ -1874,7 +1875,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                                 const double mean_tps = ring_mean_tps();
+                                 const double mean_tok = ring_mean_tok();
+                                 if (st.ewma_ar_tps > 0.0) {
+-                                    if (mean_tps < 0.92 * st.ewma_ar_tps) {
++                                    // Guard with mean_tok < 2.2 so external GPU contention (e.g. browser WebGPU)
++                                    // cannot false-trigger bypass while DFlash2 is genuinely accepting >= 2.2 tok/step!
++                                    if (mean_tps < 0.92 * st.ewma_ar_tps && mean_tok < 2.2) {
+                                         st.bypassed      = true;
+                                         st.bypass_rem    = st.reprobe_interval;
+                                         st.spec_ring_cnt = 0;
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 8b8c27c..bfd027f 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -768,6 +768,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
+   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+ 
+     res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
++    res &= built_cold_kv == mctx->is_cold_kv();
+ 
+     return res;
+ }
+@@ -1340,6 +1341,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
+   //res &= inp_attn->self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
+ 
+     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, mctx->get_attn(), params.ubatch, params.cparams);
++    res &= inp_attn->built_cold_kv == mctx->get_attn()->is_cold_kv();
+ 
+     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
+ 
+@@ -3467,6 +3469,7 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
+     const llama_kv_cache_context * mctx_cur) {
+ 
+     auto inp = std::make_unique<llm_graph_input_attn_kv>(hparams, cparams, mctx_cur);
++    inp->built_cold_kv = mctx_cur ? mctx_cur->is_cold_kv() : false;
+ 
+     {
+         GGML_ASSERT(hparams.swa_type == LLAMA_SWA_TYPE_NONE && "Use llama_kv_cache_iswa for SWA");
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 1b25759..01ddbed 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -442,6 +442,7 @@ public:
+     const llama_cparams cparams;
+ 
+     const llama_kv_cache_context * mctx;
++    bool built_cold_kv = false;
+ };
+ 
+ // V-less input for the KV cache
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index d2cc7f1..7767c34 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1674,7 +1674,15 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
+ }
+ 
+ bool llama_kv_cache::is_cold_kv() const {
+-    return qsa_cold != nullptr;
++    return qsa_cold != nullptr && !qsa_cold->is_direct_gpu_mode();
++}
++
++void llama_kv_cache::check_cold_direct_gpu() {
++    if (qsa_cold && qsa_cold->is_direct_gpu_mode() && cold_slab_size > 0) {
++        if (v_cells[0].used_max_p1() > cold_slab_size) {
++            qsa_cold->adopt_direct_gpu_slab();
++        }
++    }
+ }
+ 
+ ggml_tensor * llama_kv_cache::cold_kv_step(
+@@ -3730,6 +3738,7 @@ bool llama_kv_cache_context::apply() {
+     }
+ 
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
++    kv->check_cold_direct_gpu();
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+ 
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 3d4e932..463d31e 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -224,6 +224,7 @@ public:
+ 
+     // Tiered Neural-Index QSA cold KV (Patch 0021)
+     bool is_cold_kv() const;
++    void check_cold_direct_gpu();
+     llama_qsa_cold_kv * get_qsa_cold() const override { return qsa_cold.get(); }
+     void state_write_meta_only(llama_io_write_i & io, llama_seq_id seq_id) const;
+     void state_read_meta_only (llama_io_read_i  & io, llama_seq_id seq_id, slot_info_vec_t * sinfos_out = nullptr);
+diff --git a/src/llama-qsa-cold.cpp b/src/llama-qsa-cold.cpp
+index 0e5a52e..fddd722 100644
+--- a/src/llama-qsa-cold.cpp
++++ b/src/llama-qsa-cold.cpp
+@@ -616,6 +616,18 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
+             dma_done_cv.notify_one();
+         }
+     });
++
++    // Patch 0070: Zero-callback direct-GPU identity-slab fast path while all active cells < slab_size
++    {
++        const char * env_direct = getenv("LLAMA_QSA_COLD_DIRECT_GPU");
++        const bool want_direct = (env_direct == nullptr || env_direct[0] == '\0') ? true : (atoi(env_direct) != 0);
++        direct_gpu_allowed = want_direct && !mmap_state_mode && !write_state_mode;
++        direct_gpu_mode    = direct_gpu_allowed;
++        if (direct_gpu_mode) {
++            LLAMA_LOG_INFO("%s: Patch 0070 direct-GPU fast path active for cells < %u (0 CPU callbacks until slab boundary)\n",
++                    __func__, slab_size);
++        }
++    }
+ }
+ 
+ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
+@@ -743,11 +755,32 @@ void llama_qsa_cold_kv::bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml
+     ls.v_base = try_host_accessible_ptr(v_slab);
+ }
+ 
++void llama_qsa_cold_kv::adopt_direct_gpu_slab() {
++    if (!direct_gpu_mode) {
++        return;
++    }
++    direct_gpu_mode = false;
++    for (auto & ls : layers) {
++        for (uint32_t b = 0; b < n_slab_blocks; ++b) {
++            ls.blocks[b].slot       = (int32_t) b;
++            ls.blocks[b].cold_valid = 0;
++            ls.slots[b].block       = (int32_t) b;
++            ls.slots[b].pin_gen     = 0;
++            ls.slots[b].flags       = SLOT_DIRTY | SLOT_REF;
++        }
++        ls.free_cursor = n_slab_blocks;
++        ls.clock_hand  = 0;
++    }
++    LLAMA_LOG_INFO("%s: adopted %u direct-GPU identity slab cells into Tiered QSA (crossed slab boundary)\n",
++            __func__, slab_size);
++}
++
+ void llama_qsa_cold_kv::clear() {
+     wait_midcb();
+     wait_async();
+     wait_io_async();
+     wait_dma_set_n();
++    direct_gpu_mode = direct_gpu_allowed;
+     for (auto & ls : layers) {
+         std::fill(ls.blocks.begin(), ls.blocks.end(), block_meta{});
+         std::fill(ls.slots.begin(), ls.slots.end(), slot_meta{});
+@@ -1081,6 +1114,8 @@ bool llama_qsa_cold_kv::attach_mmap_state(uint32_t ikv, bool is_v, int fd, uint6
+     if (full_blocks == 0) {
+         return false;
+     }
++    direct_gpu_mode    = false;
++    direct_gpu_allowed = false;
+     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
+     const uint64_t need_end = file_off + (uint64_t) full_blocks * (uint64_t) BLOCK_CELLS * (uint64_t) row_bytes;
+ 
+@@ -1201,6 +1236,26 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
+     auto & ls = layers[ikv];
+     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
+ 
++    // Patch 0070: Direct-GPU identity-slab read path
++    if (direct_gpu_mode) {
++        const uint32_t slab_end = std::min<uint32_t>(cell_to, slab_size);
++        if (cell_from < slab_end) {
++            const size_t off = (size_t) cell_from * row_bytes;
++            const size_t len = (size_t) (slab_end - cell_from) * row_bytes;
++            if (!is_v) {
++                if (ls.k_base) memcpy(dst, ls.k_base + off, len);
++                else ggml_backend_tensor_get(ls.k_slab, dst, off, len);
++            } else {
++                if (ls.v_base) memcpy(dst, ls.v_base + off, len);
++                else ggml_backend_tensor_get(ls.v_slab, dst, off, len);
++            }
++        }
++        if (slab_end < cell_to) {
++            memset(dst + (size_t) (slab_end - cell_from) * row_bytes, 0, (size_t) (cell_to - slab_end) * row_bytes);
++        }
++        return;
++    }
++
+     // Direct read path for write_state_mode (Patch 0065)
+     if (write_state_mode) {
+ #if defined(__APPLE__) || defined(__linux__)
+@@ -1351,6 +1406,23 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
+     auto & ls = layers[ikv];
+     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
+ 
++    // Patch 0070: Direct-GPU identity-slab write path (stay zero-callback if within slab_size)
++    if (direct_gpu_mode) {
++        if (cell_to <= slab_size && !mmap_state_mode && !write_state_mode) {
++            const size_t off = (size_t) cell_from * row_bytes;
++            const size_t len = (size_t) (cell_to - cell_from) * row_bytes;
++            if (!is_v) {
++                if (ls.k_base) memcpy(ls.k_base + off, src, len);
++                else ggml_backend_tensor_set(ls.k_slab, src, off, len);
++            } else {
++                if (ls.v_base) memcpy(ls.v_base + off, src, len);
++                else ggml_backend_tensor_set(ls.v_slab, src, off, len);
++            }
++            return;
++        }
++        adopt_direct_gpu_slab();
++    }
++
+     if (write_state_mode) {
+ #if defined(__APPLE__) || defined(__linux__)
+         const uint32_t disk_end = std::min<uint32_t>(cell_to, write_state_tokens);
+diff --git a/src/llama-qsa-cold.h b/src/llama-qsa-cold.h
+index 65e6e08..4246542 100644
+--- a/src/llama-qsa-cold.h
++++ b/src/llama-qsa-cold.h
+@@ -90,6 +90,10 @@ public:
+     uint32_t get_kv_size()   const { return kv_size;   }
+     bool     is_nvme_backed() const { return !fds.empty() || write_state_mode; }
+ 
++    // Patch 0070: Zero-callback direct-GPU identity-slab fast path when all active cells < slab_size
++    bool     is_direct_gpu_mode() const { return direct_gpu_mode; }
++    void     adopt_direct_gpu_slab();
++
+     // Fused per-layer step:
+     //   - Writes n_tokens from k_cur/v_cur (F32 [head_dim, n_head_kv, n_tokens]) into k_idxs (I64 [n_tokens])
+     //   - Remaps sel_rows (I32 [n_res, n_groups]) -> dst_slab_rows (I32 [n_res, n_groups]),
+@@ -392,6 +396,8 @@ private:
+     size_t                   dma_job_count = 0;
+ 
+     // Telemetry
++    bool     direct_gpu_allowed = false;
++    bool     direct_gpu_mode    = false;
+     bool     stats_enabled = false;
+     uint64_t stat_steps    = 0;
+     uint64_t stat_hits     = 0;
+-- 
+2.45.2
+
