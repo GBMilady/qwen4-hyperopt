@@ -1,0 +1,92 @@
+From d99850eb9d688d9c179f562111dc273fbf7092d6 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 04:58:21 -0500
+Subject: [PATCH] Patch 0078: multi-scale checkpoint thinning + 100ms Sonoma
+ keepalive backoff & safe rsets teardown
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.m | 20 ++++++++++++++++---
+ tools/server/server-context.cpp         | 26 +++++++++++++++++++++----
+ 2 files changed, 39 insertions(+), 7 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 944751b..b977a06 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -1212,7 +1212,15 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
+                 }
+             }
+ 
+-            usleep(res->time_per_loop_ms * 1000);
++            // Patch 0078: On macOS <15 (Sonoma), MTLResidencySet is inactive and only the 500ms
++            // useResource heartbeat runs; back off polling from 5ms (200/s) to 100ms (10/s).
++            int sleep_ms = res->time_per_loop_ms;
++            if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
++                // keep default responsive polling for residency sets
++            } else {
++                sleep_ms = MAX(sleep_ms, 100);
++            }
++            usleep(sleep_ms * 1000);
+         }
+     });
+ 
+@@ -1233,8 +1241,14 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
+         return;
+     }
+ 
+-    // note: if you hit this assert, most likely you haven't deallocated all Metal resources before exiting
+-    GGML_ASSERT([rsets->data count] == 0);
++    // Patch 0078: Warn instead of SIGABRT if shutdown raced with a leaked residency entry
++    if ([rsets->data count] != 0) {
++        GGML_LOG_WARN("%s: %lu residency set(s) still registered at teardown — releasing cleanly\n",
++                      __func__, (unsigned long) [rsets->data count]);
++        [rsets->lock lock];
++        [rsets->data removeAllObjects];
++        [rsets->lock unlock];
++    }
+ 
+     atomic_store_explicit(&rsets->d_stop, true, memory_order_relaxed);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 8d8884e..7dc01c4 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3767,13 +3767,31 @@ private:
+         }
+ 
+         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+-            // make room for the new checkpoint, if needed
+-            const auto & cur = *slot.prompt.checkpoints.front();
++            // Patch 0078: Multi-scale checkpoint thinning — keep the oldest anchor (front)
++            // and newest tail (back), evicting the interior checkpoint with the smallest
++            // combined neighbor gap (next->n_tokens - prev->n_tokens) so mid-history edits
++            // never lose early anchors and force a full cold re-prefill.
++            auto victim = slot.prompt.checkpoints.begin();
++            if (slot.prompt.checkpoints.size() >= 3) {
++                int64_t best_gap = INT64_MAX;
++                auto it = std::next(slot.prompt.checkpoints.begin());
++                const auto last = std::prev(slot.prompt.checkpoints.end());
++                for (; it != last; ++it) {
++                    const int64_t prev_tok = (*std::prev(it))->n_tokens;
++                    const int64_t next_tok = (*std::next(it))->n_tokens;
++                    const int64_t gap = next_tok - prev_tok;
++                    if (gap < best_gap) {
++                        best_gap = gap;
++                        victim = it;
++                    }
++                }
++            }
++            const auto & cur = **victim;
+ 
+-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++            SLT_WRN(slot, "erasing context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+ 
+-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
++            slot.prompt.checkpoints.erase(victim);
+         }
+ 
+         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+-- 
+2.45.2
+

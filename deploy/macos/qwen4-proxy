@@ -155,6 +155,28 @@ def normalize_http_path(raw_path: str) -> str:
     return collapsed.lower()
 
 
+def inject_id_slot_into_json_prefix(body_prefix: bytes, slot_id: int) -> tuple[bytes, int]:
+    """O(1) prepend '"id_slot":N,' after opening '{' of a JSON object if not already present.
+    Returns (new_prefix, delta_bytes)."""
+    if b'"id_slot"' in body_prefix:
+        return body_prefix, 0
+    n = len(body_prefix)
+    i = 0
+    while i < n and body_prefix[i] in (32, 9, 10, 13):
+        i += 1
+    if i >= n or body_prefix[i] != 123:  # '{'
+        return body_prefix, 0
+    # Peek next non-ws char to handle empty '{}' cleanly
+    j = i + 1
+    while j < n and body_prefix[j] in (32, 9, 10, 13):
+        j += 1
+    if j < n and body_prefix[j] == 125:  # '{}'
+        ins = f'"id_slot":{slot_id}'.encode("ascii")
+    else:
+        ins = f'"id_slot":{slot_id},'.encode("ascii")
+    return body_prefix[: i + 1] + ins + body_prefix[i + 1 :], len(ins)
+
+
 def extract_session_id(body_prefix: bytes) -> str | None:
     """Derive a stable thread fingerprint from messages[0] + messages[1] without full JSON parsing."""
     idx = body_prefix.find(b'"messages"')
@@ -432,21 +454,22 @@ class Qwen4Activator:
         log(f"Saved slot {slot_id} ({reason}) sid={sid} n_tok={n_tok} -> {fname} ({size_bytes/(1024*1024):.1f} MiB in {dt:.2f}s)")
         return True
 
-    async def _prepare_slot_for_session(self, sid: str) -> None:
+    async def _prepare_slot_for_session(self, sid: str) -> int | None:
         if not self.state_cache_enabled or not sid:
-            return
+            return None
         async with self.state_lock:
             now = time.time()
-            # Already resident in a slot? Touch LRU and return immediately (0 ms).
+            # Already resident in a slot? Touch LRU and pin request to that exact slot.
             for slot_id, info in self.slot_sessions.items():
                 if info.get("sid") == sid:
                     info["last_used"] = now
-                    return
+                    return slot_id
 
             slots = await self._get_slots()
             idle_slots = [s for s in slots if not s.get("is_processing")]
             if not idle_slots:
-                return
+                log(f"State prepare skipped (sid={sid}): all slots busy")
+                return None
 
             # Prefer an empty/unassigned idle slot; otherwise pick the LRU idle slot
             victim_info = None
@@ -504,6 +527,7 @@ class Qwen4Activator:
                 "saved_n_tokens": restored_tok,
                 "saved_id_task": None,
             }
+            return victim_id
 
     async def _save_all_idle_slots_before_sleep(self) -> None:
         if not self.state_cache_enabled or not self._backend_alive():
@@ -991,16 +1015,26 @@ class Qwen4Activator:
                     )
                     return
 
+                pinned_slot: int | None = None
                 if sid:
                     try:
-                        await self._prepare_slot_for_session(sid)
+                        pinned_slot = await self._prepare_slot_for_session(sid)
                     except Exception as exc:
                         log(f"WARN: session state prepare failed ({exc}); continuing normally")
+
+                # Opus Perf #1 fix: pin llama-server to the exact slot we restored/assigned
+                # so proxy slot tracking and llama-server's prefix scheduler never disagree.
+                cl_delta = 0
+                if pinned_slot is not None and not is_chunked and content_length > 0 and rest:
+                    rest, cl_delta = inject_id_slot_into_json_prefix(rest, pinned_slot)
 
                 out_headers = [head_lines[0]]
                 for h in head_lines[1:]:
                     low = h.lower()
                     if low.startswith(b"connection:") or low.startswith(b"keep-alive:") or low.startswith(b"proxy-connection:"):
+                        continue
+                    if cl_delta and low.startswith(b"content-length:"):
+                        out_headers.append(f"Content-Length: {content_length + cl_delta}".encode("ascii"))
                         continue
                     out_headers.append(h)
                 out_headers.append(b"Connection: close")
