@@ -17,20 +17,20 @@ MODEL_ALIAS="${MODEL_ALIAS:-qwen4-cyber}"
 MODEL="${MODEL:-$ENGINE_HOME/models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}"
 DRAFTER="${DRAFTER:-$ENGINE_HOME/models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf}"
 
-CTX="${CTX:-1048576}"
+CTX="${CTX:-524288}"
 PARALLEL="${PARALLEL:-2}"
 THREADS="${THREADS:-6}"
 CACHE_RAM="${CACHE_RAM:-512}"
 CTX_CHECKPOINTS="${CTX_CHECKPOINTS:-4}"
 SLOT_PROMPT_SIMILARITY="${SLOT_PROMPT_SIMILARITY:-0.01}"
-KV_TYPE_K="${KV_TYPE_K:-q5_0}"
-KV_TYPE_V="${KV_TYPE_V:-q5_0}"
+KV_TYPE_K="${KV_TYPE_K:-q4_0}"
+KV_TYPE_V="${KV_TYPE_V:-q4_0}"
 IDX_TYPE="${IDX_TYPE:-q4_0}"
-COLD_KV="${COLD_KV:-196608}"
+COLD_KV="${COLD_KV:-131072}"
 COLD_RAM_MB="${COLD_RAM_MB:-512}"
 COLD_DIR="${COLD_DIR:-$ENGINE_HOME/cold}"
 COLD_MAX_UBATCH="${COLD_MAX_UBATCH:-512}"
-RSET_KEEPALIVE_S="${RSET_KEEPALIVE_S:-180}"
+RSET_KEEPALIVE_S="${RSET_KEEPALIVE_S:-600}"
 STATE_CACHE_ENABLED="${STATE_CACHE_ENABLED:-1}"
 STATE_DIR="${STATE_DIR:-$ENGINE_HOME/state}"
 
@@ -48,8 +48,8 @@ COLD_STATS="${COLD_STATS:-1}"
 DFLASH2_STATS="${DFLASH2_STATS:-1}"
 PLE_STATS="${PLE_STATS:-1}"
 
-# Wait briefly if external volume is still mounting right after wake/login
-for _ in 1 2 3 4 5; do
+# Wait up to 30s if external volume is still mounting right after wake/login
+for _ in $(seq 1 30); do
     [[ -f "$MODEL" && -f "$DRAFTER" ]] && break
     sleep 1
 done
@@ -64,16 +64,18 @@ if [[ ! -f "$DRAFTER" ]]; then
 fi
 
 # Fail-closed single-GPU Metal exclusivity guard (36 GB UMA):
-# Two concurrent 35B Metal instances blow past recommendedMaxWorkingSetSize (~57 GB alloc)
-# and can wedge both processes in unkillable macOS ?E AGXDeviceUserClient kernel teardown.
-if [[ "${QWEN4_ALLOW_CONCURRENT_LLAMA:-0}" != "1" ]]; then
-    EXISTING_LLAMA="$(ps -Ao pid=,comm= 2>/dev/null | awk '$2 ~ /(^|\/)\(?llama-server\)?$/ {print $1}')"
+# Use ucomm= (not comm=) so spaces in mounted volume paths never split awk fields.
+if [[ "${QWEN4_ALLOW_CONCURRENT_LLAMA:-0}" != "1" && "${LLAMA_ALLOW_CONCURRENT:-0}" != "1" ]]; then
+    EXISTING_LLAMA="$(ps -Ao pid=,ucomm= 2>/dev/null | awk '$2 ~ /^\(?llama-server\)?$/ {print $1}')"
     if [[ -n "$EXISTING_LLAMA" ]]; then
         echo "[qwen4-serve] ERROR: Refusing to launch llama-server while another llama-server is already present (PID(s): $(echo "$EXISTING_LLAMA" | tr '\n' ' '))!" >&2
-        echo "[qwen4-serve] Stop the other instance first (or reboot if wedged in ?E; set QWEN4_ALLOW_CONCURRENT_LLAMA=1 on high-RAM hosts)." >&2
+        echo "[qwen4-serve] Stop the other instance first (or reboot if wedged in ?E; set LLAMA_ALLOW_CONCURRENT=1 on high-RAM hosts)." >&2
         exit 1
     fi
 fi
+
+# Defense-in-depth: prod engine must NEVER inherit steering mutation env vars
+unset LLAMA_STEERING_ENABLE LLAMA_STEERING_TOKEN LLAMA_STEERING_OFFLINE_EVAL LLAMA_STEERING_ALLOW_MULTI_SLOT LLAMA_STEERING_ALLOW_LIVE_GRANT || true
 
 mkdir -p "$COLD_DIR"
 
@@ -159,6 +161,7 @@ exec "$BIN_DIR/llama-server" \
     --spec-draft-p-min 0 \
     --host "$HOST" \
     --port "$PORT" \
+    --cors-origins "localhost" \
     -np "$PARALLEL" \
     -cram "$CACHE_RAM" \
     -fit off \

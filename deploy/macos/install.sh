@@ -277,7 +277,7 @@ if [[ "$FORCE" != "1" ]] && curl -sf --max-time 1 "http://127.0.0.1:$BACKEND_POR
 fi
 
 launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
-for _ in $(seq 1 50); do
+for _ in $(seq 1 300); do
     launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || break
     sleep 0.2
 done

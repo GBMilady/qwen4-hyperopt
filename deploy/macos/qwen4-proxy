@@ -113,6 +113,40 @@ def is_local_origin(origin: str) -> bool:
     return bool(origin and LOCAL_ORIGIN_RE.match(origin.strip()))
 
 
+def is_local_host_header(host_hdr: str) -> bool:
+    if not host_hdr:
+        return True
+    h = host_hdr.strip().lower()
+    if h.startswith("[::1]"):
+        return True
+    name = h.split(":", 1)[0]
+    return name in ("127.0.0.1", "localhost")
+
+
+def _pid_ucomm(pid: int) -> str:
+    try:
+        r = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "ucomm="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        return r.stdout.strip() if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _file_sig(path_str: str) -> str:
+    if not path_str:
+        return "none"
+    try:
+        p = Path(os.path.expandvars(path_str)).expanduser()
+        st = p.stat()
+        return f"{p.name}:{st.st_size}:{int(st.st_mtime)}"
+    except Exception:
+        return Path(path_str).name
+
+
 def normalize_http_path(raw_path: str) -> str:
     decoded = urllib.parse.unquote(raw_path)
     collapsed = re.sub(r"/+", "/", decoded)
@@ -197,11 +231,15 @@ class Qwen4Activator:
         self.state_max_sessions = max(1, int(cfg.get("STATE_MAX_SESSIONS", "4")))
         self.state_max_bytes = max(1, int(cfg.get("STATE_MAX_GB", "8"))) * (1024 ** 3)
         self.state_min_tokens = max(0, int(cfg.get("STATE_MIN_TOKENS", "8192")))
-        self.kv_sig = (
-            f"{cfg.get('KV_TYPE_K', 'q5_0')}_{cfg.get('KV_TYPE_V', 'q5_0')}_"
-            f"{cfg.get('IDX_TYPE', 'q4_0')}_{cfg.get('CTX', '1048576')}_"
-            f"{cfg.get('COLD_KV', '196608')}_{cfg.get('PARALLEL', '2')}"
+        model_sig = _file_sig(cfg.get("MODEL", str(ENGINE_HOME / "models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")))
+        draft_sig = _file_sig(cfg.get("DRAFTER", str(ENGINE_HOME / "models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf")))
+        raw_sig = (
+            f"{current_release()}|{model_sig}|{draft_sig}|"
+            f"{cfg.get('KV_TYPE_K', 'q4_0')}_{cfg.get('KV_TYPE_V', 'q4_0')}_"
+            f"{cfg.get('IDX_TYPE', 'q4_0')}_{cfg.get('CTX', '524288')}_"
+            f"{cfg.get('COLD_KV', '131072')}_{cfg.get('PARALLEL', '2')}"
         )
+        self.kv_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
 
         self.proc: subprocess.Popen | None = None
         self.server_log_fh = None
@@ -211,7 +249,7 @@ class Qwen4Activator:
         self.active_requests = 0
         self.last_activity_ts = time.time()
         self.backend_started_at: float | None = None
-        self.state = "cold"  # cold | starting | warm
+        self.state = "cold"  # cold | starting | warm | draining | wedged
         self.shutting_down = False
         self.shutdown_event = asyncio.Event()
 
@@ -479,27 +517,60 @@ class Qwen4Activator:
                 if slot_id in self.slot_sessions:
                     await self._save_slot_state(slot_id, s, reason="sleep")
 
-    def _cleanup_stale_backend(self) -> None:
+    async def _cleanup_stale_backend(self) -> bool:
+        """Reap a verified orphan llama-server PID from SERVER_PID_FILE.
+        Returns True if clear to spawn, False if a llama-server PID survived (wedged)."""
         if not SERVER_PID_FILE.exists():
-            return
+            return True
         try:
             old_pid = int(SERVER_PID_FILE.read_text().strip())
-            if old_pid > 1 and old_pid != os.getpid():
-                os.kill(old_pid, 0)
-                log(f"Reaping orphan backend PID {old_pid}")
-                os.kill(old_pid, signal.SIGTERM)
-                for _ in range(30):
-                    time.sleep(0.1)
-                    try:
-                        os.kill(old_pid, 0)
-                    except ProcessLookupError:
-                        break
         except Exception:
-            pass
-        try:
             SERVER_PID_FILE.unlink(missing_ok=True)
+            return True
+
+        if old_pid <= 1 or old_pid == os.getpid():
+            SERVER_PID_FILE.unlink(missing_ok=True)
+            return True
+
+        ucomm = _pid_ucomm(old_pid)
+        if not ucomm:
+            SERVER_PID_FILE.unlink(missing_ok=True)
+            return True
+        if ucomm not in ("llama-server", "(llama-server)"):
+            log(f"Stale server.pid={old_pid} belongs to {ucomm!r}, not llama-server — ignoring")
+            SERVER_PID_FILE.unlink(missing_ok=True)
+            return True
+
+        log(f"Reaping orphan backend PID {old_pid} ({ucomm})")
+        try:
+            os.kill(old_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            SERVER_PID_FILE.unlink(missing_ok=True)
+            return True
         except Exception:
             pass
+
+        for _ in range(150):  # up to 15s graceful exit
+            await asyncio.sleep(0.1)
+            if not _pid_ucomm(old_pid):
+                SERVER_PID_FILE.unlink(missing_ok=True)
+                return True
+
+        log(f"Orphan backend PID {old_pid} still alive after 15s -> SIGKILL")
+        try:
+            os.kill(old_pid, signal.SIGKILL)
+        except Exception:
+            pass
+        for _ in range(30):
+            await asyncio.sleep(0.1)
+            if not _pid_ucomm(old_pid):
+                SERVER_PID_FILE.unlink(missing_ok=True)
+                return True
+
+        log(f"ERROR: Orphan backend PID {old_pid} survived SIGKILL (wedged in kernel teardown) — refusing spawn")
+        self.state = "wedged"
+        self.write_state()
+        return False
 
     async def ensure_awake(self) -> tuple[bool, str]:
         if self._backend_alive() and self.state == "warm":
@@ -508,8 +579,11 @@ class Qwen4Activator:
         async with self.wake_lock:
             if self._backend_alive() and self.state == "warm":
                 return True, ""
+            if self.state == "wedged":
+                return False, "backend is wedged in kernel teardown (?E); reboot required"
 
-            self._cleanup_stale_backend()
+            if not await self._cleanup_stale_backend():
+                return False, "orphan llama-server survived SIGKILL (wedged); reboot required"
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             RUN_DIR.mkdir(parents=True, exist_ok=True)
             self.slot_sessions.clear()
@@ -531,20 +605,30 @@ class Qwen4Activator:
 
             t0 = time.monotonic()
             log(f"Cold wake requested -> spawning {SERVE_BIN} on 127.0.0.1:{self.backend_port}")
-            self.proc = subprocess.Popen(
-                [str(SERVE_BIN)],
-                stdout=self.server_log_fh,
-                stderr=subprocess.STDOUT,
-                env=env,
-                start_new_session=True,
-            )
-            SERVER_PID_FILE.write_text(f"{self.proc.pid}\n")
+            try:
+                proc = subprocess.Popen(
+                    [str(SERVE_BIN)],
+                    stdout=self.server_log_fh,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    start_new_session=True,
+                )
+            except Exception as exc:
+                self.proc = None
+                self.state = "cold"
+                self.write_state()
+                msg = f"failed to spawn {SERVE_BIN}: {exc}"
+                log(f"ERROR: {msg}")
+                return False, msg
+
+            self.proc = proc
+            SERVER_PID_FILE.write_text(f"{proc.pid}\n")
             self.write_state()
 
             deadline = t0 + self.startup_timeout_s
             while time.monotonic() < deadline:
-                if self.proc.poll() is not None:
-                    rc = self.proc.returncode
+                if proc.poll() is not None:
+                    rc = proc.returncode
                     self.proc = None
                     self.state = "cold"
                     SERVER_PID_FILE.unlink(missing_ok=True)
@@ -561,12 +645,13 @@ class Qwen4Activator:
                     self.backend_started_at = time.time()
                     self.last_activity_ts = time.time()
                     self.write_state()
-                    log(f"Backend READY in {elapsed:.2f}s (PID {self.proc.pid})")
+                    log(f"Backend READY in {elapsed:.2f}s (PID {proc.pid})")
                     return True, ""
 
                 await asyncio.sleep(0.1)
 
-            await self.sleep_backend(force=True, discard=True)
+            # P0-3 fix: call _sleep_backend_locked() because wake_lock is already held!
+            await self._sleep_backend_locked(force=True, discard=True)
             msg = f"llama-server timed out after {self.startup_timeout_s}s"
             log(f"ERROR: {msg}")
             return False, msg
@@ -580,67 +665,90 @@ class Qwen4Activator:
 
     async def sleep_backend(self, force: bool = False, discard: bool = False) -> tuple[bool, str]:
         async with self.wake_lock:
-            if not self._backend_alive():
-                self.proc = None
+            return await self._sleep_backend_locked(force=force, discard=discard)
+
+    async def _sleep_backend_locked(self, force: bool = False, discard: bool = False) -> tuple[bool, str]:
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            self.proc = None
+            if self.state != "wedged":
                 self.state = "cold"
-                self.backend_started_at = None
-                self.slot_sessions.clear()
                 SERVER_PID_FILE.unlink(missing_ok=True)
+            self.backend_started_at = None
+            self.slot_sessions.clear()
+            self.write_state()
+            return (False, "wedged") if self.state == "wedged" else (True, "already cold")
+
+        if not force:
+            if self.active_requests > 0:
+                return False, f"busy ({self.active_requests} active requests)"
+            if await self._backend_slot_busy():
+                return False, "busy (slot processing)"
+
+        prev_state = self.state
+        self.state = "draining"
+        self.write_state()
+
+        if not discard:
+            await self._save_all_idle_slots_before_sleep()
+            # P0-4 fix: re-check active_requests AFTER saving so late arrivals aren't SIGTERMed mid-turn!
+            if not force and (self.active_requests > 0 or await self._backend_slot_busy()):
+                self.state = "warm" if prev_state == "warm" else prev_state
                 self.write_state()
-                return True, "already cold"
+                log("Aborted idle sleep: new request arrived during slot save")
+                return False, "busy (request arrived during save)"
 
-            if not force:
-                if self.active_requests > 0:
-                    return False, f"busy ({self.active_requests} active requests)"
-                if await self._backend_slot_busy():
-                    return False, "busy (slot processing)"
-
-            if not discard:
-                await self._save_all_idle_slots_before_sleep()
-
-            pid = self.proc.pid
-            log(f"Putting backend PID {pid} to sleep (SIGTERM)")
+        pid = proc.pid
+        log(f"Putting backend PID {pid} to sleep (SIGTERM)")
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except Exception:
             try:
-                os.killpg(os.getpgid(pid), signal.SIGTERM)
+                proc.terminate()
+            except Exception:
+                pass
+
+        # P0-2 fix: give Metal/Cold-KV up to 45s to tear down cleanly before escalating to SIGKILL
+        for _ in range(450):
+            if proc.poll() is not None:
+                break
+            await asyncio.sleep(0.1)
+
+        if proc.poll() is None:
+            log(f"Backend PID {pid} did not exit in 45s -> SIGKILL")
+            try:
+                os.killpg(os.getpgid(pid), signal.SIGKILL)
             except Exception:
                 try:
-                    self.proc.terminate()
+                    proc.kill()
                 except Exception:
                     pass
-
-            for _ in range(100):
-                if self.proc.poll() is not None:
+            for _ in range(30):
+                if proc.poll() is not None:
                     break
                 await asyncio.sleep(0.1)
 
-            if self.proc.poll() is None:
-                log(f"Backend PID {pid} did not exit in 10s -> SIGKILL")
-                try:
-                    os.killpg(os.getpgid(pid), signal.SIGKILL)
-                except Exception:
-                    try:
-                        self.proc.kill()
-                    except Exception:
-                        pass
-                try:
-                    self.proc.wait(timeout=3)
-                except Exception:
-                    pass
-
-            self.proc = None
-            self.state = "cold"
-            self.backend_started_at = None
-            self.slot_sessions.clear()
-            SERVER_PID_FILE.unlink(missing_ok=True)
-            if self.server_log_fh is not None:
-                try:
-                    self.server_log_fh.close()
-                except Exception:
-                    pass
-                self.server_log_fh = None
+        # P0-2 fix: never report "asleep (0 B RAM)" if the PID survived SIGKILL (?E kernel wedge)
+        if proc.poll() is None:
+            self.state = "wedged"
             self.write_state()
-            log("Backend asleep (0 B RAM / 0 B GPU)")
-            return True, "sleeping"
+            log(f"ERROR: Backend PID {pid} survived SIGKILL (likely wedged in ?E kernel teardown) — keeping server.pid and refusing respawns")
+            return False, f"wedged (PID {pid} survived SIGKILL; reboot required)"
+
+        self.proc = None
+        self.state = "cold"
+        self.backend_started_at = None
+        self.slot_sessions.clear()
+        SERVER_PID_FILE.unlink(missing_ok=True)
+        if self.server_log_fh is not None:
+            try:
+                self.server_log_fh.close()
+            except Exception:
+                pass
+            self.server_log_fh = None
+        self.write_state()
+        log("Backend asleep (0 B RAM / 0 B GPU)")
+        return True, "sleeping"
 
     async def send_json(
         self,
@@ -692,10 +800,14 @@ class Qwen4Activator:
 
             # Parse incoming Origin header for strict local-only CORS enforcement
             req_origin = ""
+            req_origin = ""
+            req_host = ""
             for h in head_lines[1:]:
-                if h.lower().startswith(b"origin:"):
+                low_h = h.lower()
+                if low_h.startswith(b"origin:"):
                     req_origin = h.split(b":", 1)[1].decode("latin1", errors="replace").strip()
-                    break
+                elif low_h.startswith(b"host:"):
+                    req_host = h.split(b":", 1)[1].decode("latin1", errors="replace").strip()
             allowed_cors = req_origin if is_local_origin(req_origin) else None
 
             # Hard fail-closed lockoff: block external browser Origin on any mutating/preflight request
@@ -745,12 +857,13 @@ class Qwen4Activator:
                 idle_for = max(0.0, now - self.last_activity_ts)
                 manifest = self._load_manifest() if self.state_cache_enabled else {"sessions": {}}
                 sess_map = manifest.get("sessions", {})
+                reported_state = "wedged" if self.state == "wedged" else (self.state if self._backend_alive() else "cold")
                 await self.send_json(
                     writer,
                     200,
                     "OK",
                     {
-                        "state": self.state if self._backend_alive() else "cold",
+                        "state": reported_state,
                         "proxy_pid": os.getpid(),
                         "server_pid": self.proc.pid if self._backend_alive() else None,
                         "release": current_release(),
@@ -765,37 +878,55 @@ class Qwen4Activator:
                 )
                 return
 
-            if path == "/_qwen4/wake" and method in ("POST", "GET"):
-                self.last_activity_ts = time.time()
-                ok, err = await self.ensure_awake()
-                if ok:
+            if path in ("/_qwen4/wake", "/_qwen4/sleep"):
+                if method != "POST":
                     await self.send_json(
-                        writer,
-                        200,
-                        "OK",
-                        {"status": "warm", "server_pid": self.proc.pid if self.proc else None},
+                        writer, 405, "Method Not Allowed",
+                        {"error": f"{path} requires POST (CSRF protection)"},
                     )
+                    return
+                if not is_local_host_header(req_host):
+                    await self.send_json(writer, 403, "Forbidden", {"error": "Invalid Host header"})
+                    return
+                if path == "/_qwen4/wake":
+                    self.last_activity_ts = time.time()
+                    ok, err = await self.ensure_awake()
+                    if ok:
+                        await self.send_json(
+                            writer,
+                            200,
+                            "OK",
+                            {"status": "warm", "server_pid": self.proc.pid if self.proc else None},
+                        )
+                    else:
+                        await self.send_json(writer, 503, "Service Unavailable", {"error": err})
+                    return
                 else:
-                    await self.send_json(writer, 503, "Service Unavailable", {"error": err})
-                return
+                    force = "force=1" in query
+                    discard = "discard=1" in query
+                    ok, msg = await self.sleep_backend(force=force, discard=discard)
+                    if ok:
+                        await self.send_json(writer, 200, "OK", {"status": msg})
+                    else:
+                        await self.send_json(writer, 409, "Conflict", {"error": msg})
+                    return
 
-            if path == "/_qwen4/sleep" and method in ("POST", "GET"):
-                force = "force=1" in query
-                discard = "discard=1" in query
-                ok, msg = await self.sleep_backend(force=force, discard=discard)
-                if ok:
-                    await self.send_json(writer, 200, "OK", {"status": msg})
-                else:
-                    await self.send_json(writer, 409, "Conflict", {"error": msg})
-                return
-
-            if not self._backend_alive() and self.state == "cold":
+            if not self._backend_alive() and self.state in ("cold", "wedged"):
                 if path == "/health" and method == "GET":
                     await self.send_json(
                         writer,
+                        200 if self.state == "cold" else 503,
+                        "OK" if self.state == "cold" else "Service Unavailable",
+                        {"status": "sleeping" if self.state == "cold" else "wedged", "on_demand": True, "model": self.model_alias},
+                    )
+                    return
+                if norm_path in ("/telemetry", "/steering-vector") and method == "GET":
+                    await self.send_json(
+                        writer,
                         200,
                         "OK",
-                        {"status": "sleeping", "on_demand": True, "model": self.model_alias},
+                        {"status": "sleeping" if self.state == "cold" else "wedged", "active": False, "on_demand": True},
+                        cors_origin=allowed_cors,
                     )
                     return
                 if path in ("/v1/models", "/models") and method == "GET":
@@ -844,8 +975,11 @@ class Qwen4Activator:
                         rest += more
                 sid = extract_session_id(rest)
 
-            self.active_requests += 1
-            self.last_activity_ts = time.time()
+            # Long-lived read-only telemetry observers shouldn't block idle sleep
+            is_telemetry_observer = method == "GET" and norm_path in ("/telemetry", "/telemetry/stream", "/steering-vector")
+            if not is_telemetry_observer:
+                self.active_requests += 1
+                self.last_activity_ts = time.time()
             try:
                 ok, err = await self.ensure_awake()
                 if not ok:
@@ -966,9 +1100,10 @@ class Qwen4Activator:
                     except Exception:
                         pass
             finally:
-                self.active_requests = max(0, self.active_requests - 1)
-                self.last_activity_ts = time.time()
-                self.write_state()
+                if not is_telemetry_observer:
+                    self.active_requests = max(0, self.active_requests - 1)
+                    self.last_activity_ts = time.time()
+                    self.write_state()
         except asyncio.TimeoutError:
             pass
         except Exception as exc:
@@ -985,14 +1120,16 @@ class Qwen4Activator:
             await asyncio.sleep(5)
             now = time.time()
 
-            if self.proc is not None and self.proc.poll() is not None:
-                log(f"Backend PID {self.proc.pid} exited (rc={self.proc.returncode})")
-                self.proc = None
-                self.state = "cold"
-                self.backend_started_at = None
-                self.slot_sessions.clear()
-                SERVER_PID_FILE.unlink(missing_ok=True)
-                self.write_state()
+            proc = self.proc
+            if self.state not in ("starting", "draining", "wedged") and proc is not None and proc.poll() is not None:
+                log(f"Backend PID {proc.pid} exited (rc={proc.returncode})")
+                if self.proc is proc:
+                    self.proc = None
+                    self.state = "cold"
+                    self.backend_started_at = None
+                    self.slot_sessions.clear()
+                    SERVER_PID_FILE.unlink(missing_ok=True)
+                    self.write_state()
 
             if (
                 self._backend_alive()
