@@ -1,0 +1,261 @@
+From cb8d1ffa79328cbe2bbdd115b426456640b027cc Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 15:33:28 -0500
+Subject: [PATCH] Patch 0080: Single-sync deferred eval callback for live
+ neural telemetry (42 Metal GPU syncs -> 1, bit-exact)
+
+---
+ ggml/include/ggml-backend.h     |  5 ++++
+ ggml/src/ggml-backend.cpp       | 44 ++++++++++++++++++++++++++++++++-
+ include/llama.h                 |  5 ++++
+ src/llama-context.cpp           | 40 ++++++++++++++++++++++++++++++
+ src/llama-context.h             |  1 +
+ src/llama-cparams.h             |  1 +
+ tools/server/server-context.cpp | 23 +++++++++++------
+ 7 files changed, 110 insertions(+), 9 deletions(-)
+
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index 4f63999..06717a4 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -391,6 +391,11 @@ extern "C" {
+     // Set a callback to be called for each resulting node during graph compute
+     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+ 
++    // Patch 0080: When deferred == true, mark tapped nodes as GGML_TENSOR_FLAG_OUTPUT during
++    // alloc_graph, execute each split in one async pass, synchronize once at graph end, and
++    // dispatch callback_eval(t, false) in topological order (42 GPU syncs -> 1 sync).
++    GGML_API void                 ggml_backend_sched_set_eval_callback_deferred(ggml_backend_sched_t sched, bool deferred);
++
+     // Set a callback to be called when the inputs weights of a split are being copied
+     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 9b1b9d1..1a7cf87 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1249,6 +1249,7 @@ struct ggml_backend_sched {
+ 
+     ggml_backend_sched_eval_callback callback_eval;
+     void * callback_eval_user_data;
++    bool callback_eval_deferred;
+ 
+     ggml_backend_sched_copy_callback callback_copy;
+     void * callback_copy_user_data;
+@@ -2439,7 +2440,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
+-        if (!sched->callback_eval) {
++        if (!sched->callback_eval || sched->callback_eval_deferred) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+@@ -2486,6 +2487,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
+     }
+ 
++    if (sched->callback_eval && sched->callback_eval_deferred) {
++        // Patch 0080: Single post-graph synchronization + batch readout of all tapped tensors
++        // (eliminates per-tap mid-graph Metal command-buffer splits & waitUntilCompleted stalls).
++        for (int i = 0; i < sched->n_backends; i++) {
++            ggml_backend_synchronize(sched->backends[i]);
++        }
++        for (int split_id = 0; split_id < sched->n_splits; split_id++) {
++            struct ggml_backend_sched_split * split = &sched->splits[split_id];
++            for (int j = 0; j < split->graph.n_nodes; j++) {
++                struct ggml_tensor * t = split->graph.nodes[j];
++                if (sched->callback_eval(t, true, sched->callback_eval_user_data)) {
++                    if (!sched->callback_eval(t, false, sched->callback_eval_user_data)) {
++                        return GGML_STATUS_ABORTED;
++                    }
++                }
++            }
++        }
++    }
++
+     return GGML_STATUS_SUCCESS;
+ }
+ 
+@@ -2649,6 +2669,23 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     sched->cur_copy = sched->next_copy;
+     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+ 
++    if (sched->callback_eval && sched->callback_eval_deferred) {
++        // Patch 0080: Pin every tapped tensor (and its view_src root) as OUTPUT before gallocr
++        // allocates scratchpad buffers so intermediate tensors survive through the full single-pass
++        // GPU compute and Metal fusion never elides writing them.
++        for (int i = 0; i < graph->n_nodes; i++) {
++            struct ggml_tensor * t = graph->nodes[i];
++            if (sched->callback_eval(t, true, sched->callback_eval_user_data)) {
++                ggml_set_output(t);
++                struct ggml_tensor * root = t->view_src;
++                while (root != NULL) {
++                    ggml_set_output(root);
++                    root = root->view_src;
++                }
++            }
++        }
++    }
++
+     ggml_backend_sched_split_graph(sched, graph);
+ 
+     if (!ggml_backend_sched_alloc_splits(sched)) {
+@@ -2700,6 +2737,11 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
+     sched->callback_eval_user_data = user_data;
+ }
+ 
++void ggml_backend_sched_set_eval_callback_deferred(ggml_backend_sched_t sched, bool deferred) {
++    GGML_ASSERT(sched);
++    sched->callback_eval_deferred = deferred;
++}
++
+ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
+     GGML_ASSERT(sched);
+     sched->callback_copy = callback;
+diff --git a/include/llama.h b/include/llama.h
+index 91641aa..a8d3210 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -781,6 +781,11 @@ extern "C" {
+             ggml_backend_sched_eval_callback cb_eval,
+             void * cb_eval_user_data);
+ 
++    // Patch 0080: Enable/disable single-sync deferred eval callback mode on the context scheduler.
++    LLAMA_API void llama_set_eval_callback_deferred(
++            struct llama_context * ctx,
++            bool deferred);
++
+     //
+     // Memory
+     //
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index b1de0d9..765b729 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -2048,10 +2048,40 @@ void llama_context::set_eval_callback(
+     if (cparams.cb_eval == cb_eval && cparams.cb_eval_user_data == cb_eval_user_data) {
+         return;
+     }
++    const bool was_active = (cparams.cb_eval != nullptr);
++    const bool now_active = (cb_eval != nullptr);
+     cparams.cb_eval           = cb_eval;
+     cparams.cb_eval_user_data = cb_eval_user_data;
+     if (sched) {
+         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        ggml_backend_sched_set_eval_callback_deferred(sched.get(), cparams.cb_eval_deferred);
++    }
++    if (sched_alt) {
++        ggml_backend_sched_set_eval_callback(sched_alt.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        ggml_backend_sched_set_eval_callback_deferred(sched_alt.get(), cparams.cb_eval_deferred);
++    }
++    if (cparams.cb_eval_deferred && was_active != now_active) {
++        gf_res_prev_active = nullptr;
++        gf_res_alt_active  = nullptr;
++        reset_small_slots();
++    }
++}
++
++void llama_context::set_eval_callback_deferred(bool deferred) {
++    if (cparams.cb_eval_deferred == deferred) {
++        return;
++    }
++    cparams.cb_eval_deferred = deferred;
++    if (sched) {
++        ggml_backend_sched_set_eval_callback_deferred(sched.get(), cparams.cb_eval_deferred);
++    }
++    if (sched_alt) {
++        ggml_backend_sched_set_eval_callback_deferred(sched_alt.get(), cparams.cb_eval_deferred);
++    }
++    if (cparams.cb_eval != nullptr) {
++        gf_res_prev_active = nullptr;
++        gf_res_alt_active  = nullptr;
++        reset_small_slots();
+     }
+ }
+ 
+@@ -2131,6 +2161,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+ 
+         ggml_backend_sched_reset(sched.get());
+         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        ggml_backend_sched_set_eval_callback_deferred(sched.get(), cparams.cb_eval_deferred);
+ 
+         const int64_t t0_us = ggml_time_us();
+ 
+@@ -5415,6 +5446,15 @@ void llama_set_eval_callback(
+     ctx->set_eval_callback(cb_eval, cb_eval_user_data);
+ }
+ 
++void llama_set_eval_callback_deferred(
++        llama_context * ctx,
++        bool deferred) {
++    if (!ctx) {
++        return;
++    }
++    ctx->set_eval_callback_deferred(deferred);
++}
++
+ //
+ // memory
+ //
+diff --git a/src/llama-context.h b/src/llama-context.h
+index ba0758a..3943d43 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -122,6 +122,7 @@ struct llama_context {
+     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
+ 
+     void set_eval_callback(ggml_backend_sched_eval_callback cb_eval, void * cb_eval_user_data);
++    void set_eval_callback_deferred(bool deferred);
+ 
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 6e6b76d..fc62661 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -72,6 +72,7 @@ struct llama_cparams {
+ 
+     ggml_backend_sched_eval_callback cb_eval;
+     void * cb_eval_user_data;
++    bool cb_eval_deferred = false;
+ 
+     llama_context * ctx_other;
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index b5413b8..94b5f88 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1902,14 +1902,21 @@ private:
+             return false;
+         }
+ 
+-        // Patch 0075: log telemetry basis readiness (0 runtime overhead while subscribers == 0)
+-        telemetry.publish_steering(steering_state_json());
+-        if (telemetry.basis.loaded) {
+-            SRV_INF("[qwen4-telemetry] basis loaded (%u emotions, k_neut=%u/%u) from %s (0 overhead when unsubscribed)\n",
+-                    telemetry.basis.n_emotions, telemetry.basis.k_neut_early, telemetry.basis.k_neut_late,
+-                    telemetry.basis.path.c_str());
+-        } else {
+-            SRV_INF("%s", "[qwen4-telemetry] telemetry ready (no basis file found; set LLAMA_TELEMETRY_BASIS for VA/179-emo projections)\n");
++        // Patch 0075 + 0080: enable single-sync deferred eval callback mode by default
++        // (42 mid-graph Metal GPU syncs -> 1 post-graph sync; set LLAMA_TELEMETRY_SYNC_LEGACY=1 to A/B compare)
++        {
++            const char * sync_legacy_env = std::getenv("LLAMA_TELEMETRY_SYNC_LEGACY");
++            const bool sync_legacy = sync_legacy_env && sync_legacy_env[0] != '\0' && std::atoi(sync_legacy_env) != 0;
++            llama_set_eval_callback_deferred(ctx_tgt, !sync_legacy);
++            telemetry.publish_steering(steering_state_json());
++            if (telemetry.basis.loaded) {
++                SRV_INF("[qwen4-telemetry] basis loaded (%u emotions, k_neut=%u/%u) from %s (0 overhead when unsubscribed, mode=%s)\n",
++                        telemetry.basis.n_emotions, telemetry.basis.k_neut_early, telemetry.basis.k_neut_late,
++                        telemetry.basis.path.c_str(), sync_legacy ? "legacy-42sync" : "deferred-1sync");
++            } else {
++                SRV_INF("[qwen4-telemetry] telemetry ready (no basis file found; set LLAMA_TELEMETRY_BASIS for VA/179-emo projections, mode=%s)\n",
++                        sync_legacy ? "legacy-42sync" : "deferred-1sync");
++            }
+         }
+ 
+         vocab = llama_model_get_vocab(model_tgt);
+-- 
+2.45.2
+
