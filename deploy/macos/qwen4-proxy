@@ -26,11 +26,13 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shlex
 import signal
 import socket
 import subprocess
 import time
+import urllib.parse
 from pathlib import Path
 
 ENGINE_HOME = Path(os.environ.get("QWEN4_ENGINE_HOME", Path.home() / ".local/share/qwen4-engine"))
@@ -102,6 +104,23 @@ def current_release() -> str:
         return "unknown"
 
 
+LOCAL_ORIGIN_RE = re.compile(
+    r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$", re.IGNORECASE
+)
+
+
+def is_local_origin(origin: str) -> bool:
+    return bool(origin and LOCAL_ORIGIN_RE.match(origin.strip()))
+
+
+def normalize_http_path(raw_path: str) -> str:
+    decoded = urllib.parse.unquote(raw_path)
+    collapsed = re.sub(r"/+", "/", decoded)
+    if len(collapsed) > 1:
+        collapsed = collapsed.rstrip("/")
+    return collapsed.lower()
+
+
 def extract_session_id(body_prefix: bytes) -> str | None:
     """Derive a stable thread fingerprint from messages[0] + messages[1] without full JSON parsing."""
     idx = body_prefix.find(b'"messages"')
@@ -168,6 +187,9 @@ class Qwen4Activator:
         self.proxy_idle_exit_s = int(cfg.get("PROXY_IDLE_EXIT_S", "60"))
         self.startup_timeout_s = int(cfg.get("STARTUP_TIMEOUT_S", "120"))
         self.socket_activated = socket_activated
+
+        # Prod safety lockoff: block all non-GET/HEAD steering mutations & external-origin CORS on :18440
+        self.allow_steering_mutation = cfg.get("ALLOW_STEERING_MUTATION", "0") == "1"
 
         # Bounded content-addressed LRU session .state cache
         self.state_cache_enabled = cfg.get("STATE_CACHE_ENABLED", "1") == "1"
@@ -620,12 +642,25 @@ class Qwen4Activator:
             log("Backend asleep (0 B RAM / 0 B GPU)")
             return True, "sleeping"
 
-    async def send_json(self, writer: asyncio.StreamWriter, status: int, reason: str, obj: dict) -> None:
+    async def send_json(
+        self,
+        writer: asyncio.StreamWriter,
+        status: int,
+        reason: str,
+        obj: dict,
+        cors_origin: str | None = None,
+    ) -> None:
         body = (json.dumps(obj) + "\n").encode("utf-8")
+        cors_hdr = (
+            f"Access-Control-Allow-Origin: {cors_origin}\r\nVary: Origin\r\n"
+            if cors_origin
+            else ""
+        )
         resp = (
             f"HTTP/1.1 {status} {reason}\r\n"
             f"Content-Type: application/json\r\n"
             f"Content-Length: {len(body)}\r\n"
+            f"{cors_hdr}"
             f"Connection: close\r\n\r\n"
         ).encode("ascii") + body
         writer.write(resp)
@@ -652,7 +687,58 @@ class Qwen4Activator:
                 return
             method, target = parts[0].upper(), parts[1]
             path = target.split("?", 1)[0]
+            norm_path = normalize_http_path(path)
             query = target.split("?", 1)[1] if "?" in target else ""
+
+            # Parse incoming Origin header for strict local-only CORS enforcement
+            req_origin = ""
+            for h in head_lines[1:]:
+                if h.lower().startswith(b"origin:"):
+                    req_origin = h.split(b":", 1)[1].decode("latin1", errors="replace").strip()
+                    break
+            allowed_cors = req_origin if is_local_origin(req_origin) else None
+
+            # Hard fail-closed lockoff: block external browser Origin on any mutating/preflight request
+            if req_origin and not allowed_cors and method not in ("GET", "HEAD"):
+                log(f"BLOCKED external Origin={req_origin!r} on {method} {path}")
+                await self.send_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {"error": "Cross-origin requests are restricted to localhost / 127.0.0.1"},
+                )
+                return
+
+            # Hard fail-closed lockoff: block ALL steering mutations on prod :18440
+            if not self.allow_steering_mutation and norm_path.startswith("/steering-") and method not in ("GET", "HEAD"):
+                log(f"BLOCKED steering mutation {method} {path} on prod :{self.port}")
+                await self.send_json(
+                    writer,
+                    403,
+                    "Forbidden",
+                    {"error": f"Steering mutation is disabled on prod :{self.port}; use isolated single-slot :18449"},
+                    cors_origin=allowed_cors,
+                )
+                return
+
+            # Handle CORS preflight locally (never leak wildcard * from llama-server)
+            if method == "OPTIONS":
+                if req_origin and not allowed_cors:
+                    await self.send_json(writer, 403, "Forbidden", {"error": "Origin not allowed"})
+                    return
+                cors_hdrs = (
+                    f"Access-Control-Allow-Origin: {allowed_cors}\r\n"
+                    f"Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    f"Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                    f"Vary: Origin\r\n"
+                    if allowed_cors
+                    else ""
+                )
+                writer.write(
+                    (f"HTTP/1.1 204 No Content\r\n{cors_hdrs}Content-Length: 0\r\nConnection: close\r\n\r\n").encode("ascii")
+                )
+                await writer.drain()
+                return
 
             if path == "/_qwen4/status":
                 now = time.time()
@@ -821,6 +907,39 @@ class Qwen4Activator:
 
                     async def b2c() -> None:
                         try:
+                            # Buffer only response headers to strip wildcard Access-Control-Allow-Origin: *
+                            rbuf = b""
+                            while b"\r\n\r\n" not in rbuf:
+                                data = await b_reader.read(8192)
+                                if not data:
+                                    if rbuf:
+                                        writer.write(rbuf)
+                                        await writer.drain()
+                                    return
+                                rbuf += data
+                                if len(rbuf) > 131072:
+                                    writer.write(rbuf)
+                                    await writer.drain()
+                                    rbuf = b""
+                                    break
+                            if b"\r\n\r\n" in rbuf:
+                                rhead, rrest = rbuf.split(b"\r\n\r\n", 1)
+                                rlines = rhead.split(b"\r\n")
+                                clean_lines = [rlines[0]]
+                                for rl in rlines[1:]:
+                                    rlow = rl.lower()
+                                    if rlow.startswith(b"access-control-allow-origin:") or rlow.startswith(b"access-control-allow-credentials:"):
+                                        continue
+                                    clean_lines.append(rl)
+                                if allowed_cors:
+                                    clean_lines.append(f"Access-Control-Allow-Origin: {allowed_cors}".encode("ascii"))
+                                    clean_lines.append(b"Vary: Origin")
+                                writer.write(b"\r\n".join(clean_lines) + b"\r\n\r\n")
+                                if rrest:
+                                    writer.write(rrest)
+                                await writer.drain()
+                                self.last_activity_ts = time.time()
+
                             while True:
                                 data = await b_reader.read(65536)
                                 if not data:
