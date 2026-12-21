@@ -63,6 +63,18 @@ if [[ ! -f "$DRAFTER" ]]; then
     exit 1
 fi
 
+# Fail-closed single-GPU Metal exclusivity guard (36 GB UMA):
+# Two concurrent 35B Metal instances blow past recommendedMaxWorkingSetSize (~57 GB alloc)
+# and can wedge both processes in unkillable macOS ?E AGXDeviceUserClient kernel teardown.
+if [[ "${QWEN4_ALLOW_CONCURRENT_LLAMA:-0}" != "1" ]]; then
+    EXISTING_LLAMA="$(pgrep -x llama-server 2>/dev/null || true)"
+    if [[ -n "$EXISTING_LLAMA" ]]; then
+        echo "[qwen4-serve] ERROR: Refusing to launch llama-server while another llama-server is already present (PID(s): $(echo "$EXISTING_LLAMA" | tr '\n' ' '))!" >&2
+        echo "[qwen4-serve] Stop the other instance first (or set QWEN4_ALLOW_CONCURRENT_LLAMA=1 on high-RAM hosts)." >&2
+        exit 1
+    fi
+fi
+
 mkdir -p "$COLD_DIR"
 
 # Belt-and-suspenders library path (binaries also have clean @loader_path/../lib RPATH)
