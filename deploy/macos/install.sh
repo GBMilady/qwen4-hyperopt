@@ -137,11 +137,16 @@ if [[ "$MODELS_DEST" != "$ENGINE_HOME/models" ]]; then
     ln -sfn "$MODELS_DEST" "$ENGINE_HOME/models"
 fi
 
-# 1b. Create isolated External-NVMe state cache dir sibling to models (keeps .state off internal SSD)
+# 1b. Create isolated External-NVMe state cache & cold-KV shard dirs sibling to models (keeps .state & cold shards off internal SSD / swap)
 STATE_DEST="$(cd "$MODELS_DEST/.." && pwd)/state"
 mkdir -p "$STATE_DEST"
 if [[ "$STATE_DEST" != "$ENGINE_HOME/state" ]]; then
     ln -sfn "$STATE_DEST" "$ENGINE_HOME/state"
+fi
+COLD_DEST="$(cd "$MODELS_DEST/.." && pwd)/cold"
+mkdir -p "$COLD_DEST"
+if [[ "$COLD_DEST" != "$ENGINE_HOME/cold" ]]; then
+    ln -sfn "$COLD_DEST" "$ENGINE_HOME/cold"
 fi
 
 # 2. Snapshot & isolate binaries (unless --scripts-only)
