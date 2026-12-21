@@ -53,6 +53,20 @@ cmd_status() {
         echo "  launchd  : NOT loaded (run: qwen4-ctl enable)"
     fi
 
+    if [[ -f "$ENGINE_HOME/state/manifest.json" ]]; then
+        python3 -c '
+import json, sys
+from pathlib import Path
+try:
+    m = json.loads(Path(sys.argv[1]).read_text())
+    sess = m.get("sessions", {})
+    tot_mb = sum(v.get("size_bytes", 0) for v in sess.values()) / (1024 * 1024)
+    print(f"  states   : {len(sess)} cached ({tot_mb:.1f} MiB on disk)")
+except Exception:
+    pass
+' "$ENGINE_HOME/state/manifest.json" 2>/dev/null || true
+    fi
+
     if proxy_running; then
         local ppid
         ppid="$(cat "$RUN_DIR/proxy.pid")"
@@ -87,13 +101,19 @@ cmd_wake() {
 }
 
 cmd_sleep() {
-    local force_q=""
-    [[ "${1:-}" == "--force" || "${1:-}" == "-f" ]] && force_q="?force=1"
+    local qs=""
+    for arg in "$@"; do
+        case "$arg" in
+            --force|-f)   qs="${qs:+${qs}&}force=1" ;;
+            --discard|-d) qs="${qs:+${qs}&}discard=1" ;;
+        esac
+    done
+    local suffix="${qs:+?$qs}"
     if ! proxy_running; then
         echo "Already cold (0 processes running)."
         return 0
     fi
-    curl -s --max-time 20 -X POST "http://$HOST:$PORT/_qwen4/sleep$force_q"
+    curl -s --max-time 60 -X POST "http://$HOST:$PORT/_qwen4/sleep$suffix"
 }
 
 cmd_enable() {
@@ -112,6 +132,20 @@ cmd_disable() {
 }
 
 cmd_restart() {
+    if [[ -f "$ENGINE_HOME/state/manifest.json" ]]; then
+        python3 -c '
+import json, sys
+from pathlib import Path
+try:
+    m = json.loads(Path(sys.argv[1]).read_text())
+    sess = m.get("sessions", {})
+    tot_mb = sum(v.get("size_bytes", 0) for v in sess.values()) / (1024 * 1024)
+    print(f"  states   : {len(sess)} cached ({tot_mb:.1f} MiB on disk)")
+except Exception:
+    pass
+' "$ENGINE_HOME/state/manifest.json" 2>/dev/null || true
+    fi
+
     if proxy_running; then
         local ppid
         ppid="$(cat "$RUN_DIR/proxy.pid")"
@@ -247,7 +281,7 @@ Usage: qwen4-ctl <command>
 Commands:
   status                 Show launchd/proxy/engine state without waking a cold engine
   wake                   Pre-warm llama-server immediately and wait until ready
-  sleep [--force]        Stop llama-server (0 B RAM/GPU), keep :$PORT auto-wake armed
+  sleep [--force] [--discard]  Stop llama-server (0 B RAM/GPU), keep :$PORT auto-wake armed
   enable | disable       Load or unload the macOS launchd socket-activated agent
   restart [--wake]       Reset proxy/engine (stays cold unless --wake is passed)
   logs [--proxy] [-f]    Show or tail server.log (or proxy.log)

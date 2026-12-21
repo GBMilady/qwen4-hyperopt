@@ -137,6 +137,13 @@ if [[ "$MODELS_DEST" != "$ENGINE_HOME/models" ]]; then
     ln -sfn "$MODELS_DEST" "$ENGINE_HOME/models"
 fi
 
+# 1b. Create isolated External-NVMe state cache dir sibling to models (keeps .state off internal SSD)
+STATE_DEST="$(cd "$MODELS_DEST/.." && pwd)/state"
+mkdir -p "$STATE_DEST"
+if [[ "$STATE_DEST" != "$ENGINE_HOME/state" ]]; then
+    ln -sfn "$STATE_DEST" "$ENGINE_HOME/state"
+fi
+
 # 2. Snapshot & isolate binaries (unless --scripts-only)
 if [[ "$SKIP_BINARIES" != "1" ]]; then
     SRC_BIN="$RD_LLAMA_DIR/build/bin"

@@ -1,23 +1,29 @@
 #!/usr/bin/env python3
 """
 qwen4-proxy: Zero-dependency macOS launchd socket-activated on-demand activator
-for Qwen4-35B-A3B-Cyber (llama-server).
++ bounded content-addressed LRU session .state cache for Qwen4-35B-A3B-Cyber.
 
 Lifecycle:
   - Cold state (boot / after idle sleep): 0 processes, 0 B RAM, 0 B GPU.
     launchd holds HOST:PORT in the kernel.
   - First inference request -> launchd spawns qwen4-proxy -> wakes llama-server
-    on 127.0.0.1:BACKEND_PORT (~1-2s warm page cache) -> splices raw HTTP/SSE.
+    on 127.0.0.1:BACKEND_PORT (~1-2s warm page cache) -> restores matching
+    session .state if cached -> splices raw HTTP/SSE transparently.
+  - Multi-thread eviction: when a new thread displaces an idle long thread
+    (>= STATE_MIN_TOKENS) from PARALLEL slots, saves the evicted slot to
+    STATE_DIR (External NVMe) under strict STATE_MAX_SESSIONS / STATE_MAX_GB
+    LRU caps, and restores it automatically (~2-3s) whenever that thread returns.
   - Passive GET /health & GET /v1/models when cold answer immediately without
     waking the 31 GB model.
-  - After IDLE_SHUTDOWN_S of quiet, gracefully SIGTERMs llama-server; after
-    PROXY_IDLE_EXIT_S with backend asleep, exits 0 so launchd re-arms HOST:PORT.
+  - After IDLE_SHUTDOWN_S of quiet, saves active long slots, gracefully SIGTERMs
+    llama-server, and after PROXY_IDLE_EXIT_S exits 0 so launchd re-arms HOST:PORT.
 """
 
 from __future__ import annotations
 
 import asyncio
 import ctypes
+import hashlib
 import json
 import os
 import shlex
@@ -96,6 +102,61 @@ def current_release() -> str:
         return "unknown"
 
 
+def extract_session_id(body_prefix: bytes) -> str | None:
+    """Derive a stable thread fingerprint from messages[0] + messages[1] without full JSON parsing."""
+    idx = body_prefix.find(b'"messages"')
+    if idx < 0:
+        return None
+    n = len(body_prefix)
+    i = idx + 10
+    while i < n and body_prefix[i] in (32, 9, 10, 13, 58):  # ws or ':'
+        i += 1
+    if i >= n or body_prefix[i] != 91:  # '['
+        return None
+    arr_start = i
+    i += 1
+
+    objs: list[bytes] = []
+    in_str = False
+    esc = False
+    depth = 0
+    obj_start = -1
+
+    while i < n and len(objs) < 2:
+        b = body_prefix[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif b == 92:  # '\\'
+                esc = True
+            elif b == 34:  # '"'
+                in_str = False
+        else:
+            if b == 34:  # '"'
+                in_str = True
+            elif b == 123:  # '{'
+                if depth == 0:
+                    obj_start = i
+                depth += 1
+            elif b == 125:  # '}'
+                depth -= 1
+                if depth == 0 and obj_start >= 0:
+                    objs.append(body_prefix[obj_start : i + 1])
+                    obj_start = -1
+            elif b == 93 and depth == 0:  # ']'
+                break
+        i += 1
+
+    if objs:
+        sig_bytes = b"\x00".join(objs)
+    else:
+        # First message exceeded peek window; hash deterministic prefix slice
+        sig_bytes = body_prefix[arr_start : min(n, arr_start + 65536)]
+    if len(sig_bytes) < 4:
+        return None
+    return hashlib.sha256(sig_bytes).hexdigest()[:12]
+
+
 class Qwen4Activator:
     def __init__(self, cfg: dict[str, str], socket_activated: bool) -> None:
         self.cfg = cfg
@@ -108,15 +169,87 @@ class Qwen4Activator:
         self.startup_timeout_s = int(cfg.get("STARTUP_TIMEOUT_S", "120"))
         self.socket_activated = socket_activated
 
+        # Bounded content-addressed LRU session .state cache
+        self.state_cache_enabled = cfg.get("STATE_CACHE_ENABLED", "1") == "1"
+        self.state_dir = Path(cfg.get("STATE_DIR", str(ENGINE_HOME / "state")))
+        self.state_max_sessions = max(1, int(cfg.get("STATE_MAX_SESSIONS", "4")))
+        self.state_max_bytes = max(1, int(cfg.get("STATE_MAX_GB", "8"))) * (1024 ** 3)
+        self.state_min_tokens = max(0, int(cfg.get("STATE_MIN_TOKENS", "8192")))
+        self.kv_sig = (
+            f"{cfg.get('KV_TYPE_K', 'q5_0')}_{cfg.get('KV_TYPE_V', 'q5_0')}_"
+            f"{cfg.get('IDX_TYPE', 'q4_0')}_{cfg.get('CTX', '1048576')}_"
+            f"{cfg.get('COLD_KV', '196608')}_{cfg.get('PARALLEL', '2')}"
+        )
+
         self.proc: subprocess.Popen | None = None
         self.server_log_fh = None
         self.wake_lock = asyncio.Lock()
+        self.state_lock = asyncio.Lock()
+        self.slot_sessions: dict[int, dict] = {}
         self.active_requests = 0
         self.last_activity_ts = time.time()
         self.backend_started_at: float | None = None
         self.state = "cold"  # cold | starting | warm
         self.shutting_down = False
         self.shutdown_event = asyncio.Event()
+
+    def _manifest_path(self) -> Path:
+        return self.state_dir / "manifest.json"
+
+    def _load_manifest(self) -> dict:
+        p = self._manifest_path()
+        if not p.exists():
+            return {"version": 1, "kv_sig": self.kv_sig, "sessions": {}}
+        try:
+            data = json.loads(p.read_text())
+            if not isinstance(data, dict) or "sessions" not in data:
+                return {"version": 1, "kv_sig": self.kv_sig, "sessions": {}}
+            return data
+        except Exception:
+            return {"version": 1, "kv_sig": self.kv_sig, "sessions": {}}
+
+    def _save_manifest(self, data: dict) -> None:
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            tmp = self._manifest_path().with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(data, indent=2) + "\n")
+            tmp.replace(self._manifest_path())
+        except Exception as exc:
+            log(f"WARN: manifest write failed: {exc}")
+
+    def _enforce_state_budget(self, manifest: dict, protect_sid: str | None = None) -> None:
+        sessions = manifest.get("sessions", {})
+        # Prune missing files or mismatched kv_sig entries first
+        for sid in list(sessions.keys()):
+            entry = sessions[sid]
+            fpath = self.state_dir / entry.get("filename", "")
+            if not fpath.is_file() or entry.get("kv_sig") != self.kv_sig:
+                try:
+                    fpath.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                sessions.pop(sid, None)
+            else:
+                try:
+                    entry["size_bytes"] = fpath.stat().st_size
+                except Exception:
+                    pass
+
+        def _total_bytes() -> int:
+            return sum(int(v.get("size_bytes", 0)) for v in sessions.values())
+
+        while len(sessions) > self.state_max_sessions or _total_bytes() > self.state_max_bytes:
+            candidates = [s for s in sessions.keys() if s != protect_sid]
+            if not candidates:
+                break
+            victim = min(candidates, key=lambda s: float(sessions[s].get("last_used", 0.0)))
+            fname = sessions[victim].get("filename", "")
+            try:
+                (self.state_dir / fname).unlink(missing_ok=True)
+            except Exception:
+                pass
+            sessions.pop(victim, None)
+            log(f"State LRU evicted {fname} (cap={self.state_max_sessions} sessions / {self.state_max_bytes // (1024**3)} GiB)")
 
     def write_state(self) -> None:
         RUN_DIR.mkdir(parents=True, exist_ok=True)
@@ -134,6 +267,7 @@ class Qwen4Activator:
             "backend_started_at": self.backend_started_at,
             "idle_shutdown_s": self.idle_shutdown_s,
             "socket_activated": self.socket_activated,
+            "state_cache_enabled": self.state_cache_enabled,
             "updated_at": time.time(),
         }
         tmp = STATE_FILE.with_suffix(".json.tmp")
@@ -143,25 +277,34 @@ class Qwen4Activator:
     def _backend_alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
-    async def _probe_backend_json(self, path: str, timeout: float = 1.5) -> tuple[int, bytes]:
+    async def _backend_http(
+        self, method: str, path: str, body_obj: dict | None = None, timeout: float = 2.0
+    ) -> tuple[int, bytes]:
         try:
             r, w = await asyncio.wait_for(
-                asyncio.open_connection("127.0.0.1", self.backend_port), timeout=timeout
+                asyncio.open_connection("127.0.0.1", self.backend_port), timeout=min(timeout, 5.0)
             )
         except Exception:
             return 0, b""
         try:
-            req = f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{self.backend_port}\r\nConnection: close\r\n\r\n"
-            w.write(req.encode("ascii"))
+            body = json.dumps(body_obj).encode("utf-8") if body_obj is not None else b""
+            hdr = (
+                f"{method} {path} HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.backend_port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            w.write(hdr + body)
             await w.drain()
-            data = await asyncio.wait_for(r.read(65536), timeout=timeout)
+            data = await asyncio.wait_for(r.read(262144), timeout=timeout)
             if not data or b"\r\n\r\n" not in data:
                 return 0, b""
-            head, body = data.split(b"\r\n\r\n", 1)
+            head, resp_body = data.split(b"\r\n\r\n", 1)
             status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
             parts = status_line.split()
             code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-            return code, body
+            return code, resp_body
         except Exception:
             return 0, b""
         finally:
@@ -171,15 +314,148 @@ class Qwen4Activator:
             except Exception:
                 pass
 
-    async def _backend_slot_busy(self) -> bool:
-        code, body = await self._probe_backend_json("/slots", timeout=1.5)
+    async def _get_slots(self) -> list[dict]:
+        code, body = await self._backend_http("GET", "/slots", timeout=2.0)
         if code != 200:
-            return False
+            return []
         try:
-            slots = json.loads(body.decode("utf-8", errors="replace"))
-            return any(bool(s.get("is_processing")) for s in slots)
+            res = json.loads(body.decode("utf-8", errors="replace"))
+            return res if isinstance(res, list) else []
         except Exception:
+            return []
+
+    async def _backend_slot_busy(self) -> bool:
+        return any(bool(s.get("is_processing")) for s in await self._get_slots())
+
+    async def _save_slot_state(self, slot_id: int, slot_info: dict, reason: str) -> bool:
+        if not self.state_cache_enabled:
             return False
+        tracked = self.slot_sessions.get(slot_id)
+        if not tracked:
+            return False
+        sid = tracked["sid"]
+        n_tok = int(slot_info.get("n_prompt_tokens", 0) or 0)
+        id_task = slot_info.get("id_task")
+        if n_tok < self.state_min_tokens:
+            return False
+        if tracked.get("saved_n_tokens") == n_tok and tracked.get("saved_id_task") == id_task:
+            return False
+
+        fname = f"sess_{sid}.state"
+        t0 = time.monotonic()
+        code, body = await self._backend_http(
+            "POST", f"/slots/{slot_id}?action=save", {"filename": fname}, timeout=60.0
+        )
+        if code != 200:
+            log(f"WARN: slot {slot_id} save ({reason}, sid={sid}) failed HTTP {code}: {body[:160]!r}")
+            return False
+
+        dt = time.monotonic() - t0
+        fpath = self.state_dir / fname
+        size_bytes = fpath.stat().st_size if fpath.is_file() else 0
+        tracked["saved_n_tokens"] = n_tok
+        tracked["saved_id_task"] = id_task
+        tracked["last_used"] = time.time()
+
+        manifest = self._load_manifest()
+        manifest["kv_sig"] = self.kv_sig
+        manifest.setdefault("sessions", {})[sid] = {
+            "filename": fname,
+            "n_tokens": n_tok,
+            "size_bytes": size_bytes,
+            "kv_sig": self.kv_sig,
+            "last_used": time.time(),
+            "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        self._enforce_state_budget(manifest, protect_sid=sid)
+        self._save_manifest(manifest)
+        log(f"Saved slot {slot_id} ({reason}) sid={sid} n_tok={n_tok} -> {fname} ({size_bytes/(1024*1024):.1f} MiB in {dt:.2f}s)")
+        return True
+
+    async def _prepare_slot_for_session(self, sid: str) -> None:
+        if not self.state_cache_enabled or not sid:
+            return
+        async with self.state_lock:
+            now = time.time()
+            # Already resident in a slot? Touch LRU and return immediately (0 ms).
+            for slot_id, info in self.slot_sessions.items():
+                if info.get("sid") == sid:
+                    info["last_used"] = now
+                    return
+
+            slots = await self._get_slots()
+            idle_slots = [s for s in slots if not s.get("is_processing")]
+            if not idle_slots:
+                return
+
+            # Prefer an empty/unassigned idle slot; otherwise pick the LRU idle slot
+            victim_info = None
+            for s in idle_slots:
+                sid_id = int(s["id"])
+                if sid_id not in self.slot_sessions and int(s.get("n_prompt_tokens", 0) or 0) == 0:
+                    victim_info = s
+                    break
+            if victim_info is None:
+                victim_info = min(
+                    idle_slots,
+                    key=lambda s: float(self.slot_sessions.get(int(s["id"]), {}).get("last_used", 0.0)),
+                )
+            victim_id = int(victim_info["id"])
+
+            # Save-on-evict if victim holds a different tracked long session
+            old_tracked = self.slot_sessions.get(victim_id)
+            if old_tracked and old_tracked.get("sid") != sid:
+                await self._save_slot_state(victim_id, victim_info, reason="evict")
+
+            # Restore-on-return if we have a compatible .state file for `sid`
+            manifest = self._load_manifest()
+            entry = manifest.get("sessions", {}).get(sid)
+            restored_tok = 0
+            if entry and entry.get("kv_sig") == self.kv_sig:
+                fname = entry.get("filename", "")
+                fpath = self.state_dir / fname
+                if fpath.is_file():
+                    t0 = time.monotonic()
+                    code, body = await self._backend_http(
+                        "POST", f"/slots/{victim_id}?action=restore", {"filename": fname}, timeout=60.0
+                    )
+                    if code == 200:
+                        dt = time.monotonic() - t0
+                        try:
+                            resp = json.loads(body.decode("utf-8", errors="replace"))
+                            restored_tok = int(resp.get("n_restored", entry.get("n_tokens", 0)) or 0)
+                        except Exception:
+                            restored_tok = int(entry.get("n_tokens", 0) or 0)
+                        entry["last_used"] = now
+                        self._save_manifest(manifest)
+                        log(f"Restored slot {victim_id} sid={sid} from {fname} ({restored_tok} tok in {dt:.2f}s)")
+                    else:
+                        log(f"WARN: restore {fname} failed HTTP {code}; pruning stale state")
+                        try:
+                            fpath.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                        manifest.get("sessions", {}).pop(sid, None)
+                        self._save_manifest(manifest)
+
+            self.slot_sessions[victim_id] = {
+                "sid": sid,
+                "last_used": now,
+                "saved_n_tokens": restored_tok,
+                "saved_id_task": None,
+            }
+
+    async def _save_all_idle_slots_before_sleep(self) -> None:
+        if not self.state_cache_enabled or not self._backend_alive():
+            return
+        async with self.state_lock:
+            slots = await self._get_slots()
+            for s in slots:
+                if s.get("is_processing"):
+                    continue
+                slot_id = int(s["id"])
+                if slot_id in self.slot_sessions:
+                    await self._save_slot_state(slot_id, s, reason="sleep")
 
     def _cleanup_stale_backend(self) -> None:
         if not SERVER_PID_FILE.exists():
@@ -214,6 +490,7 @@ class Qwen4Activator:
             self._cleanup_stale_backend()
             LOG_DIR.mkdir(parents=True, exist_ok=True)
             RUN_DIR.mkdir(parents=True, exist_ok=True)
+            self.slot_sessions.clear()
             self.state = "starting"
             self.write_state()
 
@@ -255,7 +532,7 @@ class Qwen4Activator:
                     log(f"ERROR: {msg}")
                     return False, msg
 
-                code, _ = await self._probe_backend_json("/health", timeout=0.5)
+                code, _ = await self._backend_http("GET", "/health", timeout=0.5)
                 if code == 200:
                     elapsed = time.monotonic() - t0
                     self.state = "warm"
@@ -267,7 +544,7 @@ class Qwen4Activator:
 
                 await asyncio.sleep(0.1)
 
-            await self.sleep_backend(force=True)
+            await self.sleep_backend(force=True, discard=True)
             msg = f"llama-server timed out after {self.startup_timeout_s}s"
             log(f"ERROR: {msg}")
             return False, msg
@@ -279,12 +556,13 @@ class Qwen4Activator:
         except Exception:
             return "(no server log)"
 
-    async def sleep_backend(self, force: bool = False) -> tuple[bool, str]:
+    async def sleep_backend(self, force: bool = False, discard: bool = False) -> tuple[bool, str]:
         async with self.wake_lock:
             if not self._backend_alive():
                 self.proc = None
                 self.state = "cold"
                 self.backend_started_at = None
+                self.slot_sessions.clear()
                 SERVER_PID_FILE.unlink(missing_ok=True)
                 self.write_state()
                 return True, "already cold"
@@ -294,6 +572,9 @@ class Qwen4Activator:
                     return False, f"busy ({self.active_requests} active requests)"
                 if await self._backend_slot_busy():
                     return False, "busy (slot processing)"
+
+            if not discard:
+                await self._save_all_idle_slots_before_sleep()
 
             pid = self.proc.pid
             log(f"Putting backend PID {pid} to sleep (SIGTERM)")
@@ -327,6 +608,7 @@ class Qwen4Activator:
             self.proc = None
             self.state = "cold"
             self.backend_started_at = None
+            self.slot_sessions.clear()
             SERVER_PID_FILE.unlink(missing_ok=True)
             if self.server_log_fh is not None:
                 try:
@@ -351,7 +633,6 @@ class Qwen4Activator:
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
-            # Read HTTP request headers (cap at 512 KiB)
             buf = b""
             while b"\r\n\r\n" not in buf:
                 chunk = await asyncio.wait_for(reader.read(8192), timeout=30.0)
@@ -373,10 +654,11 @@ class Qwen4Activator:
             path = target.split("?", 1)[0]
             query = target.split("?", 1)[1] if "?" in target else ""
 
-            # Proxy control endpoints (never auto-wake unless explicitly /_qwen4/wake)
             if path == "/_qwen4/status":
                 now = time.time()
                 idle_for = max(0.0, now - self.last_activity_ts)
+                manifest = self._load_manifest() if self.state_cache_enabled else {"sessions": {}}
+                sess_map = manifest.get("sessions", {})
                 await self.send_json(
                     writer,
                     200,
@@ -391,6 +673,8 @@ class Qwen4Activator:
                         "idle_seconds": round(idle_for, 1),
                         "idle_shutdown_s": self.idle_shutdown_s,
                         "socket_activated": self.socket_activated,
+                        "saved_sessions": len(sess_map),
+                        "saved_bytes": sum(int(v.get("size_bytes", 0)) for v in sess_map.values()),
                     },
                 )
                 return
@@ -411,14 +695,14 @@ class Qwen4Activator:
 
             if path == "/_qwen4/sleep" and method in ("POST", "GET"):
                 force = "force=1" in query
-                ok, msg = await self.sleep_backend(force=force)
+                discard = "discard=1" in query
+                ok, msg = await self.sleep_backend(force=force, discard=discard)
                 if ok:
                     await self.send_json(writer, 200, "OK", {"status": msg})
                 else:
                     await self.send_json(writer, 409, "Conflict", {"error": msg})
                 return
 
-            # Passive non-waking responses when backend is cold
             if not self._backend_alive() and self.state == "cold":
                 if path == "/health" and method == "GET":
                     await self.send_json(
@@ -447,7 +731,33 @@ class Qwen4Activator:
                     )
                     return
 
-            # Real request -> track activity and wake backend if cold!
+            # Peek up to 64 KiB of chat body to fingerprint thread session (zero bytes lost!)
+            content_length = -1
+            is_chunked = False
+            for h in head_lines[1:]:
+                low = h.lower()
+                if low.startswith(b"content-length:"):
+                    try:
+                        content_length = int(h.split(b":", 1)[1].strip())
+                    except ValueError:
+                        pass
+                elif low.startswith(b"transfer-encoding:") and b"chunked" in low:
+                    is_chunked = True
+
+            sid: str | None = None
+            if self.state_cache_enabled and method == "POST" and path == "/v1/chat/completions":
+                if content_length > 0 and not is_chunked:
+                    want = min(65536, content_length)
+                    while len(rest) < want:
+                        try:
+                            more = await asyncio.wait_for(reader.read(want - len(rest)), timeout=2.0)
+                        except asyncio.TimeoutError:
+                            break
+                        if not more:
+                            break
+                        rest += more
+                sid = extract_session_id(rest)
+
             self.active_requests += 1
             self.last_activity_ts = time.time()
             try:
@@ -461,7 +771,12 @@ class Qwen4Activator:
                     )
                     return
 
-                # Rewrite Connection header -> Connection: close for clean 1:1 SSE/body splice
+                if sid:
+                    try:
+                        await self._prepare_slot_for_session(sid)
+                    except Exception as exc:
+                        log(f"WARN: session state prepare failed ({exc}); continuing normally")
+
                 out_headers = [head_lines[0]]
                 for h in head_lines[1:]:
                     low = h.lower()
@@ -551,16 +866,15 @@ class Qwen4Activator:
             await asyncio.sleep(5)
             now = time.time()
 
-            # Detect unexpected backend crash
             if self.proc is not None and self.proc.poll() is not None:
                 log(f"Backend PID {self.proc.pid} exited (rc={self.proc.returncode})")
                 self.proc = None
                 self.state = "cold"
                 self.backend_started_at = None
+                self.slot_sessions.clear()
                 SERVER_PID_FILE.unlink(missing_ok=True)
                 self.write_state()
 
-            # Idle auto-sleep for llama-server
             if (
                 self._backend_alive()
                 and self.idle_shutdown_s > 0
@@ -569,11 +883,10 @@ class Qwen4Activator:
             ):
                 if not await self._backend_slot_busy():
                     log(f"Idle for {int(now - self.last_activity_ts)}s >= {self.idle_shutdown_s}s -> sleeping backend")
-                    await self.sleep_backend(force=False)
+                    await self.sleep_backend(force=False, discard=False)
                 else:
                     self.last_activity_ts = now
 
-            # Return to 0 processes under launchd socket activation once backend is cold
             if (
                 self.socket_activated
                 and not self._backend_alive()
@@ -610,12 +923,12 @@ async def main() -> None:
 
     servers = []
     if launchd_socks:
-        log(f"Started via launchd socket activation on {activator.host}:{activator.port} ({len(launchd_socks)} fd, idle_sleep={activator.idle_shutdown_s}s)")
+        log(f"Started via launchd socket activation on {activator.host}:{activator.port} ({len(launchd_socks)} fd, idle_sleep={activator.idle_shutdown_s}s, state_cache={activator.state_cache_enabled})")
         for s in launchd_socks:
             srv = await asyncio.start_server(activator.handle_client, sock=s)
             servers.append(srv)
     else:
-        log(f"Started standalone on {activator.host}:{activator.port} (idle_sleep={activator.idle_shutdown_s}s)")
+        log(f"Started standalone on {activator.host}:{activator.port} (idle_sleep={activator.idle_shutdown_s}s, state_cache={activator.state_cache_enabled})")
         srv = await asyncio.start_server(activator.handle_client, host=activator.host, port=activator.port)
         servers.append(srv)
 
@@ -630,7 +943,7 @@ async def main() -> None:
     except asyncio.CancelledError:
         pass
 
-    await activator.sleep_backend(force=True)
+    await activator.sleep_backend(force=True, discard=False)
     for srv in servers:
         await srv.wait_closed()
     PROXY_PID_FILE.unlink(missing_ok=True)
