@@ -67,10 +67,10 @@ fi
 # Two concurrent 35B Metal instances blow past recommendedMaxWorkingSetSize (~57 GB alloc)
 # and can wedge both processes in unkillable macOS ?E AGXDeviceUserClient kernel teardown.
 if [[ "${QWEN4_ALLOW_CONCURRENT_LLAMA:-0}" != "1" ]]; then
-    EXISTING_LLAMA="$(pgrep -x llama-server 2>/dev/null || true)"
+    EXISTING_LLAMA="$(ps -Ao pid=,comm= 2>/dev/null | awk '$2 ~ /(^|\/)\(?llama-server\)?$/ {print $1}')"
     if [[ -n "$EXISTING_LLAMA" ]]; then
         echo "[qwen4-serve] ERROR: Refusing to launch llama-server while another llama-server is already present (PID(s): $(echo "$EXISTING_LLAMA" | tr '\n' ' '))!" >&2
-        echo "[qwen4-serve] Stop the other instance first (or set QWEN4_ALLOW_CONCURRENT_LLAMA=1 on high-RAM hosts)." >&2
+        echo "[qwen4-serve] Stop the other instance first (or reboot if wedged in ?E; set QWEN4_ALLOW_CONCURRENT_LLAMA=1 on high-RAM hosts)." >&2
         exit 1
     fi
 fi
