@@ -16,8 +16,12 @@ PORT="${QWEN4_BIND_PORT:-${BACKEND_PORT:-18441}}"
 MODEL_ALIAS="${MODEL_ALIAS:-qwen4-cyber}"
 MODEL="${MODEL:-$ENGINE_HOME/models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf}"
 DRAFTER="${DRAFTER:-$ENGINE_HOME/models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf}"
+MMPROJ="${MMPROJ:-}"
+MMPROJ_DEVICE="${MMPROJ_DEVICE:-BLAS}"
 
 CTX="${CTX:-524288}"
+BATCH="${BATCH:-2048}"
+UBATCH="${UBATCH:-512}"
 PARALLEL="${PARALLEL:-2}"
 THREADS="${THREADS:-6}"
 CACHE_RAM="${CACHE_RAM:-512}"
@@ -29,7 +33,8 @@ IDX_TYPE="${IDX_TYPE:-q4_0}"
 COLD_KV="${COLD_KV:-131072}"
 COLD_RAM_MB="${COLD_RAM_MB:-512}"
 COLD_DIR="${COLD_DIR:-$ENGINE_HOME/cold}"
-COLD_MAX_UBATCH="${COLD_MAX_UBATCH:-512}"
+COLD_MAX_UBATCH="${COLD_MAX_UBATCH:-$UBATCH}"
+BINARCHIVE_PATH="${BINARCHIVE_PATH:-$ENGINE_HOME/run/qwen4_g15s.binarchive}"
 RSET_KEEPALIVE_S="${RSET_KEEPALIVE_S:-600}"
 STATE_CACHE_ENABLED="${STATE_CACHE_ENABLED:-1}"
 STATE_DIR="${STATE_DIR:-$ENGINE_HOME/state}"
@@ -50,7 +55,9 @@ PLE_STATS="${PLE_STATS:-1}"
 
 # Wait up to 30s if external volume is still mounting right after wake/login
 for _ in $(seq 1 30); do
-    [[ -f "$MODEL" && -f "$DRAFTER" ]] && break
+    if [[ -f "$MODEL" && -f "$DRAFTER" ]] && { [[ -z "$MMPROJ" ]] || [[ -f "$MMPROJ" ]]; }; then
+        break
+    fi
     sleep 1
 done
 
@@ -60,6 +67,10 @@ if [[ ! -f "$MODEL" ]]; then
 fi
 if [[ ! -f "$DRAFTER" ]]; then
     echo "[qwen4-serve] ERROR: Drafter GGUF not found: $DRAFTER" >&2
+    exit 1
+fi
+if [[ -n "$MMPROJ" && ! -f "$MMPROJ" ]]; then
+    echo "[qwen4-serve] ERROR: Multimodal projector GGUF not found: $MMPROJ" >&2
     exit 1
 fi
 
@@ -87,6 +98,10 @@ export GGML_METAL_SPIN_MS="${GGML_METAL_SPIN_MS:-20}"
 export GGML_METAL_KEEPALIVE_MS="${GGML_METAL_KEEPALIVE_MS:-500}"
 export GGML_METAL_RESIDENCY_KEEP_ALIVE_S="${GGML_METAL_RESIDENCY_KEEP_ALIVE_S:-$RSET_KEEPALIVE_S}"
 export GGML_METAL_N_CB="${GGML_METAL_N_CB:-2}"
+if [[ -n "$BINARCHIVE_PATH" ]]; then
+    mkdir -p "$(dirname "$BINARCHIVE_PATH")" 2>/dev/null || true
+    export GGML_METAL_BINARCHIVE_PATH="${GGML_METAL_BINARCHIVE_PATH:-$BINARCHIVE_PATH}"
+fi
 export GGML_METAL_BITPLANE_LMHEAD="${GGML_METAL_BITPLANE_LMHEAD:-$BITPLANE_LMHEAD}"
 export GGML_METAL_BITPLANE_MARGIN="${GGML_METAL_BITPLANE_MARGIN:-$BITPLANE_MARGIN}"
 
@@ -121,6 +136,7 @@ export LLAMA_QSA_IDX_TYPE="${LLAMA_QSA_IDX_TYPE:-$IDX_TYPE}"
 export LLAMA_QSA_COLD_KV="${LLAMA_QSA_COLD_KV:-$COLD_KV}"
 export LLAMA_QSA_COLD_RAM_MB="${LLAMA_QSA_COLD_RAM_MB:-$COLD_RAM_MB}"
 export LLAMA_QSA_COLD_DIR="${LLAMA_QSA_COLD_DIR:-$COLD_DIR}"
+export LLAMA_QSA_COLD_MAX_UB="${LLAMA_QSA_COLD_MAX_UB:-$COLD_MAX_UBATCH}"
 export LLAMA_QSA_COLD_MAX_UBATCH="${LLAMA_QSA_COLD_MAX_UBATCH:-$COLD_MAX_UBATCH}"
 [[ "$COLD_STATS" == "1" ]] && export LLAMA_QSA_COLD_STATS=1
 
@@ -147,6 +163,14 @@ if [[ "$IDLE_COMPACT" == "1" && "$PRESERVE_THINK" == "0" ]]; then
     export LLAMA_SERVER_IDLE_THINK_COMPACT="${LLAMA_SERVER_IDLE_THINK_COMPACT:-1}"
     SERVER_EXTRA+=(--no-reasoning-preserve)
 fi
+if [[ -n "$MMPROJ" ]]; then
+    SERVER_EXTRA+=(--mmproj "$MMPROJ")
+    if [[ "${MMPROJ_DEVICE:-BLAS}" == "none" ]]; then
+        SERVER_EXTRA+=(--no-mmproj-offload)
+    elif [[ "${MMPROJ_DEVICE:-BLAS}" != "GPU" && "${MMPROJ_DEVICE:-BLAS}" != "MTL0" ]]; then
+        SERVER_EXTRA+=(-mmdev "$MMPROJ_DEVICE")
+    fi
+fi
 
 exec "$BIN_DIR/llama-server" \
     -m "$MODEL" \
@@ -155,6 +179,8 @@ exec "$BIN_DIR/llama-server" \
     --no-warmup \
     -t "$THREADS" \
     -c "$CTX" \
+    -b "$BATCH" \
+    -ub "$UBATCH" \
     -md "$DRAFTER" \
     --spec-draft-n-max "$DRAFT_MAX" \
     --spec-draft-n-min 0 \

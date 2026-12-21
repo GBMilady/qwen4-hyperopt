@@ -255,8 +255,10 @@ class Qwen4Activator:
         self.state_min_tokens = max(0, int(cfg.get("STATE_MIN_TOKENS", "8192")))
         model_sig = _file_sig(cfg.get("MODEL", str(ENGINE_HOME / "models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")))
         draft_sig = _file_sig(cfg.get("DRAFTER", str(ENGINE_HOME / "models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf")))
+        mmproj_cfg = cfg.get("MMPROJ", "").strip()
+        mmproj_sig = _file_sig(mmproj_cfg) if mmproj_cfg else "none"
         raw_sig = (
-            f"{current_release()}|{model_sig}|{draft_sig}|"
+            f"{current_release()}|{model_sig}|{draft_sig}|{mmproj_sig}|"
             f"{cfg.get('KV_TYPE_K', 'q4_0')}_{cfg.get('KV_TYPE_V', 'q4_0')}_"
             f"{cfg.get('IDX_TYPE', 'q4_0')}_{cfg.get('CTX', '524288')}_"
             f"{cfg.get('COLD_KV', '131072')}_{cfg.get('PARALLEL', '2')}"
@@ -276,28 +278,40 @@ class Qwen4Activator:
         self.shutdown_event = asyncio.Event()
 
     def _manifest_path(self) -> Path:
-        return self.state_dir / "manifest.json"
+        # Store manifest on internal APFS RUN_DIR so launchd Python never hits macOS TCC EPERM
+        # when STATE_DIR points at an External NVMe volume.
+        return RUN_DIR / "manifest.json"
 
     def _load_manifest(self) -> dict:
-        p = self._manifest_path()
-        if not p.exists():
-            return {"version": 1, "kv_sig": self.kv_sig, "sessions": {}}
-        try:
-            data = json.loads(p.read_text())
-            if not isinstance(data, dict) or "sessions" not in data:
-                return {"version": 1, "kv_sig": self.kv_sig, "sessions": {}}
-            return data
-        except Exception:
-            return {"version": 1, "kv_sig": self.kv_sig, "sessions": {}}
+        for p in (self._manifest_path(), self.state_dir / "manifest.json"):
+            try:
+                if not p.exists():
+                    continue
+                data = json.loads(p.read_text())
+                if isinstance(data, dict) and "sessions" in data:
+                    return data
+            except Exception:
+                continue
+        return {"version": 1, "kv_sig": self.kv_sig, "sessions": {}}
 
     def _save_manifest(self, data: dict) -> None:
         try:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
+            RUN_DIR.mkdir(parents=True, exist_ok=True)
             tmp = self._manifest_path().with_suffix(".json.tmp")
             tmp.write_text(json.dumps(data, indent=2) + "\n")
             tmp.replace(self._manifest_path())
         except Exception as exc:
             log(f"WARN: manifest write failed: {exc}")
+
+    def _unlink_state_file(self, fpath: Path) -> bool:
+        try:
+            fpath.unlink(missing_ok=True)
+            return True
+        except PermissionError:
+            log(f"WARN: unable to unlink {fpath.name} (macOS TCC EPERM on External NVMe; delete manually if needed)")
+            return False
+        except Exception:
+            return False
 
     def _enforce_state_budget(self, manifest: dict, protect_sid: str | None = None) -> None:
         sessions = manifest.get("sessions", {})
@@ -305,11 +319,12 @@ class Qwen4Activator:
         for sid in list(sessions.keys()):
             entry = sessions[sid]
             fpath = self.state_dir / entry.get("filename", "")
-            if not fpath.is_file() or entry.get("kv_sig") != self.kv_sig:
-                try:
-                    fpath.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            try:
+                exists = fpath.is_file()
+            except PermissionError:
+                exists = True  # llama-server can still read External NVMe even if launchd python cannot stat
+            if not exists or entry.get("kv_sig") != self.kv_sig:
+                self._unlink_state_file(fpath)
                 sessions.pop(sid, None)
             else:
                 try:
@@ -326,10 +341,7 @@ class Qwen4Activator:
                 break
             victim = min(candidates, key=lambda s: float(sessions[s].get("last_used", 0.0)))
             fname = sessions[victim].get("filename", "")
-            try:
-                (self.state_dir / fname).unlink(missing_ok=True)
-            except Exception:
-                pass
+            self._unlink_state_file(self.state_dir / fname)
             sessions.pop(victim, None)
             log(f"State LRU evicted {fname} (cap={self.state_max_sessions} sessions / {self.state_max_bytes // (1024**3)} GiB)")
 
@@ -434,7 +446,18 @@ class Qwen4Activator:
 
         dt = time.monotonic() - t0
         fpath = self.state_dir / fname
-        size_bytes = fpath.stat().st_size if fpath.is_file() else 0
+        size_bytes = 0
+        try:
+            if fpath.is_file():
+                size_bytes = fpath.stat().st_size
+        except Exception:
+            pass
+        if size_bytes == 0:
+            try:
+                resp = json.loads(body.decode("utf-8", errors="replace"))
+                size_bytes = int(resp.get("n_written", 0) or 0)
+            except Exception:
+                pass
         tracked["saved_n_tokens"] = n_tok
         tracked["saved_id_task"] = id_task
         tracked["last_used"] = time.time()
@@ -497,7 +520,11 @@ class Qwen4Activator:
             if entry and entry.get("kv_sig") == self.kv_sig:
                 fname = entry.get("filename", "")
                 fpath = self.state_dir / fname
-                if fpath.is_file():
+                try:
+                    can_try = fpath.is_file()
+                except PermissionError:
+                    can_try = True
+                if can_try:
                     t0 = time.monotonic()
                     code, body = await self._backend_http(
                         "POST", f"/slots/{victim_id}?action=restore", {"filename": fname}, timeout=60.0
