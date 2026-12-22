@@ -257,8 +257,11 @@ class Qwen4Activator:
         draft_sig = _file_sig(cfg.get("DRAFTER", str(ENGINE_HOME / "models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf")))
         mmproj_cfg = cfg.get("MMPROJ", "").strip()
         mmproj_sig = _file_sig(mmproj_cfg) if mmproj_cfg else "none"
+        # Explicit KV ABI string (hand-bump STATE_KV_ABI only when llama.cpp .state layout changes!)
+        # Never hash current_release() here — otherwise every binary deploy invalidates all cached .state sessions.
+        kv_abi = cfg.get("STATE_KV_ABI", "v1").strip() or "v1"
         raw_sig = (
-            f"{current_release()}|{model_sig}|{draft_sig}|{mmproj_sig}|"
+            f"abi_{kv_abi}|{model_sig}|{draft_sig}|{mmproj_sig}|"
             f"{cfg.get('KV_TYPE_K', 'q4_0')}_{cfg.get('KV_TYPE_V', 'q4_0')}_"
             f"{cfg.get('IDX_TYPE', 'q4_0')}_{cfg.get('CTX', '524288')}_"
             f"{cfg.get('COLD_KV', '131072')}_{cfg.get('PARALLEL', '2')}"

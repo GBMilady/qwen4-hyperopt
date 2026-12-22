@@ -1,0 +1,325 @@
+From 0b55b6c134dc716cf11ff5c6a744df1213bfd336 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 00:49:16 -0500
+Subject: [PATCH] Patch 0082: Multi-scale checkpoint protection in idle
+ compaction, size-aware slot eviction, 2048-tok n_kv/kpool padding >16K &
+ Patch 0080/0081 P2 hardening
+
+---
+ ggml/src/ggml-backend.cpp          | 35 ++++++++++++++-----
+ src/llama-kv-cache.cpp             |  7 ++--
+ src/llama-kv-cache.h               |  2 +-
+ src/llama-memory-hybrid-idx.cpp    |  6 ++--
+ src/llama-mmap.cpp                 | 44 +++++++++++++----------
+ tools/server/server-context.cpp    | 56 ++++++++++++++++--------------
+ tools/server/server-slot-sched.cpp | 23 +++++++++++-
+ 7 files changed, 113 insertions(+), 60 deletions(-)
+
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 1a7cf87..bb1e59c 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -1250,6 +1250,7 @@ struct ggml_backend_sched {
+     ggml_backend_sched_eval_callback callback_eval;
+     void * callback_eval_user_data;
+     bool callback_eval_deferred;
++    bool callback_eval_deferred_active;
+ 
+     ggml_backend_sched_copy_callback callback_copy;
+     void * callback_copy_user_data;
+@@ -2440,7 +2441,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
+-        if (!sched->callback_eval || sched->callback_eval_deferred) {
++        if (!sched->callback_eval || sched->callback_eval_deferred_active) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+@@ -2487,7 +2488,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         prev_backend_id = split_backend_id;
+     }
+ 
+-    if (sched->callback_eval && sched->callback_eval_deferred) {
++    if (sched->callback_eval && sched->callback_eval_deferred_active) {
+         // Patch 0080: Single post-graph synchronization + batch readout of all tapped tensors
+         // (eliminates per-tap mid-graph Metal command-buffer splits & waitUntilCompleted stalls).
+         for (int i = 0; i < sched->n_backends; i++) {
+@@ -2669,19 +2670,35 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     sched->cur_copy = sched->next_copy;
+     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
+ 
++    sched->callback_eval_deferred_active = false;
+     if (sched->callback_eval && sched->callback_eval_deferred) {
+-        // Patch 0080: Pin every tapped tensor (and its view_src root) as OUTPUT before gallocr
+-        // allocates scratchpad buffers so intermediate tensors survive through the full single-pass
+-        // GPU compute and Metal fusion never elides writing them.
++        // Patch 0080 + 0082: Only pin tapped tensors as OUTPUT when total pinned bytes <= 32 MiB
++        // (covers all decode / DFlash2 batches T <= 32 at ~0.4-12 MiB while preventing large T=512
++        // prefill graphs from permanently inflating compute buffers by 150-200 MiB).
++        constexpr size_t kMaxDeferredBytes = 32u * 1024u * 1024u;
++        size_t total_tapped_bytes = 0;
+         for (int i = 0; i < graph->n_nodes; i++) {
+             struct ggml_tensor * t = graph->nodes[i];
+             if (sched->callback_eval(t, true, sched->callback_eval_user_data)) {
+-                ggml_set_output(t);
+-                struct ggml_tensor * root = t->view_src;
+-                while (root != NULL) {
+-                    ggml_set_output(root);
++                struct ggml_tensor * root = t;
++                while (root->view_src != NULL) {
+                     root = root->view_src;
+                 }
++                total_tapped_bytes += ggml_nbytes(root);
++            }
++        }
++        if (total_tapped_bytes <= kMaxDeferredBytes) {
++            sched->callback_eval_deferred_active = true;
++            for (int i = 0; i < graph->n_nodes; i++) {
++                struct ggml_tensor * t = graph->nodes[i];
++                if (sched->callback_eval(t, true, sched->callback_eval_user_data)) {
++                    ggml_set_output(t);
++                    struct ggml_tensor * root = t->view_src;
++                    while (root != NULL) {
++                        ggml_set_output(root);
++                        root = root->view_src;
++                    }
++                }
+             }
+         }
+     }
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 4a18cd0..e251d35 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1404,12 +1404,13 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+ 
+     // pad the n_kv value so that the graph remains constant across batches and can be reused
+     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
+-    const uint32_t n_pad = 256;
+-
++    // Patch 0082: Coarser 2048-token padding above 16K cuts per-T small_slots graph reallocs 8x.
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
++        const uint32_t used = cells.used_max_p1();
++        const uint32_t n_pad = (used > 16384u) ? 2048u : 256u;
+ 
+-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
++        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(used, n_pad))), result);
+     }
+ 
+     return result;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index 463d31e..1dc7a5b 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -173,7 +173,7 @@ public:
+ 
+     // Compact pooled-only QSA indexer storage (Patch 0023)
+     static constexpr uint32_t COMPACT_RAW_RING = 4096;
+-    static constexpr uint32_t COMPACT_POOL_PAD = 128;
++    static constexpr uint32_t COMPACT_POOL_PAD = 512;
+     bool     is_compact_idx()        const { return compact_idx; }
+     uint32_t get_compact_pool_size() const { return compact_pool_size; }
+ 
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index 5a08eb5..3b3a659 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -529,9 +529,11 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+ namespace {
+ 
+ // The last padded pool is always unused.
+-// Scale padding quantum by n_seqs_ub (64 for 1 seq, 128 for 2 seqs) so n_pool stays 100% in phase with n_kv (256 tokens)!
++// Patch 0082: Keep kpool_pad in phase with llama_kv_cache::get_n_kv() (256-tok / 64-pool below 16K,
++// 2048-tok / 512-pool above 16K, scaled by n_seqs_ub).
+ uint32_t kpool_pad(uint32_t n_pool, uint32_t n_seqs = 1u) {
+-    const uint32_t step = 64u * std::max<uint32_t>(1u, n_seqs);
++    const uint32_t base = (n_pool > 4096u) ? 512u : 64u;
++    const uint32_t step = base * std::max<uint32_t>(1u, n_seqs);
+     return std::max<uint32_t>(step, GGML_PAD(n_pool + 1, step));
+ }
+ 
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index dbb2fb1..77a0e10 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -775,25 +775,33 @@ struct llama_mmap::impl {
+                     std::vector<std::thread> workers;
+                     workers.reserve(n_workers);
+                     const volatile uint8_t * base = static_cast<const volatile uint8_t *>(addr);
+-                    for (size_t w = 0; w < n_workers; ++w) {
+-                        workers.emplace_back([&]() {
+-                            uint64_t local_acc = 0;
+-                            for (;;) {
+-                                const size_t ci = next_idx.fetch_add(1, std::memory_order_relaxed);
+-                                if (ci >= chunks.size()) { break; }
+-                                const size_t beg = chunks[ci].first;
+-                                const size_t len = chunks[ci].second;
+-                                struct radvisory ra;
+-                                ra.ra_offset = (off_t) beg;
+-                                ra.ra_count  = (int) len;
+-                                (void) fcntl(fd, F_RDADVISE, &ra);
+-                                const size_t end = beg + len;
+-                                for (size_t off = beg; off < end; off += page_size) {
+-                                    local_acc += base[off];
+-                                }
++                    auto run_worker = [&]() {
++                        uint64_t local_acc = 0;
++                        for (;;) {
++                            const size_t ci = next_idx.fetch_add(1, std::memory_order_relaxed);
++                            if (ci >= chunks.size()) { break; }
++                            const size_t beg = chunks[ci].first;
++                            const size_t len = chunks[ci].second;
++                            struct radvisory ra;
++                            ra.ra_offset = (off_t) beg;
++                            ra.ra_count  = (int) len;
++                            (void) fcntl(fd, F_RDADVISE, &ra);
++                            const size_t end = beg + len;
++                            for (size_t off = beg; off < end; off += page_size) {
++                                local_acc += base[off];
+                             }
+-                            sink.fetch_xor(local_acc, std::memory_order_relaxed);
+-                        });
++                        }
++                        sink.fetch_xor(local_acc, std::memory_order_relaxed);
++                    };
++                    for (size_t w = 0; w < n_workers; ++w) {
++                        try {
++                            workers.emplace_back(run_worker);
++                        } catch (const std::system_error &) {
++                            break;
++                        }
++                    }
++                    if (workers.empty()) {
++                        run_worker();
+                     }
+                     for (auto & th : workers) { th.join(); }
+                     const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 94b5f88..563b9ee 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -3754,7 +3754,7 @@ private:
+                 ckpt->update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                 common_speculative_get_state(spec.get(), slot.id, ckpt->data_spec);
+                 while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+-                    slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
++                    evict_one_checkpoint(slot);
+                 }
+                 slot.prompt.checkpoints.push_back(std::move(ckpt));
+             }
+@@ -3777,6 +3777,34 @@ private:
+         return false;
+     }
+ 
++    // Patch 0078 + 0082: Multi-scale checkpoint thinning shared by create_checkpoint() AND
++    // step_idle_think_compact() — protects the oldest anchor (front) and newest tail (back),
++    // evicting the interior checkpoint with the smallest combined neighbor gap.
++    void evict_one_checkpoint(server_slot & slot) {
++        if (slot.prompt.checkpoints.empty()) {
++            return;
++        }
++        auto victim = slot.prompt.checkpoints.begin();
++        if (slot.prompt.checkpoints.size() >= 3) {
++            int64_t best_gap = INT64_MAX;
++            auto it = std::next(slot.prompt.checkpoints.begin());
++            const auto last = std::prev(slot.prompt.checkpoints.end());
++            for (; it != last; ++it) {
++                const int64_t prev_tok = (*std::prev(it))->n_tokens;
++                const int64_t next_tok = (*std::next(it))->n_tokens;
++                const int64_t gap = next_tok - prev_tok;
++                if (gap < best_gap) {
++                    best_gap = gap;
++                    victim = it;
++                }
++            }
++        }
++        const auto & cur = **victim;
++        SLT_WRN(slot, "erasing context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
++                cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
++        slot.prompt.checkpoints.erase(victim);
++    }
++
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+@@ -3810,31 +3838,7 @@ private:
+         }
+ 
+         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+-            // Patch 0078: Multi-scale checkpoint thinning — keep the oldest anchor (front)
+-            // and newest tail (back), evicting the interior checkpoint with the smallest
+-            // combined neighbor gap (next->n_tokens - prev->n_tokens) so mid-history edits
+-            // never lose early anchors and force a full cold re-prefill.
+-            auto victim = slot.prompt.checkpoints.begin();
+-            if (slot.prompt.checkpoints.size() >= 3) {
+-                int64_t best_gap = INT64_MAX;
+-                auto it = std::next(slot.prompt.checkpoints.begin());
+-                const auto last = std::prev(slot.prompt.checkpoints.end());
+-                for (; it != last; ++it) {
+-                    const int64_t prev_tok = (*std::prev(it))->n_tokens;
+-                    const int64_t next_tok = (*std::next(it))->n_tokens;
+-                    const int64_t gap = next_tok - prev_tok;
+-                    if (gap < best_gap) {
+-                        best_gap = gap;
+-                        victim = it;
+-                    }
+-                }
+-            }
+-            const auto & cur = **victim;
+-
+-            SLT_WRN(slot, "erasing context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+-
+-            slot.prompt.checkpoints.erase(victim);
++            evict_one_checkpoint(slot);
+         }
+ 
+         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 526a144..8e113b9 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -313,16 +313,37 @@ void server_prompt_cache::update() {
+ 
+ static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
+     std::vector<const server_slot_info *> free_slots;
++    int64_t t_max = 0;
+     for (const auto & slot : slots) {
+         if (!slot.is_processing && slot.id != exclude_id_slot) {
+             free_slots.push_back(&slot);
++            if (slot.t_last_used > t_max) {
++                t_max = slot.t_last_used;
++            }
+         }
+     }
+ 
+-    std::stable_sort(free_slots.begin(), free_slots.end(), [](const server_slot_info * a, const server_slot_info * b) {
++    // Patch 0082: Size-aware recency-decayed eviction so tiny side requests never clobber a
++    // huge warm session (e.g. 5-token ping evicting a 47K-token slot). Empty slots always go
++    // first; among non-empty slots, evict the lowest retention cost n_tokens / (1 + age_s / 600).
++    // Monotonic scalar key guarantees transitive strict weak ordering & reduces to pure LRU for equal sizes.
++    auto retention_cost = [t_max](const server_slot_info * s) -> double {
++        const double n_tok = (double) s->prompt->n_tokens();
++        const double age_s = (t_max > s->t_last_used && s->t_last_used >= 0)
++            ? (double) (t_max - s->t_last_used) * 1e-6
++            : 0.0;
++        return n_tok / (1.0 + age_s / 600.0);
++    };
++
++    std::stable_sort(free_slots.begin(), free_slots.end(), [&](const server_slot_info * a, const server_slot_info * b) {
+         if ((a->prompt->n_tokens() == 0) != (b->prompt->n_tokens() == 0)) {
+             return a->prompt->n_tokens() == 0;
+         }
++        const double ca = retention_cost(a);
++        const double cb = retention_cost(b);
++        if (ca != cb) {
++            return ca < cb;
++        }
+         return a->t_last_used < b->t_last_used;
+     });
+ 
+-- 
+2.45.2
+
