@@ -1,0 +1,386 @@
+From 5935fce803fa8f328015029caf1ef23758822a37 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:48:30 -0500
+Subject: [PATCH] Patch 0086: Grouped-Row 8:1 GQA MMA FlashAttention prefill
+ for Q4_0 KV (4.8x faster FA, +28% pp8192)
+
+Replaces the 1-head-per-threadgroup scalar fa_vec_q4_0_q1_ne4 path during QSA prefill (nwg=1, ne01=1, DK=DV=256, Q4_0 KV, 8:1 GQA, shared mask) with a dedicated 8-head GQA-packed 8x8 simdgroup_matrix MMA kernel (kernel_flash_attn_ext_gqa8_q4_0_dk256_dv256), gated by GGML_METAL_FA_GQA8 (default on).
+
+Key optimizations:
+- Packs all 8 GQA query heads sharing 1 KV head into a single threadgroup's 8x256 Q tile (Grid (1, ne12, ne03), NSG=4, 9,312 B TG SRAM, 0 spills, 63 MMAs), eliminating 8x redundant Q4_0 K/V loads, dequantizations, and sparse rows_list/mask reads.
+- Keeps the entire 8x256 FP32 output accumulator O 100% in registers across all KV blocks (8 simdgroup_float8x8 tiles/SG) using portable 1-time lane-to-row discovery for register-only online softmax rescaling.
+- Per-SG 1 KiB private K/V scratch (4x8x64) eliminates inter-SG barriers inside both Q@K^T and P@V (only 3 dynamic tg_barriers per C=32 block, 0 barriers on masked-out -inf blocks).
+
+Verification (Apple M3 Pro, Qwen4-35B-A3B Q4_K_M, -fa 1 -ctk q4_0 -ctv q4_0, ub=512):
+- test-backend-ops -b MTL0 -o FLASH_ATTN_EXT -p q4_0: 370/370 passed.
+- Qwen4 2,600-token QSA sparse needle-in-a-haystack greedy parity: SHA_EXACT=True (4dc2344cc9ecf167, 146/146 chars identical).
+- pp512 (ubatch 1): FLASH_ATTN_EXT 41.5 -> 7.53 ms (5.51x faster), total_gpu 886.4 -> 844.2 ms.
+- Interleaved pp4096: FLASH_ATTN_EXT 220.9 -> 49.2 ms (4.49x faster), 458.5 -> 545.2 t/s (+18.9%).
+- pp8192 (steady-state QSA 2K..512K): FLASH_ATTN_EXT 232.7 -> 48.5 ms (4.80x faster, -184 ms/ubatch), total_gpu 1111.5 -> 865.5 ms/ubatch (-22.1%), 416.2 -> 532.5 t/s (+28.0%).
+---
+ ggml/src/ggml-metal/ggml-metal-device.cpp     |  33 +++
+ ggml/src/ggml-metal/ggml-metal-device.h       |   7 +
+ ggml/src/ggml-metal/ggml-metal-ops.cpp        |  43 ++++
+ ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal | 231 ++++++++++++++++++
+ 4 files changed, 314 insertions(+)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+index 2bbcbf1..d45cfc5 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -2791,6 +2791,39 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+     GGML_UNUSED(op);
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_gqa8(
++        ggml_metal_library_t lib,
++        const ggml_tensor * op,
++        bool has_mask,
++        bool has_sinks,
++        bool has_rows) {
++    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
++    GGML_UNUSED(op);
++
++    const char * base = "kernel_flash_attn_ext_gqa8_q4_0_dk256_dv256";
++    char name[256];
++    snprintf(name, sizeof(name), "%s_mask=%d_sinks=%d_rows=%d",
++            base, has_mask ? 1 : 0, has_sinks ? 1 : 0, has_rows ? 1 : 0);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        ggml_metal_cv_t cv = ggml_metal_cv_init();
++
++        ggml_metal_cv_set_bool(cv, has_mask,  FC_FLASH_ATTN_EXT_VEC + 0);
++        ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_VEC + 1);
++        ggml_metal_cv_set_bool(cv, has_rows,  FC_FLASH_ATTN_EXT_VEC + 6);
++
++        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++
++        ggml_metal_cv_free(cv);
++    }
++
++    res.nsg  = 4;
++    res.smem = 9312; // sq(4096) + skv(4096) + ss(1024) + M/S/ms(96)
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_library_t lib, const ggml_tensor * op, int32_t n_fuse) {
+     char base[256];
+     char name[256];
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 1c71046..169522a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -295,6 +295,13 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
+         int32_t dv,
+         int32_t nwg);
+ 
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_gqa8(
++        ggml_metal_library_t lib,
++        const struct ggml_tensor * op,
++        bool has_mask,
++        bool has_sinks,
++        bool has_rows);
++
+ // MTLResidencySet wrapper
+ 
+ typedef void * ggml_metal_rset_t;
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index 58c9a68..dc31bcf 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -5871,6 +5871,49 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+             /*.n_kv_max_padded =*/ n_kv_max_padded,
+         };
+ 
++        // Patch 0086: Grouped-Row 8:1 GQA MMA kernel for Q4_0 KV prefill (DK=DV=256, ne01=1, nwg=1).
++        // Packs all 8 GQA query heads sharing 1 KV head into a single 8x256 Q tile -> 8x fewer Q4_0 K/V
++        // loads/dequants + 8x8 simdgroup_matrix MMA + O kept 100% in registers (9,312 B TG SRAM).
++        static const bool fa_gqa8_en = []() {
++            const char * e = getenv("GGML_METAL_FA_GQA8");
++            return e == nullptr || e[0] == '\0' || strcmp(e, "0") != 0;
++        }();
++        const bool use_gqa8 = fa_gqa8_en &&
++            nwg == 1 &&
++            !use_sparse &&
++            !has_kvpad &&
++            !has_bias &&
++            !has_scap &&
++            kv_type == GGML_TYPE_Q4_0 &&
++            ne00 == 256 && ne10 == 256 && ne20 == 256 &&
++            ne01 == 1 &&
++            ne12 > 0 && ne02 == ne12 * 8 &&
++            (!has_mask || ne32 == 1) &&
++            (ne11_attn % 32 == 0);
++
++        if (use_gqa8) {
++            auto pipeline_gqa8 = ggml_metal_library_get_pipeline_flash_attn_ext_gqa8(lib, op, has_mask, has_sinks, has_rows);
++
++            GGML_ASSERT(pipeline_gqa8.nsg * 32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_gqa8));
++            GGML_ASSERT(pipeline_gqa8.smem <= props_dev->max_theadgroup_memory_size);
++
++            ggml_metal_encoder_set_pipeline(enc, pipeline_gqa8);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++            ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
++            ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
++            ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
++            ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
++            ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
++            ggml_metal_encoder_set_buffer  (enc, has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 8);
++
++            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline_gqa8.smem, 0);
++            ggml_metal_encoder_dispatch_threadgroups(enc, 1, ne12, ne03, 32, pipeline_gqa8.nsg, 1);
++
++            return 1;
++        }
++
+         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
+ 
+         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+diff --git a/ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal b/ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal
+index f83f047..4569ad6 100644
+--- a/ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal
++++ b/ggml/src/ggml-metal/kernels/fa_vec_q4_0.metal
+@@ -82,5 +82,236 @@ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512_q2_ne4")]] kern
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512_q4_ne2")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 2, 4>;
+ template [[host_name("kernel_flash_attn_ext_vec_q4_0_dk576_dv512_q4_ne4")]] kernel flash_attn_ext_vec_t kernel_flash_attn_ext_vec<FA_TYPES,     block_q4_0, 8, dequantize_q4_0_t4, block_q4_0,  8, dequantize_q4_0_t4, 576, 512, 4, 4>;
+ 
++// Patch 0086: Grouped-Row 8:1 GQA FlashAttention MMA kernel for Q4_0 KV (DK=DV=256, ne01=1, nwg=1).
++// Packs all 8 GQA query heads sharing 1 KV head into a single threadgroup's 8x256 Q tile so each Q4_0 K/V
++// row and sparse row-list entry is loaded & dequantized once (8x less K/V work) and computed via 8x8 MMA.
++// Grid: (1, ne12, ne03), Threadgroup: (32, 4, 1) = 128 threads, 9,312 B TG SRAM, O kept 100% in registers.
++kernel void kernel_flash_attn_ext_gqa8_q4_0_dk256_dv256(
++        constant ggml_metal_kargs_flash_attn_ext_vec & args,
++        device const char * q,
++        device const char * k,
++        device const char * v,
++        device const char * mask,
++        device const char * sinks,
++        device const char * pad,
++        device       char * dst,
++        device const char * idx,
++        threadgroup  half * shmem_f16 [[threadgroup(0)]],
++        uint3  tgpig [[threadgroup_position_in_grid]],
++        ushort tiisg [[thread_index_in_simdgroup]],
++        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
++    (void) pad;
++    constexpr short DK  = 256;
++    constexpr short DV  = 256;
++    constexpr short DK4 = DK / 4; // 64
++    constexpr short DV4 = DV / 4; // 64
++    constexpr short G   = 8;
++    constexpr short C   = 32;
++
++    const short  tiitg    = sgitg * 32 + tiisg;
++    const ushort iq3      = tgpig.z;
++    const ushort ikv2     = tgpig.y;
++    const ushort iq2_base = ikv2 * G;
++
++    // Compact TG SRAM layout (9,312 B < 10 KiB):
++    //   sq  [8 * 256] half  = 4096 B
++    //   skv [4 * 8 * 64] half = 4096 B (1 KiB private 8x64 K/V scratch per SG)
++    //   ss  [8 * 32]  float = 1024 B
++    //   M_s[8] + S_s[8] + ms_s[8] float = 96 B
++    threadgroup half    * sq     = shmem_f16;
++    threadgroup half4   * sq4    = (threadgroup half4 *) sq;
++    threadgroup half    * skv    = sq + G * DK;
++    threadgroup half    * skv_sg = skv + sgitg * (8 * 64);
++    threadgroup half4x4 * skv_sg4x4 = (threadgroup half4x4 *) skv_sg;
++    threadgroup float   * ss     = (threadgroup float *) (skv + 4 * 8 * 64);
++    threadgroup float   * M_s    = ss + G * C;
++    threadgroup float   * S_s    = M_s + G;
++    threadgroup float   * ms_s   = S_s + G;
++
++    // Portable 1-time discovery of which row (0..7) this lane's two simdgroup_float8x8 elements belong to
++    if (tiitg < 64) {
++        ss[tiitg] = (float) (tiitg >> 3);
++    }
++    if (tiitg < G) {
++        M_s[tiitg]  = -FLT_MAX / 2;
++        S_s[tiitg]  = 0.0f;
++        ms_s[tiitg] = 1.0f;
++    }
++
++    // Cooperatively load all 8 GQA query heads [8 x 256] into sq (512 half4s -> 4 half4s per thread)
++    for (short h = sgitg * 2; h < sgitg * 2 + 2; ++h) {
++        device const float4 * q4 = (device const float4 *) (q + (iq2_base + h) * args.nb02 + iq3 * args.nb03);
++        FOR_UNROLL (short i = 0; i < 2; ++i) {
++            const short col4 = i * 32 + tiisg;
++            sq4[h * DK4 + col4] = (half4) q4[col4];
++        }
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    simdgroup_float8x8 row_probe;
++    simdgroup_load(row_probe, ss, 8, 0, false);
++    const short my_row0 = (short) row_probe.thread_elements()[0];
++    const short my_row1 = (short) row_probe.thread_elements()[1];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const short ikv3 = iq3 / (args.ne03 / args.ne_12_3);
++    device const char * k_base = k + ikv2 * args.nb12 + ikv3 * args.nb13;
++    device const char * v_base = v + ikv2 * args.nb22 + ikv3 * args.nb23;
++
++    device const half * pm_base = FC_flash_attn_ext_vec_has_mask
++        ? (device const half *) (mask + (iq3 % args.ne33) * args.nb33)
++        : nullptr;
++    device const int * rows_list = FC_flash_attn_ext_vec_has_rows
++        ? (device const int *) idx + (int64_t) (iq3 % args.ne33) * args.ne11
++        : nullptr;
++
++    // 8x64 output slab per SG (4 SGs x 64 = DV=256), kept 100% in registers across all KV blocks
++    simdgroup_float8x8 lo[8];
++    FOR_UNROLL (short j = 0; j < 8; ++j) {
++        lo[j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++    }
++
++    const short r_loc  = tiisg >> 2; // 0..7
++    const short hb_loc = tiisg &  3; // 0..3 (4 x 16 = 64 elems)
++    const short v_blk0 = sgitg * 2;  // 2 block_q4_0 per SG (64 cols of DV=256)
++
++    for (int ic = 0; ic < args.ne11; ic += C) {
++        const half m_val = FC_flash_attn_ext_vec_has_mask ? pm_base[ic + tiisg] : (half) 0.0h;
++        if (FC_flash_attn_ext_vec_has_mask && simd_max(m_val) <= -MAXHALF) {
++            continue;
++        }
++
++        // ---- [1] Q @ K^T: each SG owns 8 KV rows (sgitg*8 + 0..7) across all 8 GQA heads ----
++        const int row_k = FC_flash_attn_ext_vec_has_rows
++            ? rows_list[ic + sgitg * 8 + r_loc]
++            : (ic + sgitg * 8 + r_loc);
++        device const block_q4_0 * pk_row = (row_k >= 0)
++            ? (device const block_q4_0 *) (k_base + (int64_t) row_k * args.nb11)
++            : nullptr;
++
++        simdgroup_float8x8 mqk = make_filled_simdgroup_matrix<float, 8>(0.0f);
++        FOR_UNROLL (short db = 0; db < 4; ++db) {
++            half4x4 tmp;
++            if (row_k >= 0) {
++                dequantize_q4_0(pk_row + db * 2 + (hb_loc >> 1), hb_loc & 1, tmp);
++            } else {
++                tmp = half4x4(0);
++            }
++            skv_sg4x4[r_loc * 4 + hb_loc] = tmp;
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++
++            FOR_UNROLL (short k8 = 0; k8 < 8; ++k8) {
++                simdgroup_half8x8 mq, mk;
++                simdgroup_load(mq, sq     + db * 64 + k8 * 8, DK, 0, false);
++                simdgroup_load(mk, skv_sg +           k8 * 8, 64, 0, true);
++                simdgroup_multiply_accumulate(mqk, mq, mk, mqk);
++            }
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        simdgroup_store(mqk, ss + sgitg * 8, C, 0, false);
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // ---- [2] Online Softmax: each SG handles 2 GQA heads across C=32 lanes ----
++        FOR_UNROLL (short hh = 0; hh < 2; ++hh) {
++            const short h = sgitg * 2 + hh;
++            const float s_val = fma(ss[h * C + tiisg], args.scale, (float) m_val);
++            const float m_old = M_s[h];
++            const float m_new = simd_max(max(m_old, s_val));
++            const float ms    = exp(m_old - m_new);
++            const float vs    = exp(s_val - m_new);
++            const float s_sum = simd_sum(vs);
++
++            ss[h * C + tiisg] = vs;
++            if (tiisg == 0) {
++                M_s[h]  = m_new;
++                S_s[h]  = S_s[h] * ms + s_sum;
++                ms_s[h] = ms;
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        // ---- [3] Rescale O in registers + O += P @ V (each SG owns 64 cols of DV=256!) ----
++        const float ms0 = ms_s[my_row0];
++        const float ms1 = ms_s[my_row1];
++        FOR_UNROLL (short j = 0; j < 8; ++j) {
++            lo[j].thread_elements()[0] *= ms0;
++            lo[j].thread_elements()[1] *= ms1;
++        }
++
++        FOR_UNROLL (short cc = 0; cc < 4; ++cc) {
++            const int row_v = FC_flash_attn_ext_vec_has_rows
++                ? rows_list[ic + cc * 8 + r_loc]
++                : (ic + cc * 8 + r_loc);
++            half4x4 tmp;
++            if (row_v >= 0) {
++                device const block_q4_0 * pv_row = (device const block_q4_0 *) (v_base + (int64_t) row_v * args.nb21);
++                dequantize_q4_0(pv_row + v_blk0 + (hb_loc >> 1), hb_loc & 1, tmp);
++            } else {
++                tmp = half4x4(0);
++            }
++            skv_sg4x4[r_loc * 4 + hb_loc] = tmp;
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++
++            simdgroup_float8x8 vs;
++            simdgroup_load(vs, ss + cc * 8, C, 0, false);
++
++            FOR_UNROLL (short j = 0; j < 8; ++j) {
++                simdgroup_half8x8 mv;
++                simdgroup_load(mv, skv_sg + j * 8, 64, 0, false);
++                simdgroup_multiply_accumulate(lo[j], vs, mv, lo[j]);
++            }
++            simdgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    // Optional attention sinks per GQA head
++    if (FC_flash_attn_ext_vec_has_sinks) {
++        if (tiitg < G) {
++            const float m_old = M_s[tiitg];
++            const float sink  = ((device const float *) sinks)[iq2_base + tiitg];
++            const float m_new = max(m_old, sink);
++            const float ms    = exp(m_old - m_new);
++            const float vs    = exp(sink  - m_new);
++            M_s[tiitg]  = m_new;
++            S_s[tiitg]  = S_s[tiitg] * ms + vs;
++            ms_s[tiitg] = ms;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        const float ms0 = ms_s[my_row0];
++        const float ms1 = ms_s[my_row1];
++        FOR_UNROLL (short j = 0; j < 8; ++j) {
++            lo[j].thread_elements()[0] *= ms0;
++            lo[j].thread_elements()[1] *= ms1;
++        }
++    }
++
++    // Final 1/S rescale in registers, stage into dead sq+skv (8192 B = 4 * 8 * 64 floats), coalesced float4 store!
++    const float inv_s0 = S_s[my_row0] == 0.0f ? 0.0f : 1.0f / S_s[my_row0];
++    const float inv_s1 = S_s[my_row1] == 0.0f ? 0.0f : 1.0f / S_s[my_row1];
++    FOR_UNROLL (short j = 0; j < 8; ++j) {
++        lo[j].thread_elements()[0] *= inv_s0;
++        lo[j].thread_elements()[1] *= inv_s1;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    threadgroup float  * so_sg  = (threadgroup float  *) sq + sgitg * (G * 64);
++    threadgroup float4 * so_sg4 = (threadgroup float4 *) so_sg;
++    FOR_UNROLL (short j = 0; j < 8; ++j) {
++        simdgroup_store(lo[j], so_sg + j * 8, 64, 0, false);
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++
++    device float4 * dst4 = (device float4 *) dst;
++    const int64_t base_rid = (int64_t) iq3 * args.ne2 * args.ne1 + iq2_base;
++    // 32 lanes: 2 heads at a time x 16 float4s (64 floats) per head -> 4 iterations = all 8 heads!
++    const short h_off  = tiisg >> 4; // 0 or 1
++    const short col4_l = tiisg & 15; // 0..15 (16 float4s = 64 floats)
++    FOR_UNROLL (short h2 = 0; h2 < 4; ++h2) {
++        const short h = h2 * 2 + h_off;
++        dst4[(base_rid + h) * DV4 + sgitg * 16 + col4_l] = so_sg4[h * 16 + col4_l];
++    }
++}
++
+ #undef FA_TYPES
+ 
+-- 
+2.45.2
+
