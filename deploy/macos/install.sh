@@ -137,13 +137,22 @@ if [[ "$MODELS_DEST" != "$ENGINE_HOME/models" ]]; then
     ln -sfn "$MODELS_DEST" "$ENGINE_HOME/models"
 fi
 
-# 1b. Create isolated External-NVMe state cache & cold-KV shard dirs sibling to models (keeps .state & cold shards off internal SSD / swap)
-STATE_DEST="$(cd "$MODELS_DEST/.." && pwd)/state"
+# 1b. Preserve existing state/cold symlinks (e.g., External NVMe while models live on internal SSD),
+# otherwise create sibling state & cold-KV dirs next to models.
+if [[ -L "$ENGINE_HOME/state" ]]; then
+    STATE_DEST="$(readlink "$ENGINE_HOME/state")"
+else
+    STATE_DEST="$(cd "$MODELS_DEST/.." && pwd)/state"
+fi
 mkdir -p "$STATE_DEST"
 if [[ "$STATE_DEST" != "$ENGINE_HOME/state" ]]; then
     ln -sfn "$STATE_DEST" "$ENGINE_HOME/state"
 fi
-COLD_DEST="$(cd "$MODELS_DEST/.." && pwd)/cold"
+if [[ -L "$ENGINE_HOME/cold" ]]; then
+    COLD_DEST="$(readlink "$ENGINE_HOME/cold")"
+else
+    COLD_DEST="$(cd "$MODELS_DEST/.." && pwd)/cold"
+fi
 mkdir -p "$COLD_DEST"
 if [[ "$COLD_DEST" != "$ENGINE_HOME/cold" ]]; then
     ln -sfn "$COLD_DEST" "$ENGINE_HOME/cold"
@@ -169,7 +178,13 @@ if [[ "$SKIP_BINARIES" != "1" ]]; then
         [[ -x "$SRC_BIN/$b" ]] && cp -p "$SRC_BIN/$b" "$REL_DIR/bin/"
     done
     cp -a "$SRC_BIN"/lib*.dylib "$REL_DIR/lib/"
+    for ml in default.metallib ggml-tensor.metallib; do
+        if [[ -f "$SRC_BIN/$ml" ]]; then
+            cp -a "$SRC_BIN/$ml" "$REL_DIR/bin/"
+        fi
+    done
     for b in "$REL_DIR"/bin/*; do
+        [[ "$b" == *.metallib ]] && continue
         fix_rpath "$b" "@loader_path/../lib"
     done
     for l in "$REL_DIR"/lib/*.dylib; do
@@ -179,7 +194,7 @@ if [[ "$SKIP_BINARIES" != "1" ]]; then
     # Assert zero RPATH leaks pointing back to build directory
     LEAKS=0
     for f in "$REL_DIR"/bin/* "$REL_DIR"/lib/*.dylib; do
-        [[ -f "$f" && ! -L "$f" ]] || continue
+        [[ -f "$f" && ! -L "$f" && "$f" != *.metallib ]] || continue
         if otool -l "$f" | awk '/cmd LC_RPATH/{f=1; next} f && /path /{print; f=0}' | grep -vq "@loader_path"; then
             echo "ERROR: Non-relocatable RPATH left in $f" >&2
             LEAKS=1
