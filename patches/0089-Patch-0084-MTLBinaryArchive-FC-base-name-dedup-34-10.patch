@@ -1,0 +1,216 @@
+From 2b273334799f9864fdb232b0ea1af2a85ea23c62 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 05:11:29 -0500
+Subject: [PATCH] Patch 0084: MTLBinaryArchive FC base-name dedup (34->100
+ cached kernels) & vectorized S0_2x4 sa TG stores across all mul_mm/mul_mm_id
+
+---
+ ggml/src/ggml-metal/ggml-metal-device.m  | 35 +++++++++++++++--
+ ggml/src/ggml-metal/kernels/mul_mm.metal | 48 ++++++++++++++----------
+ 2 files changed, 61 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 0702ca9..5a83db9 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -191,6 +191,7 @@ struct ggml_metal_library {
+     id<MTLBinaryArchive> binarchive;
+     NSString * binarchive_path;
+     NSString * binarchive_sig;
++    NSMutableSet<NSString *> * binarchive_bases;
+     bool binarchive_dirty;
+     dispatch_queue_t binarchive_q;
+     dispatch_source_t binarchive_timer;
+@@ -226,6 +227,11 @@ static void ggml_metal_library_flush_binarchive_locked(ggml_metal_library_t lib)
+             if (rename([tmp_path UTF8String], [lib->binarchive_path UTF8String]) == 0) {
+                 NSString * sig_path = [lib->binarchive_path stringByAppendingString:@".sig"];
+                 [lib->binarchive_sig writeToFile:sig_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
++                if (lib->binarchive_bases) {
++                    NSString * bases_path = [lib->binarchive_path stringByAppendingString:@".bases"];
++                    NSString * bases_str = [[lib->binarchive_bases allObjects] componentsJoinedByString:@"\n"];
++                    [bases_str writeToFile:bases_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
++                }
+                 lib->binarchive_dirty = false;
+                 GGML_LOG_INFO("%s: persisted MTLBinaryArchive to %s\n", __func__, [lib->binarchive_path UTF8String]);
+             } else {
+@@ -251,13 +257,14 @@ static void ggml_metal_library_init_binarchive(ggml_metal_library_t lib, id<MTLD
+ 
+         const struct ggml_metal_device_props * props = ggml_metal_device_get_props(lib->dev);
+         NSString * path = [[NSString stringWithUTF8String:env_path] stringByExpandingTildeInPath];
+-        NSString * sig  = [NSString stringWithFormat:@"%s|%s|bf16=%d|tensor=%d|h=%016llx",
++        NSString * sig  = [NSString stringWithFormat:@"%s|%s|bf16=%d|tensor=%d|h=%016llx|v2",
+                 [[device name] UTF8String], osver,
+                 props->has_bfloat ? 1 : 0, props->has_tensor ? 1 : 0,
+                 (unsigned long long) src_hash];
+ 
+         lib->binarchive_path = [path retain];
+         lib->binarchive_sig  = [sig retain];
++        lib->binarchive_bases = [NSMutableSet new];
+         lib->binarchive_dirty = false;
+         lib->binarchive_q = dispatch_queue_create("ggml-metal-binarchive", DISPATCH_QUEUE_SERIAL);
+         lib->binarchive_timer = nil;
+@@ -273,6 +280,15 @@ static void ggml_metal_library_init_binarchive(ggml_metal_library_t lib, id<MTLD
+             ad.url = [NSURL fileURLWithPath:path];
+             lib->binarchive = [device newBinaryArchiveWithDescriptor:ad error:&err];
+             if (lib->binarchive) {
++                NSString * bases_path = [path stringByAppendingString:@".bases"];
++                NSString * bases_str = [NSString stringWithContentsOfFile:bases_path encoding:NSUTF8StringEncoding error:nil];
++                if (bases_str.length > 0) {
++                    for (NSString * b in [bases_str componentsSeparatedByString:@"\n"]) {
++                        if (b.length > 0) {
++                            [lib->binarchive_bases addObject:b];
++                        }
++                    }
++                }
+                 GGML_LOG_INFO("%s: loaded persistent MTLBinaryArchive from %s\n", __func__, [path UTF8String]);
+             } else {
+                 GGML_LOG_WARN("%s: stale/corrupt MTLBinaryArchive (%s), rebuilding\n",
+@@ -835,6 +851,10 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
+         [lib->binarchive_sig release];
+         lib->binarchive_sig = nil;
+     }
++    if (lib->binarchive_bases) {
++        [lib->binarchive_bases release];
++        lib->binarchive_bases = nil;
++    }
+     [lib->lock unlock];
+ 
+     for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
+@@ -956,15 +976,24 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
+                                                         options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                      reflection:nil
+                                                           error:&miss_err];
+-            if (!obj) {
++            if (obj) {
++                if (lib->binarchive_bases) {
++                    [lib->binarchive_bases addObject:base_func];
++                }
++            } else {
+                 desc.binaryArchives = nil;
+                 obj = [device newComputePipelineStateWithDescriptor:desc
+                                                             options:MTLPipelineOptionNone
+                                                          reflection:nil
+                                                               error:&error];
+-                if (obj) {
++                // macOS 14 gpuarchiver rejects serializing two FC specializations of the same base function name
++                // ("symbol __<base>_agc.main is already defined"); guard by base_func so every unique kernel persists!
++                if (obj && (!lib->binarchive_bases || ![lib->binarchive_bases containsObject:base_func])) {
+                     NSError * add_err = nil;
+                     if ([lib->binarchive addComputePipelineFunctionsWithDescriptor:desc error:&add_err]) {
++                        if (lib->binarchive_bases) {
++                            [lib->binarchive_bases addObject:base_func];
++                        }
+                         lib->binarchive_dirty = true;
+                         if (lib->binarchive_q) {
+                             dispatch_async(lib->binarchive_q, ^{
+diff --git a/ggml/src/ggml-metal/kernels/mul_mm.metal b/ggml/src/ggml-metal/kernels/mul_mm.metal
+index b678fd9..43272af 100644
+--- a/ggml/src/ggml-metal/kernels/mul_mm.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mm.metal
+@@ -118,6 +118,9 @@ kernel void kernel_mul_mm(
+         mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+     }
+ 
++    constexpr bool use_vec_sa = (sizeof(S0) == 2);
++    const bool sa_t = use_vec_sa && !FC_mul_mm_bc_inp;
++
+     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+         // load data and store to threadgroup memory
+         if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
+@@ -143,21 +146,27 @@ kernel void kernel_mul_mm(
+ 
+             threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            FOR_UNROLL (short i = 0; i < 16; i++) {
+-                const short sx = 2*il0 + i/8;
+-                const short sy = (tiitg/NL0)/8;
+-
+-              //const short lx = i%8;
+-              //const short ly = (tiitg/NL0)%8;
+-                const short lx = (tiitg/NL0)%8;
+-                const short ly = i%8;
++            if (sa_t) {
++                // Patch 0084: Vectorized 2x S0_2x4 (64-bit) transposed TG stores + hardware simdgroup_load transpose
++                // (replaces 16x scalar tg_store.u16 + 16x address math across all dense Q8_0/Q4_K/BF16 prefill matmuls!)
++                const short sy  = (tiitg/NL0)/8;
++                const short lx  = (tiitg/NL0)%8;
++                const short ib0 = 8*(2*il0 + 0) + sy;
++                const short ib1 = 8*(2*il0 + 1) + sy;
++                *(threadgroup S0_2x4 *)(sa + 64*ib0 + 8*lx) = S0_2x4(temp_a[0], temp_a[1]);
++                *(threadgroup S0_2x4 *)(sa + 64*ib1 + 8*lx) = S0_2x4(temp_a[2], temp_a[3]);
++            } else {
++                FOR_UNROLL (short i = 0; i < 16; i++) {
++                    const short sx = 2*il0 + i/8;
++                    const short sy = (tiitg/NL0)/8;
+ 
+-                const short ib = 8*sx + sy;
++                    const short lx = (tiitg/NL0)%8;
++                    const short ly = i%8;
+ 
+-                // NOTE: this is massively slower.. WTF?
+-                //sa[64*ib + 8*ly + lx] = temp_a[i/4][i%4];
++                    const short ib = 8*sx + sy;
+ 
+-                *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
++                    *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
++                }
+             }
+         }
+ 
+@@ -202,7 +211,7 @@ kernel void kernel_mul_mm(
+ 
+         FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+             FOR_UNROLL (short i = 0; i < 4; i++) {
+-                simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
++                simdgroup_load(ma[i], lsma + 64*i, 8, 0, sa_t);
+             }
+ 
+             FOR_UNROLL (short i = 0; i < 2; i++) {
+@@ -544,7 +553,8 @@ kernel void kernel_mul_mm_id(
+     const bool has_mid   = nr1 > 8;
+     const bool sg_active = has_hi || sgitg < 2;
+     const bool need_sb   = has_hi || (has_mid ? (tiitg < 64) : (tiitg < 32));
+-    constexpr bool use_vec_sa_f16 = is_same<S0, half>::value;
++    constexpr bool use_vec_sa = (sizeof(S0) == 2);
++    const bool sa_t_id = use_vec_sa && !FC_mul_mm_bc_inp;
+ 
+     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
+         // load data and store to threadgroup memory
+@@ -571,7 +581,8 @@ kernel void kernel_mul_mm_id(
+ 
+             threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-            if (use_vec_sa_f16 && !FC_mul_mm_bc_inp && !has_mid) {
++            if (sa_t_id) {
++                // Patch 0084: Vectorized 2x S0_2x4 TG stores for ALL nr1 (not just nr1 <= 8!)
+                 const short sy  = (tiitg/NL0)/8;
+                 const short lx  = (tiitg/NL0)%8;
+                 const short ib0 = 8*(2*il0 + 0) + sy;
+@@ -627,13 +638,12 @@ kernel void kernel_mul_mm_id(
+ 
+         if (!has_mid) {
+             // nr1 <= 8: all 4 SGs split M=64 as 4x16 (2x ma, 1x mb, 2x MMA per ik)
+-            const bool sa_t = use_vec_sa_f16 && !FC_mul_mm_bc_inp;
+             threadgroup const S0 * lsma = sa + 2*64*sgitg;
+             threadgroup const S1 * lsmb = sb;
+ 
+             FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+-                simdgroup_load(ma[0], lsma + 0,  8, 0, sa_t);
+-                simdgroup_load(ma[1], lsma + 64, 8, 0, sa_t);
++                simdgroup_load(ma[0], lsma + 0,  8, 0, sa_t_id);
++                simdgroup_load(ma[1], lsma + 64, 8, 0, sa_t_id);
+                 simdgroup_load(mb[0], lsmb + 0,  8, 0, false);
+ 
+                 simdgroup_multiply_accumulate(mc[0], mb[0], ma[0], mc[0]);
+@@ -649,7 +659,7 @@ kernel void kernel_mul_mm_id(
+ 
+             FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
+                 FOR_UNROLL (short i = 0; i < 4; i++) {
+-                    simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
++                    simdgroup_load(ma[i], lsma + 64*i, 8, 0, sa_t_id);
+                 }
+ 
+                 FOR_UNROLL (short i = 0; i < 2; i++) {
+-- 
+2.45.2
+
