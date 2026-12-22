@@ -300,7 +300,8 @@ class DFlash2RetuneModel(nn.Module):
         plus exact pairwise selector_hidden transition scores on the top-K candidates.
         """
         # Full-vocab unary logits [B, M, V] for exact log-partition function
-        full_logits = F.linear(h.float(), self.lm_head.float())           # [B, M, V]
+        # Keep lm_head in native bfloat16/fp16 (avoid 2.03 GiB FP32 copy per step on MPS!)
+        full_logits = F.linear(h.to(self.lm_head.dtype), self.lm_head).float()  # [B, M, V]
         log_z_full  = torch.logsumexp(full_logits, dim=-1, keepdim=True)  # [B, M, 1]
         unary_cands = torch.gather(full_logits, dim=-1, index=cand_ids)   # [B, M, K]
         log_p_unary = unary_cands - log_z_full                            # [B, M, K] exact full-vocab log-probs!
@@ -442,8 +443,11 @@ def evaluate_and_calibrate(
 
             h = model.forward_block(c_feats, c_pos, b_tok, b_pos)  # [1, M, 2048]
             # Full-vocab unary top-16 candidates matching inference exactly!
-            full_logits = F.linear(h[0].float(), model.lm_head.float())  # [M, V]
-            top_vals, top_ids = torch.topk(full_logits, k=top_k_sel, dim=-1)  # [M, 16]
+            # Keep lm_head in native bfloat16/fp16 (avoid 2.03 GiB FP32 copy x 256 blocks on MPS!)
+            full_logits = F.linear(h[0].to(model.lm_head.dtype), model.lm_head).float()  # [M, V]
+            top_vals_cpu, top_ids_cpu = torch.topk(full_logits.cpu(), k=top_k_sel, dim=-1)  # [M, 16]
+            top_vals = top_vals_cpu.to(device)
+            top_ids  = top_ids_cpu.to(device)
             gate = model.selector_hidden(h[0]).float()  # [M, 256]
 
             # Exact teacher argmax target tokens (greedy target at pos st+i predicts token st+i+1)
