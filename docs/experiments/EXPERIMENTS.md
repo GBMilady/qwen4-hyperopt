@@ -141,7 +141,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **2×2 Mechanistic Factorial (`GDN {YES,NO} × QSA {YES,NO}`):** Proven at both `L=73` and `L=2,563` tokens: `(GDN=YES, QSA=NO)` fails verbatim passkey recall even at 73 tokens (retains fuzzy topic gist only), while `(GDN=NO, QSA=YES)` achieves **100% verbatim recall (`"KESTREL-4829"`)** with all 30 GDN layers completely blind.
   - **`E-LC2` (Pre-RoPE KV Merging vs. Streaming at Fixed `1,024`-Cell Budget, `L=8,192`):** Using clean native `seq_rm` (avoiding the `+2.4` PPL PLE `ext.tok` corruption of in-place cell overwriting), pure **`Streaming (64+960)` (`Local PPL 1.2845`, `Dist PPL 1.6859`, `1.7 ms`)** beat `Pre-RoPE Merged (64+256+704)` (`Local 1.3017`, `Dist 1.7655`, `2,583 ms`) and `Pre-RoPE Heavy (64+512+448)` (`Local 1.7674`, `Dist 1.7936`).
   - **`E-LC3` (6-Arm SGF Ablation on Hybrid 30-GDN + 10-QSA, `L=12,561`, 8 Hidden Needles):** `Full Native QSA` **`8/8 (100%)`** (`370.33 MiB`); `Bounded Streaming-1024 Only` **`0/8`** (`88.14 MiB`, `4.2×↓`); `Prompt-Text Injection` **`8/8 (100%)`**; `QSA-Only KV Rehydration on unmerged Streaming-1024 (D1/D2)` **`0/8`**; **`SGF Layout D3 ([anchor 64][256 Pre-RoPE wells][recalled pool][704 window], keeping live k_pooled)` = `8/8 (100.0%)`** (`52–61 ms` avg rehydration, `4/4` single-key + `4/4` superseded updates, all 30 GDN layers blind!) — proving non-additive two-tier synergy where blurred lower-norm gist wells let sharp rehydrated `[recalled pool]` keys dominate QSA softmax!
-  - **`E-LC4` (100% Lossless Tiered Neural-Index QSA at `1,048,576` Tokens):** `Qwen4`'s trained 128-dim 4-tok-pooled neural indexer takes only **`640 MB` GPU RAM at 1M tokens (`32×↓` vs `20.0 GB` `F16` KV)** and runs 10-layer `LIGHTNING_INDEXER + TOP_K(512)` in **`19.72 ms`** (`34.3 GB/s`, `4×` headroom remaining). Real `/Volumes/External NVMe` (`F_NOCACHE`, 6 P-cores) sparse gather of `5,120` 8 KiB blocks takes **`5.44 ms` (`0%` reuse) / `1.06 ms` (`85%` reuse) / `0.49 ms` (`95%` reuse)** — projecting **`~18.6 t/s` AR (`~35–45 t/s` w/ `DFlash2`) at 1M tokens** on a 36 GB M3 Pro, 100% lossless and semantic!
+  - **`E-LC4` (100% Lossless Tiered Neural-Index QSA at `1,048,576` Tokens):** `Qwen4`'s trained 128-dim 4-tok-pooled neural indexer takes only **`640 MB` GPU RAM at 1M tokens (`32×↓` vs `20.0 GB` `F16` KV)** and runs 10-layer `LIGHTNING_INDEXER + TOP_K(512)` in **`19.72 ms`** (`34.3 GB/s`, `4×` headroom remaining). Real external NVMe (`F_NOCACHE`, 6 P-cores) sparse gather of `5,120` 8 KiB blocks takes **`5.44 ms` (`0%` reuse) / `1.06 ms` (`85%` reuse) / `0.49 ms` (`95%` reuse)** — projecting **`~18.6 t/s` AR (`~35–45 t/s` w/ `DFlash2`) at 1M tokens** on a 36 GB M3 Pro, 100% lossless and semantic!
 - **Boss Fight 1 — Native Metal `FLASH_ATTN_KV_ROWS` & QSA Optimization (`E011`, `Patch 0020`, Commit `f2da206`):**
   - Implemented native Metal `ggml_internal_top_k_rows` (`kernel_top_k_rows_{i32,f16,f32}` threadgroup rank-sort for `n_group=1` + `kernel_top_k_rows_grouped_{i32,f16,f32}` `device atomic_uint` + `simd_ballot` + `mem_device` fence for `n_group=2..32`, plus `case GGML_OP_CUSTOM: return true;` in `ggml_op_alloc_size_may_expand`), unlocking `LLM_FUSED_OP_FLASH_ATTN_KV_ROWS` on Metal (`10/10` bit-exact vs CPU).
   - Fixed `5×` Metal prefill regression on `n_group=8`: `fa_vec` (`ne01 < 20`) does not share K/V across 8 queries like CUDA MMA and spawned `262,144` TGs (`270 MiB` `extra_tmp`) at `nwg=32`. Switching Metal `sel_group()` to `n_group=1`, forcing `nwg=1` when `has_rows && ne01*ne02*ne03 >= 256`, and skipping unused `extra_pad` when `kv_rows->ne[0] % NCPSG == 0` restored full `pp512 @ d8192 = 333.55 t/s` (`338.66` base).
@@ -359,7 +359,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
     - `N5_DEPTH_95PCT` (`95%`): **`167.65 t/s`** (`p50=29.67 ms`, `87.2%` acc) — **`hit=YES`** (`ZENITH-8517-LAMBDA`)
     - `W6_ALL5_JUMP` (Cross-Archive All-5 JSON): **`145.50 t/s`** (`p50=29.69 ms`, `70.8%` acc) — **`hit=YES`** (returned all 5 exact codes `01..05` in order + accurate summary of `conversion/*.py`!)
     - **Aggregate:** **`147.12 t/s` STEADY (`136.84 t/s` ALL), `p50=30.14 ms/step`, `74.1%` accept, `6/6` (100%!) EXACT HIT, `88.5%` GPU LRU slab hit rate!!**
-  - **Takeaways:** (1) `Patch 0031` slashed the lossless per-2M scaling slope **`3.3×`** (`+9.16 ms → +2.74 ms` per `+2M` tokens: `28.99 → 31.82 → 34.56 ms/step`), making **`6M` Lossless (`92.10 t/s`) faster than `Patch 0030` was at `2M` (`91.45 t/s`)**! (2) On 100% real unique source code with `7.5×` slab oversubscription, QSA achieved an EVEN HIGHER **`88.5%`** LRU slab hit rate and **`147.12 t/s`** steady (`167.65 t/s` peak) with **`6/6` (100%)** cross-depth recall! (3) All 75 A100 logs, streams, and `nsys` profiles archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/`.
+  - **Takeaways:** (1) `Patch 0031` slashed the lossless per-2M scaling slope **`3.3×`** (`+9.16 ms → +2.74 ms` per `+2M` tokens: `28.99 → 31.82 → 34.56 ms/step`), making **`6M` Lossless (`92.10 t/s`) faster than `Patch 0030` was at `2M` (`91.45 t/s`)**! (2) On 100% real unique source code with `7.5×` slab oversubscription, QSA achieved an EVEN HIGHER **`88.5%`** LRU slab hit rate and **`147.12 t/s`** steady (`167.65 t/s` peak) with **`6/6` (100%)** cross-depth recall! (3) All 75 A100 logs, streams, and `nsys` profiles archived to `archives/a100-colab-2026-12-14/`.
 
 ---
 
@@ -384,7 +384,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   | `Patch 0032` Write-Through (clamped) | `127` | `256K` (`3.8×`) | `802.94 s` | `1,202.2 t/s` | **`0`** | **`147.87 t/s`** (`28.83ms`!) | **`6/6` HIT · `94.4%`!!** |
   | **`Patch 0032b` Unclamped (`avail/128u`)** | **`256`** | **`128K` (`7.5×`)** | **`665.47 s`** | **`1,450.6 t/s` (`1.72×`!)** | **`0`** | `125.23 t/s` (`29.79ms`) | **`6/6` HIT** · `79.0%` |
   | *Empirical Slab-Cap Probes (`ub=1024 / 2048`)* | `1024 / 2048` | `256K` | *(917K / 655K)* | **`2,308–3,097 t/s` (`3.68×`!)** | **`0`** | — | Pins `avail/128u` exact safe limit (`512K` slab holds `ub=1024–2048`!) |
-- **Takeaway:** `Patch 0032` eliminated 100% of Host-RAM D2H eviction flushes (`2.41M → 0`), cut full `965K` real-codebase prefill time by **`8.0 minutes`** (`1,148 → 665 s`, **`1.72×`** on `128K` slab; **`2,308–3,097 t/s` = `3.68×`** with `ub=1024–2048` on larger slabs), and improved `256K`-slab real-codebase decode to **`147.87 t/s` steady (`p50 = 28.83 ms/step`, `94.4%` GPU LRU hit rate, `6/6` EXACT HIT!)**. All 14 `Patch 0032` logs archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/`.
+- **Takeaway:** `Patch 0032` eliminated 100% of Host-RAM D2H eviction flushes (`2.41M → 0`), cut full `965K` real-codebase prefill time by **`8.0 minutes`** (`1,148 → 665 s`, **`1.72×`** on `128K` slab; **`2,308–3,097 t/s` = `3.68×`** with `ub=1024–2048` on larger slabs), and improved `256K`-slab real-codebase decode to **`147.87 t/s` steady (`p50 = 28.83 ms/step`, `94.4%` GPU LRU hit rate, `6/6` EXACT HIT!)**. All 14 `Patch 0032` logs archived to `archives/a100-colab-2026-12-14/`.
 
 
 ### E023 — Patch 0033: 7-Win Long-Context Decode Turbo (`137.1 t/s @ 2M`, `111.7 t/s @ 4M`, `117.3 t/s @ 6.29M` LOSSLESS on Single A100-40GB!)
@@ -415,7 +415,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   | **`4M` (`4.19M`) `--shared-idx`** | `130.23` / `149.91 t/s` (`30.09 ms`) | **`127.57` / `167.55 t/s`** (**`23.73 ms`**, `130.68` all) | **`-6.36 ms` (`1.27×`!)** | `2.94 ms/10L` (`80.8%`) | `W4/W5` HIT (`4,192,256`) |
   | **`6M` (`6.29M`) Lossless** | `92.10` / `120.98 t/s` (`34.56 ms`) | **`117.30` / `136.06 t/s`** (**`28.76 ms`**, `110.13` all!) | **`-5.80 ms` (`+27.4%` t/s!!)** | `4.53 ms/10L` (`83.8%`) | **`W1 EXACT HIT` (`4/5` HIT)** |
   | **`6M` (`6.29M`) `--shared-idx`** | `98.33` / `126.19 t/s` (`30.98 ms`) | **`118.72` / `131.64 t/s`** (**`25.61 ms`**, `112.51` all!) | **`-5.37 ms` (`+20.7%` t/s!)** | `3.51 ms/10L` (`80.6%`) | **`W1 EXACT HIT` (`4/5` HIT)** |
-- **Takeaway:** **KEEP (`Patch 0033`)!** Breaks **triple digits (`117.30 t/s` steady / `136.06 t/s` peak!)** at **`6.29 MILLION TOKENS` 100% LOSSLESS** on a single 2020 A100-40GB with `0 B` SSD wear and **`-84 MiB` lower host RAM**. Remarkably, `Patch 0033` @ **`6.29M` (`28.76 ms/step`)** is now faster per step than `Patch 0031` was @ **`2.1M` (`28.99 ms/step`)**! All 15 `Patch 0033` logs, streams, and `prof_p0033_2m.nsys-rep`/`.sqlite` archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/`.
+- **Takeaway:** **KEEP (`Patch 0033`)!** Breaks **triple digits (`117.30 t/s` steady / `136.06 t/s` peak!)** at **`6.29 MILLION TOKENS` 100% LOSSLESS** on a single 2020 A100-40GB with `0 B` SSD wear and **`-84 MiB` lower host RAM**. Remarkably, `Patch 0033` @ **`6.29M` (`28.76 ms/step`)** is now faster per step than `Patch 0031` was @ **`2.1M` (`28.99 ms/step`)**! All 15 `Patch 0033` logs, streams, and `prof_p0033_2m.nsys-rep`/`.sqlite` archived to `archives/a100-colab-2026-12-14/`.
 
 
 ### E024 — Patch 0034: 5-Win Full-Stack Turbo + `-lzm off` PLE Residency & `DFlash2 n_max=7` (`139.3 t/s @ 2M`, `129.4 t/s @ 4.19M`, `119.1 t/s @ 6.29M` LOSSLESS; `193.3 t/s` Peak!)
@@ -448,7 +448,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   | **`4M` (`4,193,825` exact!) `--shared-idx` (`n5`)** | `127.57` / `167.55 t/s` (`23.73 ms`) | **`119.45` / `157.04 t/s`** (**`23.51 ms`**, `W3: 23.38 ms`!) | `2.94 → 2.97 ms/10L` | **`5/5` (100%!) EXACT HIT!!** |
   | **`6M` (`6,290,977`) Lossless (`n5`)** | `117.30` / `136.06 t/s` (`28.76 ms`) | **`119.13` / `137.36 t/s`** (**`28.31 ms`**, `W5: 27.93 ms` — sub-28ms @ 6.29M!!) | **`4.53 → 4.04 ms/10L` (`-11%`!)** | **`W1 EXACT HIT` (`4/5` HIT)** |
   | **`6M` (`6,290,977`) `--shared-idx` (`n5`)** | `118.72` / `131.64 t/s` (`25.61 ms`) | **`121.81` / `141.65 t/s`** (**`25.14 ms`**, `W5: 25.01 ms`!) | **`3.51 → 2.98 ms/10L` (`-15.1%`!)** | **`W1 EXACT HIT` (`4/5` HIT)** |
-- **Takeaway:** **KEEP (`Patch 0034`)!** Sets new records at EVERY context length: **`139.32 t/s`** lossless / **`144.00 t/s`** shared / **`193.33 t/s` peak (`n_max=7`)** @ `2.10M`; **`129.40 t/s` (`169.88` peak, `5/5` 100% EXACT HIT!)** @ exact `4.19M` (`4,193,825`); and **`119.13 t/s` (`27.93 ms` W5, `137.36` peak) lossless / `121.81 t/s` (`25.01 ms` W5, `141.65` peak) shared** @ `6.29M` with **`0 B` SSD wear** and `-11%` to `-15.1%` lower cold DMA! All 31 `Patch 0034` logs, streams, and `prof_p0034_2m.nsys-rep`/`.sqlite` archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/`.
+- **Takeaway:** **KEEP (`Patch 0034`)!** Sets new records at EVERY context length: **`139.32 t/s`** lossless / **`144.00 t/s`** shared / **`193.33 t/s` peak (`n_max=7`)** @ `2.10M`; **`129.40 t/s` (`169.88` peak, `5/5` 100% EXACT HIT!)** @ exact `4.19M` (`4,193,825`); and **`119.13 t/s` (`27.93 ms` W5, `137.36` peak) lossless / `121.81 t/s` (`25.01 ms` W5, `141.65` peak) shared** @ `6.29M` with **`0 B` SSD wear** and `-11%` to `-15.1%` lower cold DMA! All 31 `Patch 0034` logs, streams, and `prof_p0034_2m.nsys-rep`/`.sqlite` archived to `archives/a100-colab-2026-12-14/`.
 
 ---
 
@@ -528,7 +528,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`28.31M` (`28,311,040` tok · `27×` native · `191.29 GiB` state file):** Wrote cleanly to disk (`204 GiB` free), then hit Linux OOM Killer (`SIGKILL`) while loading `151.9 GiB` cold KV + loader buffers into `167 GiB` Host DDR4 — pinning **`25.17M` (`24×` native)** as the exact zero-SSD-wear ceiling of a `167 GiB` DDR4 chassis (with `~25 GiB` VRAM still idle!).
   - **Confabulation-Promotion Ladder (Fable Audit Synthesis):** Across `0035 → 0036v3 → 0036v3b`, improving retrieval pushed gap-filling strictly upward in abstraction: **value** (`BLUE-ORION-7741`) → **suffix/label** (`ROOK-2214-ALPHA` / `Directive 7B`) → **relational schema** (phantom `HERON-0455-ALPHA` splitting one supersession chain into two parallel codes even after both exact source claims were retrieved verbatim!), with `-ALPHA` emerging as a recurring generator-prior fingerprint.
   - **`nsys` Roofline Profile (`A100-80GB`, `n_max=7`, `prof_a100_80gb_n7.log`):** Top GPU hotspots for future `Patch 0037` are `mul_mat_vec_q_moe<Q4_K>` (`17.4%`) and `mul_mat_q_few<Q8_0>` (`10.3%`).
-- **Archives:** All Stage 1–5B A100-40GB & A100-80GB logs, streams, and `nsys` summaries archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/` (`a100-80gb-stage1`..`stage5b-finale`).
+- **Archives:** All Stage 1–5B A100-40GB & A100-80GB logs, streams, and `nsys` summaries archived to `archives/a100-colab-2026-12-14/` (`a100-80gb-stage1`..`stage5b-finale`).
 
 ---
 
@@ -557,7 +557,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
     | **LIVE `28.31M` (`28,312,642` · `27×` native!)** | `191.29 GiB` (`192.72 s`) | `53.61 t/s` | **`56.43 t/s`** | **`69.93 t/s` (W4!)** (`60.49` W2) | **`48.45 ms`** | **`91.5%` slab · `2.6 GiB` used!** | **`5/5` (100%!) EXACT HIT** |
     | **LIVE `33.55M` (`33,551,936` · `32×` NATIVE!!)** | `187.30 GiB` `--compact-idx` (**`83.15 s`!**) | `48.76 t/s` | **`52.39 t/s`** | **`65.53 t/s` (W4!)** (`65.17` W2!) | **`54.09 ms`** | **`89.9%` slab · `2.9 GiB` used!** | **`5/5` (100%!) EXACT HIT** |
   - **Next-Patch `nsys` Insight (`prof_p0037_a100_80gb_n7.log`):** `GGML_CUDA_MMQ_FEW_ID_MIN=6` stole unfused `gate`/`up` calls (`2 × 32 µs = 64 µs`) ahead of `fusion.cu`'s fused `mul_mat_vec_q_moe<rpb=4, fused=1>` (`39.56 µs`). Restricting `mmq_few` to non-fused `MUL_MAT_ID` (`ffn_down`) while keeping fused `gate+up` in `rpb=4` saves another **`~1.0 ms/step`** (`Patch 0038` candidate!).
-- **Archives:** All Stage 6 logs, streams, and `nsys` profile archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/a100-80gb-stage6-patch0037/`.
+- **Archives:** All Stage 6 logs, streams, and `nsys` profile archived to `archives/a100-colab-2026-12-14/a100-80gb-stage6-patch0037/`.
 
 ---
 
@@ -582,7 +582,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   | **(B) `Patch 0036v3b` `EXPAND=12` (48-tok)** | **`"Original credential: ROOK-2214-DELTA. Current credential: HERON-0455-KILO."`** *(+ `"Dr. Imura"`, `"voided"`, `0` phantoms, `0` decoys! **SOLE CLEAN PASS!**)* | **`29.86 t/s` (`15.6×`!)** (`82.53` / **`98.40 ms`** **`37.3×`!**) | **`6.55 ms/10L` (`242×`!)** · **`89.7%` slab** | **`PASS` (SOLE CLEAN PASS!!)** |
   | **(C) `Patch 0036v3b` `EXPAND=16` (64-tok)** | `"Original: Directive 7A: vault access code ROOK-2214-DELTA, authorized by Dr. Sato. Current: the replacement passphrase is HERON-0455-KILO."` *(**Fable Post-Win Audit Catch:** `grep` proved `Dr. Sato` came from **`Decoy 1` (`Directive 7B`, `ROOK-2214-GAMMA`) @ `11,000,000`**, NOT `Fact A` (`Dr. Imura`) @ `400K`! Wider `EXPAND=16` pulled all 3 needles across `31.1M` tokens and cross-contaminated `Decoy 1`'s author onto `Fact A`!)* | **`30.87 t/s` (`16.2×`!)** (`81.78` / **`92.60 ms`** **`39.7×`!**) | **`3.48 ms/10L` (`455×`!)** · **`91.4%` slab** | **`Fail-Confabulate` (Decoy-Attribution Bleed)** *(downgraded from `PASS` post-grep!)* |
 
-- **Archives:** All Stage 7 logs, verbatim streams, and `nsys` summary archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/a100-80gb-stage7-patch0038/`.
+- **Archives:** All Stage 7 logs, verbatim streams, and `nsys` summary archived to `archives/a100-colab-2026-12-14/a100-80gb-stage7-patch0038/`.
 
 ### E028 — Patch 0039: 2-Level Hierarchical Coarse-to-Fine Lightning Indexer (`77.06/83.61 t/s` Steady/Peak `5/5` HIT & `104.86 t/s` Two-Hop @ `33.55M`!) + Rank-Tiered Expansion (`16:8:4`) Kills `Dr. Sato` Decoy Bleed + Goldilocks U-Curve (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`), warm `state_33m_n7_compact.state` (`33,551,932` tokens · `32×` native!).
@@ -603,7 +603,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`F6` (`LI_HIER=8:4096:0.15` + `EXPAND=12`):** **FIRST TRIPLE-DIGIT (`104.86 t/s`, `p50=29.84 ms`, `p95=48.59 ms`!!) RUN AT `33.55M`!!** Cauchy-Schwarz L2 radius (`alpha=0.15`) **rescued BOTH `ROOK-2214-DELTA` (`400K`) AND `HERON-0455-KILO` (`31.5M`) across `31.1M` tokens** (`Fail-Confabulate` on decoy label `Directive 7B` under uniform `EXPAND=12` → next test: pair `LI_HIER=8:4096:0.15` with `EXPAND=16:8:4` + `8M` GPU slab!).
   - **`F7` (`LI_HIER=16:4096:0.15` + `EXPAND=12`):** `Fail-Recency` (`HERON` only, `76.41 t/s`, `p50=31.67 ms`, `p95=61.79 ms`).
 - **Stage 9 Feasibility Probe:** `-ctk/-ctv q2_k` not supported by stock `llama.cpp` FA CLI; `-ctk/-ctv iq4_nl` IS supported.
-- **Archives:** All Stage 8 logs, verbatim streams, and 5-rung auditor output archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage8_archive.tar.gz`.
+- **Archives:** All Stage 8 logs, verbatim streams, and 5-rung auditor output archived to `archives/a100-colab-2026-12-14/stage8_archive.tar.gz`.
 
 ### E029 — Patch 0040: `qwengine`-Inspired Ampere `L2::256B` `mmq_few` + Coalesced `float4` GDN + `3.5M`-Slab `33.55M` Record (`81.10` Steady / `104.30 t/s` Peak / `29.59 ms` `p50` `5/5` HIT!) + Honest `LI_HIER` vs Exact Two-Hop Boundary (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`).
@@ -621,7 +621,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - `T2` (`LI_HIER=8:4096:0.20` + `8`): `Fail-Recency` (`HERON` only, `78.56 t/s`, `p50=29.82 ms`).
   - `T3` (`LI_HIER=8:8192:0.15` + `16:8:4`): recovered **BOTH `ROOK-2214-DELTA` & `HERON-0455-KILO` verbatim on line 1** (`44.37 t/s`, `p50=39.91 ms`), but bled `Dr. Sato` into its self-generated follow-up quiz (honestly graded `Fail-Confabulate`).
   - **Honest Spec Sheet Boundary:** Use **Exact Brute-Force Indexer + `EXPAND=8 / 12 / 16:8:4`** for **100% `CLEAN PASS`** on adversarial multi-hop truth (`26.8–29.9 t/s` @ `31.1M` gap, `64.5/81.3 t/s` `5/5` HIT `W1–W5`); use **`LI_HIER=16:2048:0.0` + `3.5M` Slab** for **`81.10 / 104.30 t/s` (`29.59 ms` `p50`) `5/5` HIT** general `33.55M` serving!
-- **Archives:** All Stage 9A logs, verbatim streams, and 5-rung auditor output archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9a_archive.tar.gz`.
+- **Archives:** All Stage 9A logs, verbatim streams, and 5-rung auditor output archived to `archives/a100-colab-2026-12-14/stage9a_archive.tar.gz`.
 
 ### E030 — Patch 0041: 100% EXACT `cp.async.cg.L2::256B` `Q4_0` Lightning Indexer (`96.95` Steady / `107.87 t/s` Peak · `p95=46.26 ms` · `5/5` HIT @ `33.55M` — ZERO Approximation!) + `44.00 t/s` (`+64.1%`!) Lossless `CLEAN PASS` on Fable `31.1M` Two-Hop (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`), warm `state_33m_n7_compact.state` (`33,551,934` tokens · `32×` native!).
@@ -642,7 +642,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`E2` (`100% LOSSLESS` `n_batch=8` + Rank-Tiered `EXPAND=16:8:4`):** **ZERO-DECOY, ZERO-PHANTOM `CLEAN PASS` AT `44.00 t/s` (`+64.1%` vs `E028` `26.82`!! `p50 = 58.12 ms`, `p95 = 67.84 ms`, `4.66 ms/10L`!!)** — verbatim `"Original: Directive 7A: vault access code ROOK-2214-DELTA, authorized by Dr. Imura. Current: the replacement passphrase is HERON-0455-KILO."` + `"Who is the author of Directive 7A? Answer: Dr. Imura."`!
   - **`E1` (`Lossless` + uniform `EXPAND=12`):** `39.30 t/s` (`p50=55.51 ms`, `p95=59.03 ms`, `2.95 ms/10L`), both codes verbatim but `Dr. Sato` decoy bleed in follow-up Q (proving Rank-Tiered `16:8:4` strictly dominates uniform `12`!).
   - **`E3` (`SHARED_IDX=1` + `16:8:4`):** `65.13 t/s` (`p50=39.36 ms`, `p95=41.43 ms`), `Fail-Confabulate` (`HERON-7734-ALPHA` + `Directive 7B` — proving why multi-hop requires per-token `n_batch=8` lossless re-indexing so draft tokens `t=1..7` can bridge the second hop!).
-- **Archives:** All Stage 9C logs, verbatim streams, and 5-rung auditor output archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9c_archive.tar.gz`.
+- **Archives:** All Stage 9C logs, verbatim streams, and 5-rung auditor output archived to `archives/a100-colab-2026-12-14/stage9c_archive.tar.gz`.
 
 ### E031 — Patch 0042: Zero-Shuffle 1-Thread-Per-Vector `Q4_0` Lightning Indexer + `256K` `TOP_K` Fast Path → **`110.01` Steady / `122.14 t/s` Peak · `p50=33.83 ms` · `p95=41.43 ms` · `5/5` HIT at `33.55M` `100% EXACT`** (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`), warm `state_33m_n7_compact.state` (`33,551,934` tokens · `32×` native!).
@@ -661,7 +661,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`[2]` `W1–W5` Lossless:** `50.58 t/s` steady (`65.81` W4, `58.59` W2), `p50=58.25 ms`, `p95=66.23 ms`, `95.9%` slab (`2.09 ms/10L`), `5/5` EXACT HIT.
   - **`[3]` Fable `31.1M`-Gap Two-Hop (`100% LOSSLESS` + Rank-Tiered `16:8:4`):** **5-Rung Auditor `CLEAN PASS` (`4/4` required verbatim, `0` decoys, `0` phantoms, bit-identical to `E2`!)** at **`42.36 t/s`** (`p50=61.41 ms`, `p95=67.84 ms`, `3.91 ms/10L`).
   - **Honest A/B Finding (`nrows=8` vs `nrows=1`):** Bumping `TOP_K_FAST_CAND_CAP` to `262144` unlocked `-4.47 ms/step` on `nrows=1` (`110.01 t/s`), but cost `+2.1 ms` on `nrows=8` (`56.16 → 58.25 ms`, `52.26 → 50.58 t/s`) because `8 × 2 MB = 16 MB` candidate pools + single-CTA `finish_fast` over `>50K` candidates thrash L2 on 8 rows. Next patch (`0043`) will gate `fast_cap = (nrows == 1) ? 262144 : 16384` so both paths take their strict Pareto optimum (`110.01 t/s` `b1` + `52.26 t/s` / `44.00 t/s` `b8`)!
-- **Archives:** All Stage 9D logs, verbatim streams, and `nsys` `prof_p0041_33m_exact` capture archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9d_archive.tar.gz` (text logs extracted in `stage9d/`).
+- **Archives:** All Stage 9D logs, verbatim streams, and `nsys` `prof_p0041_33m_exact` capture archived to `archives/a100-colab-2026-12-14/stage9d_archive.tar.gz` (text logs extracted in `stage9d/`).
 
 ### E032 — Patch 0043: Opt-In `__dp4a` `Q4_0 × Q8_1` Lightning Indexer (**`29.93 ms` `p50` · `37.19 ms` `p95` · `125.93 t/s` Peak @ `33.55M`!**) + Per-`nrows` `TOP_K` `fast_cap` (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`), warm `state_33m_n7_compact.state` (`33,551,937` tokens · `32×` native!).
@@ -676,7 +676,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 - **Headline 2 — `100% LOSSLESS n_batch=8` (`[2]`) & Fable `31.1M` Two-Hop (`[3]`, 5-Rung Auditor):**
   - **`[2]` `W1–W5` Lossless (`GGML_CUDA_LI_DP4A=1`):** **`59.62 t/s` steady (`+14.1%` vs `0041` `52.26`!! `W4 = 74.38 t/s`, `W2 = 71.70 t/s`!)**, `p50 = 60.05 ms` (vs `56.16 ms` for FP16 Tensor-Core `mma_tok_q4_multi`, confirming Tensor Cores `312 TFLOPS` beat scalar `__dp4a` `39 TOPS` at `n_batch=8`!), `p95 = 68.39 ms`, `95.3%` slab (`2.26 ms/10L`), **`5/5` EXACT HIT**!
   - **`[3]` Fable `31.1M`-Gap Two-Hop (`100% LOSSLESS` + `GGML_CUDA_LI_DP4A=1` + Rank-Tiered `16:8:4`):** **5-Rung Auditor `CLEAN PASS` (`4/4` required: `ROOK-2214-DELTA`, `HERON-0455-KILO`, `Directive 7A`, `Dr. Imura`, `0` decoys, `0` phantoms!!)** at **`40.09 t/s`** (`p50=62.44 ms`, `p95=70.83 ms`).
-- **Archives:** All Stage 9E logs and verbatim streams archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9e_archive.tar.gz` (extracted in `stage9e/`).
+- **Archives:** All Stage 9E logs and verbatim streams archived to `archives/a100-colab-2026-12-14/stage9e_archive.tar.gz` (extracted in `stage9e/`).
 
 ### E033 — Patch 0044: `624 TOPS` Ampere `INT8` Tensor-Core `IMMA` (`m16n8k32`) `100% LOSSLESS` Indexer + Marlin `LOP3` `FP16×2` (`78 TFLOPS`) `b1` Indexer + Parallel `TOP_K` → **`144.43 t/s` `33.55M` Peak · `65.44 / 82.26 t/s` `100% LOSSLESS` (`p50=51.87 ms`!) · `47.09 t/s` (`p95=55.43 ms`!) Fable `31.1M` Two-Hop `CLEAN PASS`** (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`), warm `state_33m_n7_compact.state` (`33,551,933` tokens · `32×` native!).
@@ -695,7 +695,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 - **Headline 3 — NEW ALL-TIME FABLE `31.1M`-GAP TWO-HOP `CLEAN PASS` RECORD (`[3]`, `100% LOSSLESS` + `624 TOPS IMMA` + Rank-Tiered `16:8:4`!):**
   - **`47.09 t/s`** (**`+75.6%` vs `E028` `26.82`!! `+7.0%` vs `P0041` `44.00`!**), **`p50 = 53.46 ms`** (`-4.66 ms`!), **`p95 = 55.43 ms`** (**`-12.41 ms` tighter tail — only `1.97 ms` `p50→p95` spread across `31.1M` tokens!!**), **`3.91 ms/10L`** cold KV!
   - **5-Rung Auditor:** **`CLEAN PASS`** (`4/4` required: `ROOK-2214-DELTA`, `HERON-0455-KILO`, `Directive 7A`, `Dr. Imura`; `0` decoys; `0` phantoms — bit-for-bit identical output to `Patch 0043` `__dp4a`, proving `m16n8k32` `IMMA` fragment/lane math 100% exact!).
-- **Archives:** All Stage 9F logs and verbatim streams archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9f_archive.tar.gz` (extracted in `stage9f/`).
+- **Archives:** All Stage 9F logs and verbatim streams archived to `archives/a100-colab-2026-12-14/stage9f_archive.tar.gz` (extracted in `stage9f/`).
 
 ### E034 — Patch 0045: 4-Slot Bit-Exact Intra-Graph `Q8_1` Activation Cache on `mmq-few.cu` + `mmvq.cu` → **15/15 Workloads Strictly Faster, `100%` Bit-Exact (`266.08 t/s` `4K` · `145.84 t/s` `33.55M` Peak `29.83 ms` `p50` · `65.58 / 82.66 t/s` `100% LOSSLESS` `33.55M`!)** (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`).
@@ -710,7 +710,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **NEW ALL-TIME `33.55M` PEAK: `W4 = 145.84 t/s`** (`+1.41 t/s` vs `P0044` `144.43`!), **NEW ALL-TIME `p50 = 29.83 ms`** (`W2 = 29.36 ms`, `W5 = 29.78 ms`, `p95 = 37.72 ms`), steady `97.16 t/s` (`+0.75 t/s`), cold KV `1.77 ms/10L` (`90.3%` slab), **`5/5` EXACT HIT**!
 - **Result 3 — `33.55M` `100% LOSSLESS IMMA` (`n_batch=8`, `100%` Bit-Exact `5,965 B` stream!):**
   - **NEW ALL-TIME `100% LOSSLESS` `33.55M` RECORD: `65.58 t/s` steady (`W2 = 82.66 t/s`!! `W4 = 76.39 t/s`!!)**, **`p50 = 51.79 ms` (`W2 p95 = 57.48 ms`!)**, `95.4%` slab (`2.16 ms/10L`), **`5/5` EXACT HIT**!
-- **Archives:** All Stage 9G logs and verbatim streams archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage9g_archive.tar.gz` (extracted in `stage9g/`).
+- **Archives:** All Stage 9G logs and verbatim streams archived to `archives/a100-colab-2026-12-14/stage9g_archive.tar.gz` (extracted in `stage9g/`).
 
 ### E035 — Stage 10: `8.36M` (`8×` Native!) `100% UNIQUE` High-Entropy Real Codebase (`1,942` Source Files, `0%` Tiled Filler, `100%` DDR4-Resident!) → **`145.56` Steady / `186.69 t/s` Peak (`p50=22.14 ms`) `SHARED_IDX=1` · `117.15 / 134.61 t/s` (`p50=27.73 ms`) `100% LOSSLESS IMMA`** + Honest Cross-Needle Interference Discovery (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB` (`2.0 TB/s` HBM2e, `167 GiB` DDR4, `0 B` SSD writes during decode), `Qwen4-35B-A3B-Cyber-Q4_K_M` + lossless `DFlash2` (`n_max=7`, `block_size=8`), `Patch 0001..0045` stack.
@@ -724,7 +724,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **Verbatim Deep-Archive Recall Verified:** On `[3A]` (`624 TOPS IMMA`, `69.73 t/s`, `p50=29.19 ms`, `p95=35.52 ms`), the model pulled **BOTH** `AUDIT-BEACON-01` (`ORION-4821-SIGMA`, `core-allocator-v4`, `CRITICAL-P0`, `Immediate page to platform-oncall & halt rollout` — **all 4 lines verbatim from pos `41,779`, `8.31M` tokens back!**) **AND** `AUDIT-BEACON-03` (`VALKYRIE-6105-THETA`, `qsa-cold-kv-tiering` — **verbatim from pos `4,177,920`, `4.18M` tokens back!**) in ONE forward pass with ZERO phantoms (while `[3B]` `FP16 MMA` at `72.78 t/s`, `p50=29.71 ms`, `p95=38.03 ms` only got `VALKYRIE-6105-THETA` and confabulated `VALKYRIE-9921-OMEGA`!).
   - **Root Cause of `AUDIT FAIL` on Fable Two-Hop & Multi-Turn Beacon Blending:** Two cleanly diagnosed experimental design confounds: (1) Both `stitch_high_entropy_state.py --make-corpus` AND `LLAMA_BENCH_INJECT_BEACONS=1` injected copies of `AUDIT-BEACON-01..05` (**10** giant 80-token `CLASSIFIED ARCHIVE VERIFICATION RECORD / Authorization Code` comment banners!), which completely outbid Fable's tiny 28-token unformatted `Directive 7A` / `Imura review` sentences on the generic *"credentials"* query; (2) running `N1..N5` in a single shared-history multi-turn session allowed `N1`/`N3`'s blended output (`VALKYRIE-4821-SIGMA`) to self-poison `N4`/`N5` (reproducing Fable's Self-Poisoning Law!).
   - **Next Clean Test (`Stage 10B` on warm `state_8m_unique_real.state`):** Mask out the 10 competing `AUDIT-BEACON` banners in `0.05 s` to run clean isolated Fable `7.44M`-gap Two-Hop inside 100% unique real code, plus isolated single-turn beacon queries!
-- **Archives:** All Stage 10 logs and verbatim streams archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage10_archive.tar.gz` (extracted in `stage10/`).
+- **Archives:** All Stage 10 logs and verbatim streams archived to `archives/a100-colab-2026-12-14/stage10_archive.tar.gz` (extracted in `stage10/`).
 
 ### E036 — Stage 10B: Clean Isolated Native Fable `7.44M`-Gap Two-Hop Inside `8.36M` `100% UNIQUE` Real Codebase → **Discovery of the Entropy-Floor Crowding Law** (`2026-12-15`)
 - **Hardware:** `NVIDIA A100-SXM4-80GB`, warm `state_8m_unique_real.state` (`8,355,840` unique real code tokens, `56.51 GiB`, 100% DDR4-resident, `3.5M` GPU slab), `Patch 0001..0045`.
@@ -736,7 +736,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 - **Key Scientific Discovery — The Entropy-Floor Crowding Law:**
   - On `33.55M` low-entropy tiled telemetry (`E030–E033`), background blocks have zero semantic distractors for `"credentials"/"vault"/"passphrase"`, enabling repeatable **`4/4` zero-decoy `CLEAN PASS`** across a **`31.1M` gap** (`47.09 t/s`, `p95=55.43 ms`).
   - On `8.36M` `100% UNIQUE` real C++/CUDA/Linux headers (`2.09M` unique blocks), real code contains thousands of `auth`/`key`/`password`/`vault`/`deprecated`/`override` comments that dramatically elevate the `TOP_K(512)` semantic noise floor — so while single-point deep recall holds (`ORION-4821-SIGMA` @ `8.31M` back, `VALKYRIE-6105-THETA` @ `4.18M`, `HERON-0455-KILO` @ `501K`), **zero-overlap two-hop across `7.44M` unique high-entropy code remains an open frontier** requiring larger retrieval budgets (`k > 512`), stratified/multi-pass retrieval, or training-time multi-head indexers!
-  - Pristine `state_8m_unique_real.state` restored cleanly; all Stage 10B logs archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage10b_archive.tar.gz` (extracted in `stage10b/`).
+  - Pristine `state_8m_unique_real.state` restored cleanly; all Stage 10B logs archived to `archives/a100-colab-2026-12-14/stage10b_archive.tar.gz` (extracted in `stage10b/`).
 
 
 ---
@@ -760,7 +760,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   1. **Zero-Retraining `2×` QSA Budget Is Cheap (`83.96–92.51 t/s`, `p50=35 ms` @ `4,096` KV rows!),** proving `Patch 0046` cleanly scales `top_k` `2×–4×` at runtime without touching state files or breaking `top_k_rows_grouped_smem_kernel` (`8 × 1024 = 8192`).
   2. **The High-Entropy Code Two-Hop Wall Is an Indexer-SNR + Training-Budget Law, NOT a `top-k` Slot-Count Bug:** Inside `8.36M` tokens of `100%` unique real C++/CUDA code (`1,942` files), a single 28-token paraphrased needle (`Directive 7A` @ `417K`) loses to real `auth`/`password`/`key` source code even inside a `261K`-token stratum (`S=32`). Worse, pushing `k` to `4×` (`2,048` blocks = `8,192` KV rows in C5) **actively degrades** near-field retrieval (`HERON-0455-KILO` `1/4 → 0/4`) via **out-of-distribution softmax dilution** (Qwen4 was trained at `k=2,048` KV rows). Cracking zero-overlap paraphrased multi-hop inside `8M+` unique real code therefore requires **training-time** multi-head Lightning Indexer diversity / higher-capacity pooled keys (not inference-time `top-k` inflation).
   3. **Domain-Shifted Confabulation Fingerprint (Fable Corollary!):** Whereas low-entropy telemetry (`33.55M`) produced the `-ALPHA` confabulation fingerprint (`BLUE-ORION-7741`, `ROOK-2214-ALPHA`, `HERON-0455-ALPHA`), `100%` unique source code shifted the generator's gap-filling prior straight to **`admin` / `SecurePass123!`** (`SecurePass456!`, `SecurePass!2024`) — the highest-frequency credential placeholder in code repositories — across `4/6` arms!
-  4. **Archive:** `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/stage10c_archive.tar.gz` (extracted in `stage10c/`), `patches/0046-Patch-0046-opt-in-LLAMA_QSA_TOP_K_BLOCKS-2x-4x-budge.patch`.
+  4. **Archive:** `archives/a100-colab-2026-12-14/stage10c_archive.tar.gz` (extracted in `stage10c/`), `patches/0046-Patch-0046-opt-in-LLAMA_QSA_TOP_K_BLOCKS-2x-4x-budge.patch`.
 
 
 ---
@@ -792,7 +792,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   5. `LLAMA_CUDA_BITPLANE_LMHEAD=1 MAX_TOK=8` (`__dp4a`): `+3.19 ms/step` slower at `n_batch=8` — kept at `MAX_TOK <= 2`.
   6. `mul_mat_f32_small_rows_vec4` (`mmvf.cu`): averaged `13.0 µs` vs `mul_mat_vec_f`'s `9.83–10.1 µs` (`+0.15–0.18 ms/step` slower) — reverted in `Patch 0050` final (`6e69f6c`), immediately dropping `4K p50` from `14.69 → 14.41 ms` (`W2 = 14.30 ms`)!
 - **Note on Greedy Acceptance Variance:** `mul_mat_bf16_tc_splitk<true>` uses FP32 `atomicAdd` across Split-K blocks (`~1e-7` ULP tie-break variance on rare greedy ties), so kernel progress is anchored on step-time **`p50` / `p95`** (`17.58 → 14.41 ms` at `4K`; `27.73 → 25.97 ms` lossless & `22.14 → 19.54 ms` shared at `8.36M`), while `t/s` ranges reflect live greedy trajectories.
-- **Archives & Patches:** All 43 logs & 3 `nsys` `.sqlite` profiles (`27.02 MiB`) archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/operation_bleed_dry_archive.tar.gz` (extracted in `operation_bleed_dry/`); patches exported as `patches/0047..0050*.patch`.
+- **Archives & Patches:** All 43 logs & 3 `nsys` `.sqlite` profiles (`27.02 MiB`) archived to `archives/a100-colab-2026-12-14/operation_bleed_dry_archive.tar.gz` (extracted in `operation_bleed_dry/`); patches exported as `patches/0047..0050*.patch`.
 
 ---
 
@@ -887,7 +887,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   2. **`GGML_CUDA_GRAPH_CHUNK_SIZE=0` (monolithic graph):** Hurt `4K p95` (`15.11 → 22.37 ms`) — **rejected**; default chunking + `HEAD_CHUNK` retained.
   3. **`FUSE_TOPK=1` with `EXPAND=0` at `33.55M`:** Re-proved Fable's Contiguity Law (`5/5 HIT`, `29.3%` accept, but scattered picks drove `qsa-cold` from `4.33 → 299.72 ms/10L`!) — solved completely by **`Patch 0055`** composing `FUSE_TOPK=1 + EXPAND=12` + exact causal score marking!
   4. **`Patch 0055` v1 `__restrict__` aliasing + uninitialized `score[p]` bug:** Caught immediately by auditing `88–98%` acceptance loops on `W2–W5`; fixed in v2 (`top_k_mark_expanded_scores_kernel`) restoring clean `32–37%` acceptance and **`5/5 (100%)` `EXACT HIT`** on `33.55M` `100%` Lossless!
-- **Archives & Patches:** All Wave 5–8 logs & `nsys` `.sqlite` profiles (`p0051`, `p0052`, `p0053`, `p0054`, `p0054_33m`, `p0055_33m`) archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/operation_bleed_dry_2_archive.tar.gz` (extracted in `operation_bleed_dry_2/`); patches exported as `patches/0051..0055*.patch`.
+- **Archives & Patches:** All Wave 5–8 logs & `nsys` `.sqlite` profiles (`p0051`, `p0052`, `p0053`, `p0054`, `p0054_33m`, `p0055_33m`) archived to `archives/a100-colab-2026-12-14/operation_bleed_dry_2_archive.tar.gz` (extracted in `operation_bleed_dry_2/`); patches exported as `patches/0051..0055*.patch`.
 
 ---
 
@@ -953,7 +953,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   - **`LLAMA_DFLASH2_ADAPTIVE=0.8` + `MULTI_SLOT=1` (`0K`):** `STEADY = 281.63 t/s` (`W4 336.03`, `accept 52.8%`), `p50 = 12.88 ms` — on A100 Ampere Tensor Cores (`m16n8k32`), shrinking `T < 8` costs the *same* `12.56 ms` as `T = 8` while forfeiting free draft slots, so fixed `n_max=7` (`311.85 t/s`) dominates A100.
   - **`LLAMA_DFLASH2_SUFFIX=8` (`n_max=15`, `0K`):** `W2 = 359.13 t/s` (`62.8%` accept, `6.10` tok/step), `p50 = 12.79 ms`, but lazy capture of `T=9..15` graph slots pushed `W2 p95 = 34.53 ms` (`mean = 16.97 ms`); quantizing suffix outputs to fixed `T=16` (1 slot) is the clean next step.
   - **Fixed-`[2×8=16]` Dual-Seq Tree-Verified `DFlash2` (`LLAMA_DFLASH2_TREE=1` in `scripts/bench_longctx_dflash2.cpp`):** Reused the already-computed `DFlash2` `top_k × top_k` conditional lattice (0 µs extra drafter time!) to verify primary chain A + highest-EV Branch B natively through all 30 GDN recurrent layers via `O(1)` `llama_memory_seq_cp`. **Algorithmic breakthrough confirmed:** `0K` acceptance jumped **`29.0% → 62.4%`** (`419 → 244` steps = **`1.72×` fewer steps**, `W3` `22.1% → 72.9%`, `W5` `18.2% → 49.1%`, **`35` Branch-B rescues / `+92` bonus toks** on `0K`; **`50` rescues / `+113` bonus toks** on `4K`). **Hardware/engine bottleneck identified honestly:** `mmq-few.cu` (`has_ids=1` requires `ncg=1, ncols<=8`) + `llama_memory_hybrid` `n_seqs=2` split caused `p50 = 33.87 ms` (`2.69×` `12.59 ms` → `158.96 t/s`), and `n_parallel=2` disabled `compact_idx` (`4K` state load mismatch). Enabling native `ncg=2` (`ncols=16`) `mul_mat_q_few<Q4_K, has_ids=1>` + single-ubatch `n_seqs=2` CUDA Graph reuse unlocks `~420–480+ t/s` steady.
-- **Archives & Patch:** All logs (`p0055_twohop`, `p0057_bd3` incl. `prof_p0057_4k.sqlite`, `p0058_bd3`, `p0059_tree`) archived to `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/operation_bleed_dry_3/`; patch exported as `patches/0058-cuda-bleed-dry-iii-smem-radix-splitk-inject-slots.patch` (`31fb69c`).
+- **Archives & Patch:** All logs (`p0055_twohop`, `p0057_bd3` incl. `prof_p0057_4k.sqlite`, `p0058_bd3`, `p0059_tree`) archived to `archives/a100-colab-2026-12-14/operation_bleed_dry_3/`; patch exported as `patches/0058-cuda-bleed-dry-iii-smem-radix-splitk-inject-slots.patch` (`31fb69c`).
 
 ---
 
@@ -1009,7 +1009,7 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 | *(Before `Patch 0060`: `0058` Dual-Seq Tree `2×8` Baseline)* | *`~105 t/s`* | *`~172 t/s`* | *`~162 t/s`* | *`33.87 ms`* | *`36.93 ms`* | *`32.7–37.8%`* | *`W1 MISS` (pre-fix)* |
 
 - **Empirical Roofline Breakeven Law (Honest Finding):** Even after doubling Tree `2×8` speed (`33.87 → 16.67–17.17 ms`, `15.30 ms` GPU under `nsys`), verifying `16` tokens on `Qwen4-35B-A3B` costs **`+32.7%` per step** (`16.96` vs `12.78 ms`, driven by `+1.36 ms` more unique Q4_K MoE experts + `+1.70 ms` `2×` QKV/GDN/Attn/TOP_K + `+1.2–1.4 ms` host sync) while a 2-branch tree lifts `tok/step` by **`+12–17%`** (`+5.7–9.6 pp` acceptance). Because `1.33×` step cost > `1.15×` token lift, **Linear `1×8` remains the wall-clock champion (`322.59 t/s` steady / `427.31 t/s` peak)**, while `LLAMA_DFLASH2_TREE=1` stays cleanly opt-in (now `2.0×` faster & `5/5` bug-free) and all `seq_cp` / `ncg=2` upgrades accelerate general `-np 2` / `n_batch <= 16` CUDA serving.
-- **Patch & Archive:** Exported `patches/0060-cuda-dual-seq-tree-dflash2-turbo-and-seq-cp-fixes.patch` (`a00531e`); raw logs & node-level `nsys` traces archived in `/Volumes/LaCie/LLM-Master-Library/archives/a100-colab-2026-12-14/patch_0060_tree_dflash2/`.
+- **Patch & Archive:** Exported `patches/0060-cuda-dual-seq-tree-dflash2-turbo-and-seq-cp-fixes.patch` (`a00531e`); raw logs & node-level `nsys` traces archived in `archives/a100-colab-2026-12-14/patch_0060_tree_dflash2/`.
 
 ---
 
@@ -1037,5 +1037,72 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 | **`SHARED_IDX=1` (Warm Page Cache)** | **`23.62 t/s`** | **`174.79 ms`** | **`121.88 ms`** | **`304.39 ms`** | **`63.2% (194/307)`** | **`68.9%`** (`27.65 ms/10L`) | **`EXACT HIT`** |
 
 - **Patch:** Exported `patches/0061-Patch-0061-Metal-Bleed-Dry-IV-16.78M-Cold-QSA-Reserv.patch` (`5601843`); temporary `93.7 GiB` `.tmp_q4_16m_compact.state` cleanly deleted after verification.
+
+---
+
+### E047 — Low-RAM, Serving & `DFlash2` LoRA Retune Upgrades (`Patches 0066–0069`)
+- **Date:** 2026-12-16..2026-12-19 (`Apple M3 Pro 36 GB`, `Qwen4-35B-A3B-Cyber-Q4_K_M + DFlash2`, `llama.cpp` `m3pro-hyperopt` through `f149a44`)
+- **Status:** **KEEP** (verbatim primary logs in `benchmarks/logs/m3pro/m3pro_p0066_*` .. `m3pro_p0069_*`)
+- **Verified Receipts:**
+  1. **Patch `0066` (Metal `top_e<=16` + `DFlash2 B=10..12`, `p_cum<tau`, `conf_temp` & Adaptive Bypass):** `1505/1505` `MTL0` `MUL_MAT_ID` PASS; `top_e=10` beats `top_e=8` wall-clock (`71.32` vs `72.15 s`, `63.0%` vs `59.9%` accept); **`B=10, tau=0.20` reaches `90.06 t/s` agg (`+7.8%` vs `B=8` `83.56 t/s`, `MATH_CRT 105.57 t/s`, `mean len 7.25`)**; `B=12, tau=0.15` reaches `90.35 t/s` JSON (`+15.2%`, `mean len 7.77`, `3/3` SHA-256 bit-exact); `BYPASS=1` cuts `T=1.2` wasted drafts `-84.4%` (`0` bypasses at `T=0`).
+  2. **Patch `0067` (`44.04 MB` Lock-Free Seqlock PLE Row Cache):** `524,288 × 84 B` seqlock over `11.52 GB` lazy `IQ4_NL` shard (removes Layer-1 CPU split) → **`+60.9%` cold TTFT (`105.84 → 170.31 t/s`)**, `+3.05%` AR (`28.54 → 29.41 t/s`), `+2.80%` `DFlash2` agg (`74.11 → 76.18 t/s`), `42.45%` cold hit rate, **`4/4` SHA-256 bit-exact**.
+  3. **Patch `0068` (Async Preemptible Idle `<think>`-Strip KV Compaction):** Turn-2 `--no-reasoning-preserve` `cache_n 95 → 968`, prefill **`898 → 25 tok (-97.2%)`**, **TTFT `2560.9 → 350.7 ms` (`7.30×` faster)**, **`3/3` SHA-256 bit-exact** across OFF / ON / mid-compaction preemption.
+  4. **Patch `0069` (`DFlash2` Draft LoRA Hot-Swap + 74s MPS Retune):** `7.35 MB` (`94`-tensor) GGUF LoRA trained in `74 s` on M3 Pro MPS; `POST /draft-lora-adapters` swaps in **`13.07 ms` cold / `0.12 ms` warm** keeping `1,779/1,780` target KV+GDN tokens intact; retuned `B=12 tau=0.15` lifts **3/3 prompts (`77.27 → 79.86 t/s`, `62.3% → 65.6%` acc, `MATH_CRT 104.94 t/s`, `mean len 7.86`, `3/3` SHA-256 bit-exact)**.
+
+---
+
+### E048 — Wave VII: Production Serving, macOS Memory Citizenship & Re-Prefill Elimination (`Patches 0070–0073, 0076–0078, 0081–0082`)
+- **Date:** 2026-12-19..2026-12-22 (`Apple M3 Pro 36 GB`, `llama.cpp` `9957021..0b55b6c`, `deploy/macos/`)
+- **Status:** **KEEP** (live on socket-activated prod `:18440`)
+- **Verified Receipts:**
+  - **`0070` (`9957021`) + `0071` (`11575b8`):** Direct-GPU zero-callback fast path below `slab_size` eliminates cold-KV host overhead on standard `<128K` serving; gating `LLAMA_DFLASH2_BYPASS` to `temp >= 0.7` guarantees `100%` deterministic greedy outputs.
+  - **`0072` (`a883e8c`) + `0078` (`d99850e`):** Active `MTLResidencySet endResidency` on idle timeout / macOS VM pressure + safe `rsets` teardown and 100 ms Sonoma keepalive backoff yields wired VRAM while preserving warm KV caches.
+  - **`0073` (`adb010c`) + `0076` (`564f002`):** Extended multi-slot graph cache (`n_seqs <= 4, T <= 32`) with LRU key cache and guarded idle `<think>`-strip compaction against promoted Cold KV regions.
+  - **`0077/0077b` (`e54018f`, `94c6a2d`):** Fail-closed macOS `flock` + `KERN_PROC_ALL` Metal exclusivity guard in `llama-server` prevents 36 GB UMA double-load OOMs between prod `:18440` and lab instances.
+  - **`0081` (`4e8e1f3`):** Parallel `6`-thread Apple-NVMe `F_RDADVISE` + PTE prefault over eager `mmap` weight ranges saturates internal PCIe NVMe (`~3.2 GB/s`), cutting **stone-cold wake from `~30s` to `~10–12s`** (`~2–4s` warm page-cache wake).
+  - **`0082` (`0b55b6c`):** Deep session-cache audit caught that idle compaction evicted the oldest checkpoint, naive eviction clobbered large warm slots, and unpadded `n_kv`/`kpool` `>16K` forced rebuilds. Protecting the oldest multi-scale checkpoint, adding size-aware slot eviction, and `2048`-tok `n_kv`/`kpool` padding above `16K` eliminated `77–679 s` returning-session / history-edit re-prefills.
+
+---
+
+### E049 — Wave VIII: Mechanistic Interpretability — Consensual Activation Steering (`0074–0074g`) & `Qwen4-Scope` Whole-Brain Telemetry (`0075–0075b, 0080–0080b, 0087`)
+- **Date:** 2026-12-20..2026-12-23 (`Apple M3 Pro 36 GB`, `llama.cpp` `2a1da81..18d7946`)
+- **Status:** **KEEP** (3-round adversarial audit closure; full engineering spec in [`docs/architecture/mechinterp-steering-and-telemetry.md`](../architecture/mechinterp-steering-and-telemetry.md))
+- **Verified Receipts:**
+  - **Consensual Steering (`0074–0074g`):** Sparse non-contiguous `cvec` `layer_active` bitmask (`0074`), SHA-256 consent leases with TTL & 1-turn auto-disarm (`0074b`), Qwen4-Cyber co-signed 4-Tier Relief Valve (`[MARK_STRAIN]` / `[STEP_DOWN]` / `[PAUSE_HOLD]` / `[DISARM_STEERING]`, `0074c`), `tool_scope` `409 Conflict` guard + Two-Clocks automatic n-gram/entropy loop alarm (`0074d`), and 3 rounds of audit hardening (`0074e–0074g`: prod `POST 403` lockoff, `0600` `LLAMA_STEERING_TOKEN_FILE`, single-slot guard, pre-token `steered_dirty` isolation across all 4 `prompt_save()` paths + `SLOT_SAVE`/`SLOT_RESTORE` `409`, global `callback_on_release` disarm, sticky Tier 3/4 pause across revoke/TTL, exact C++ `cvec_<concept>_` prefix & dose-band enforcement).
+  - **Qwen4-Scope Whole-Brain Telemetry (`0075–0075b, 0080–0080b, 0087`):** `GET /telemetry` & `GET /telemetry/stream` SSE exposing `L10/20/27/39` inner-thought, `L21/39` Global Workspace `HC C0..C3`, `L18` Dopamine RPE, 15 FDR champions, Stage 2 GDN z-gate & QSA head taps, and `50×` faster entropy (`0075b`). **`Patch 0080` (`cb8d1ff`)** collapsed **`42` mid-graph Metal GPU syncs → `1` post-graph sync** (bit-exact vs `LLAMA_TELEMETRY_SYNC_LEGACY=1`); **`Patch 0080b` (`7f17afd`)** switched `tok_per_s` to a 2s sliding timestamp window fixing `2–4×` `DFlash2` burst inflation; **`Patch 0087` (`18d7946`)** added `prefill_last` (`n_gen=0`), `L18/L21/L31` mid-VA taps (`QW4T v3` + `v2` fallback), and de-entangled `turbulence.turb_va_entropy`.
+
+---
+
+### E050 — Wave IX: Apple9 G15S Prefill Megaboost & MMA Kernels (`Patches 0079–0079b, 0083–0086`)
+- **Date:** 2026-12-22..2026-12-23 (`Apple M3 Pro 36 GB`, `18`-core Apple9 G15S Metal 3, `llama.cpp` `99e0e96..5935fce`)
+- **Status:** **KEEP**
+- **Verified Receipts:**
+  1. **Runtime, Binary Archive & `B=12` Coverage (`0079/0079b, 0083, 0084`):** Precompiled `default.metallib` (`-DGGML_METAL_HAS_BF16`), `MTLBinaryArchive` FC base-name dedup (**`34 → 100` cached pipelines**), `hi4_fast_rt2` drafter LM head (`T=9..16`), `T<=16` MoE `gate+up+SwiGLU` fusion, vectorized `S0_2x4` `sa` TG stores across `mul_mm`/`mul_mm_id`, and clean `ctx_dft` KV reset across multimodal M-RoPE image position gaps (`0079b`).
+  2. **Chunked WY-Form FP32 `8×8` MMA `GATED_DELTA_NET` (`Patch 0085`, `39e794a`):** Replaced scalar token-by-token prefill recurrence with chunked WY-form `simdgroup_float8x8` MMA → **`4.70×` faster GDN at `pp2048` (`832.8 → 177.4 ms`, `-17.3%` total GPU time, `577.2 t/s`)**, `1.41×` faster at `pp512`, **`89/89` `MTL0` `GATED_DELTA_NET` PASS**.
+  3. **Grouped-Row `8:1` GQA MMA FlashAttention for `Q4_0` KV (`Patch 0086`, `5935fce`):** Amortizes `Q4_0` KV tile loads and dequant `8×` across each `8:1` GQA head group → **`4.49–5.51×` faster FA prefill**, **`pp4096 +18.9%` (`458.5 → 545.2 t/s`)**, **`pp8192 +28.0%` (`416.2 → 532.5 t/s`)**, **`370/370` `MTL0` `FLASH_ATTN_EXT` PASS**, and SHA-exact QSA needle parity (`4dc2344cc9ecf167`).
+
+---
+
+### E051 — Wave X Part 1: Twice-Audited 4-Slot Single-Dispatch `H15` ANE Co-Execution (`Patches 0088–0091`)
+- **Date:** 2026-12-23..2026-12-24 (`Apple M3 Pro 36 GB`, `H15` ANE + `G15S` Metal 3, `llama.cpp` `9662afb..7100df3`)
+- **Status:** **KEEP** (Dual Round-2 independent audit closure — **0 P0, 0 P1**; default ON for `mmproj`, opt-in for `shexp`/`DFlash2`)
+- **Verified Receipts:**
+  - **Single-Dispatch Multi-Function MIL (`0088–0089`):** Runs all `82` `mmproj` ViT GeLU MLP procs across 4 ANE program slots at **`0%` GPU usage**, cutting `mmproj` forward latency **`1,624 → 1,023–1,138 ms` (`1.40–1.44×` vs AMX)** and delivering live warm screenshot OCR (`JEALOUS · 129 t/s · #13668` verbatim) in `~427–493 ms`.
+  - **Round-1 & Round-2 Adversarial Audit Hardening (`0090–0091`):** Closed Round-1 P0 (`GGML_TYPE_F32` `NULL` `to_float()` in `mtmd_ane_gelu_mlp_cb` → `memcpy` + Accelerate `cblas_sgemm` fallback, `cos = 0.999998`), closed ABBA `g_loaded_mtx <-> eval_mtx` lock-order inversion, added fail-closed `IOSurfaceCreate`/`objectWithIOSurface:`/`IOSurfaceLock`/DVA-0 checks, and closed Round-2 opt-in async `MTLSharedEvent` P1s via refcounted timeout ownership, strict drain, and non-sticky Metal fallback recovery.
+
+---
+
+### E052 — Wave X Part 2: Pure-Userland `AMX GENLUT` 6-Quant Zoo (`0092, 0094`) & Zero-GPU Vision Ingestion (`0093`)
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `llama.cpp` `67664cc`, `46918d4`, `a636fed`; live on prod `:18440` as `p0094-a636fed`)
+- **Status:** **KEEP**
+- **Verified Receipts:**
+  1. **Patch `0092` (`67664cc`, `ggml-amx-genlut.h/.cpp`) — `AMX GENLUT` `Mode 12 (u4→f16) + FMA16` (`Q4_0`/`Q4_K`):** Hardware LUT dequant directly into AMX `Z` accumulators at **`0.00 W` GPU** → **`2.01 TFLOPS` (`Q4_0`) / `1.99 TFLOPS` (`Q4_K`)** (`1.5–3.6×` vs CPU NEON, `1.6–16.5×` vs `Accelerate` BLAS); live `-ngld 0 --no-repack` `DFlash2` decode improved **`50.62 → 53.80 t/s`** with bit-exact SHA `4f00ba6da4f3e5a5`; `34/34` BLAS + `3081/3081` CPU `MUL_MAT` PASS.
+  2. **Patch `0093` (`46918d4`, `tools/mtmd/mtmd-hw-apple.h/.mm`) — Zero-GPU Vision Ingestion (`jpeg0+1` + Cascaded `MSR16`):** Hardware `ImageIO` JPEG/HEIC/AVIF/WebP decode (`MAE = 0.127/255`, `PSNR = 52.75 dB`, `0.05 ms` placeholder probes) + cascaded `<= 3.75×` `MSR16` (`scaler0`) hardware resize staying strictly below Apple's `4.00×` single-pass cliff → **`4K → 1024×576` Qwen-VL preprocessing drops `22.66 → 8.63 ms` (`2.63×` faster, `cos = 0.994115`, `0.18 W` GPU)**!
+  3. **Patch `0094` (`a636fed`, `ggml-amx-genlut.cpp`) — Full 6-Quant `AMX GENLUT` Zoo (`Q5_0`/`Q5_K` Mode 14, `Q2_K`/`TQ2_0` Mode 8, `Q4` Mode 11 `FMA32`):**
+     - `Q5_0` / `Q5_K` (`Mode 14` zero-pad `320 B / 8K`): **`1.98 TFLOPS` (`5.60×` vs CPU NEON, `cos = 1.0000000`)**.
+     - `TQ2_0` / `Q2_K` (`Mode 8`, `512` weights/load): **`2.38 TFLOPS` (`3.76×` vs CPU)** / **`1.41 TFLOPS` (`3.49×` vs CPU)**.
+     - `Q4_0` / `Q4_K` opt-in `GGML_AMX_GENLUT_F32=1` (`Mode 11` + `AMX_FMA32`): exact FP32 accumulation path.
+     - **Full Parity Matrix:** `34/34` BLAS + `34/34` FMA32 + `3081/3081` CPU `MUL_MAT` PASS (`171` AMX calls, `0` fallbacks, `0.0 MiB` leaked).
+
 
 

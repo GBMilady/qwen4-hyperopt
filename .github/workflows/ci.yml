@@ -149,7 +149,11 @@ jobs:
 
       - name: Verify & Apply Patch 0064 cleanly
         run: |
-          if git -C llama.cpp apply --reverse --check "$(pwd)/qwen4-hyperopt/patches/0064-darksnail-morse-mad-shield-perhead-li-cvsa-telemetry.patch" 2>/dev/null; then
+          if grep -q "GGML_TOP_K_MORSE_SHIELD" llama.cpp/ggml/src/ggml-cpu/ops.cpp && \
+             grep -q "GGML_TOP_K_CVSA_STATS" llama.cpp/ggml/src/ggml-cpu/ops.cpp; then
+            echo "Patch 0064 (Morse-MAD + CVSA) is already integrated on llama.cpp HEAD; verifying PR receipts without re-applying."
+            python3 qwen4-hyperopt/scripts/verify_pr_receipts.py --repo-root qwen4-hyperopt
+          elif git -C llama.cpp apply --reverse --check "$(pwd)/qwen4-hyperopt/patches/0064-darksnail-morse-mad-shield-perhead-li-cvsa-telemetry.patch" 2>/dev/null; then
             echo "Patch 0064 is already applied on llama.cpp HEAD; verifying PR receipts without re-applying."
             python3 qwen4-hyperopt/scripts/verify_pr_receipts.py --repo-root qwen4-hyperopt
           else
@@ -186,6 +190,7 @@ jobs:
         run: |
           ./build-cpu/bin/test-backend-ops test -b CPU -o TOP_K
           ./build-cpu/bin/test-backend-ops test -b CPU -o LIGHTNING_INDEXER
+          ./build-cpu/bin/test-backend-ops test -b CPU -o MUL_MAT -p 'type_a=(q4_0|q4_K|q5_0|q5_K|q2_K|tq2_0),n=16'
 
       - name: Run CPU test-backend-ops (Opt-In Morse-MAD Shield + CVSA Telemetry + Per-Head LI)
         working-directory: llama.cpp

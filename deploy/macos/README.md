@@ -1,15 +1,26 @@
 # macOS Production Deployment (`qwen4-engine`)
 
-Self-contained, R&D-isolated, **`launchd` socket-activated** macOS installation for `Qwen4-35B-A3B-Cyber` + `DFlash2` (`1M Q8_0` context, Patch `0072` Metal residency yield).
+Self-contained, R&D-isolated, **`launchd` socket-activated** macOS installation for `Qwen4-35B-A3B-Cyber` + `DFlash2` (`B=12`, `TAU=0.22`) running through **Patch `0094`** (`p0094-a636fed`): 5-engine Apple Silicon co-execution (`G15S` Metal GPU + `H15` ANE `mmproj` + `AMX GENLUT` 6-quant Zoo + `jpeg0+1`/`MSR16` zero-GPU vision), parallel PCIe NVMe `mmap` prefaulting, and `MTLResidencySet` wired-VRAM release.
 
 ## Architecture
 
 - **0 processes at boot / while idle:** `~/Library/LaunchAgents/com.qwen4.engine.plist` uses `RunAtLoad=false`, `KeepAlive=false`, and `Sockets` on `127.0.0.1:18440` (kernel holds the port).
 - **On-demand activation (`qwen4-proxy`):** First inference request (OpenCode, `curl`, or any agent) triggers `launchd` -> spawns `qwen4-proxy` -> starts `llama-server` (`qwen4-serve`) on internal loopback `127.0.0.1:18441` -> splices raw HTTP/SSE transparently. Passive `GET /health` and `GET /v1/models` reply immediately without waking the 31 GB model.
-- **Memory citizenship:**
-  - After `20s` idle (or immediately on macOS VM pressure), Patch `0072` releases Metal `MTLResidencySet` wired pages while keeping the `1M` KV cache warm.
-  - After `IDLE_SHUTDOWN_S=1800` (`30 min`) idle, `qwen4-proxy` cleanly `SIGTERM`s `llama-server` back to `0 B` RAM/GPU, then exits after `60s` so `launchd` re-arms `:18440` (`0` processes).
-- **R&D isolation:**
+- **Fast PCIe NVMe Wake & Zero Re-Prefill (`Patches 0078, 0079, 0081–0084`):**
+  - Keeping `models/`, `cold/` (Tier-C QSA 16-shard `F_NOCACHE` storage), and `state/` (`.state` session caches) on internal Apple PCIe NVMe alongside `LLAMA_MMAP_PREFAULT_THREADS=6` (`F_RDADVISE` + parallel PTE prefault) cuts **stone-cold wake from `~30s` to `~10–12s`** (`~2–4s` warm page-cache wake) and accelerates `>128K` random 4K QSA reads `5–10×` vs USB enclosures.
+  - Precompiled `default.metallib` (`-DGGML_METAL_HAS_BF16`) + persistent `MTLBinaryArchive` (`100` deduped FC Metal pipelines at `run/qwen4_g15s.binarchive`) eliminate cold shader-compile spikes.
+  - Multi-scale checkpoint protection, size-aware slot eviction, and `2048`-token `n_kv`/`kpool` padding `>16K` eliminate `77–679 s` returning-session and history-edit re-prefills.
+- **5-Engine Apple Silicon Co-Execution (`Patches 0085–0094`):**
+  - **GPU (`G15S` Metal 3):** Chunked WY-Form MMA `GATED_DELTA_NET` (`4.70×` @ `pp2048`) + Grouped-Row `8:1` GQA MMA FlashAttention (`+28.0%` @ `pp8192`) + Exact Bit-Plane LM Head + `DFlash2 B=12`.
+  - **ANE (`H15`):** Default-on 4-slot single-dispatch multi-function MIL `mmproj` (`ANE_MMPROJ=1`, `1.40–1.44×` vs AMX, `0%` GPU; `ANE_SHEXP=0` & `ANE_DFLASH2=0` remain opt-in).
+  - **AMX (`GENLUT` Zoo):** Default-on pure-userland `Q4_0`/`Q4_K`/`Q5_0`/`Q5_K`/`Q2_K`/`TQ2_0` engine (`0.00 W` GPU, up to `2.38 TFLOPS`).
+  - **Media / Scaler (`jpeg0+1` + `MSR16`):** Default-on Zero-GPU ImageIO decode + cascaded `<=3.75×` hardware vision resize (`2.63×` faster 4K VLM preprocess at `0.18 W` GPU).
+- **Memory Citizenship, Exclusivity & Defense-in-Depth (`Patches 0072, 0074e–g, 0077/0077b`):**
+  - **Metal GPU Exclusivity Guard (`Patch 0077/0077b`):** Both `qwen4-serve` (`ps -Ao pid=,ucomm=`) and `llama-server` (`flock` + `KERN_PROC_ALL` before `load_model()`) fail closed if another `llama-server` already owns the 36 GB UMA GPU (override with `LLAMA_ALLOW_CONCURRENT=1` on high-RAM hosts).
+  - **Residency Yield (`Patch 0072`):** After `RSET_KEEPALIVE_S` idle (default `600s` in `qwen4-serve`, tunable in `config.env`) or immediately on macOS VM pressure, Metal calls `MTLResidencySet endResidency` to yield wired VRAM while keeping the KV cache warm.
+  - **Idle Shutdown:** After `IDLE_SHUTDOWN_S=1800` (`30 min`) idle, `qwen4-proxy` cleanly `SIGTERM`s `llama-server` back to `0 B` RAM/GPU, then exits after `60s` so `launchd` re-arms `:18440` (`0` processes).
+  - **Steering Lockoff (`Patches 0074e–0074g`):** `qwen4-serve` explicitly `unset`s all `LLAMA_STEERING_*` mutation env vars so production `POST /steering-vector` is always fail-closed (`HTTP 403`), while read-only `Qwen4-Scope` telemetry (`GET /telemetry(/stream)`, `1`-sync deferred readback) stays available.
+- **R&D Isolation:**
   - Versioned binaries & `.dylib`s live in `~/.local/share/qwen4-engine/releases/<tag>/{bin,lib}` (`~30 MB`) with all build RPATHs rewritten to `@loader_path/../lib` and `@loader_path`.
   - GGUFs are isolated via APFS copy-on-write clones (`cp -c`, `0 B` extra disk on the same APFS volume) linked at `~/.local/share/qwen4-engine/models`.
 
