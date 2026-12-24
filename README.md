@@ -4,13 +4,13 @@
 
 # Qwen4 Hyperopt — Extreme-Context & Roofline-Saturated `llama.cpp` Fork
 
-> **94 patch milestones (`103` exported `.patch` files over upstream `llama.cpp` `03ab4fa`) · Lean 4 formal exactness suite (`0 sorry`, 96 declarations, CI green) · Zero further weight quantization · Zero SSD wear · Verbatim primary logs in [`benchmarks/logs/`](benchmarks/logs/)**
+> **97 patch milestones (`107` exported `.patch` files + 1-step reconciled rollup over upstream `llama.cpp` `9c6a37d`, `+524` upstream commits) · Lean 4 formal exactness suite (`0 sorry`, 96 declarations, CI green) · Zero further weight quantization · Zero SSD wear · Verbatim primary logs in [`benchmarks/logs/`](benchmarks/logs/)**
 >
 > **Single `NVIDIA A100-SXM4-80GB` (2020):** `427.31 t/s` peak (`322.59 t/s` steady) @ `0K` · `283.84 t/s` peak @ `8.36M` `100% UNIQUE` real code · **`208.32 t/s` peak Shared / `110.29 t/s` peak `100%` Lossless at `33,551,947` tokens (`32×` native 1M context!)** · **`82.85 t/s` `31.1M`-gap Two-Hop Contradiction `CLEAN PASS`**
 >
 > **Apple M3 Pro Laptop (`36 GB` Unified · `150 GB/s`):** `90.06` / `105.57 t/s` `0K` (`B=10/12`, `3.5×+` stock) · `80.68 t/s` `-np 4` · `48.31 t/s` (`82.72` peak) @ `1M` · `21.32` / `26.75 t/s` @ `8.39M` (`8×`) · **WORLD-FIRST LIVE `16,777,249` TOKENS (`16×` NATIVE!!): `12.55 t/s` Lossless / `16.67–23.62 t/s` Shared (`EXACT HIT`, `0 B` SSD wear!)** · **5-Engine Apple Silicon Co-Execution (`G15S` GPU + `H15` ANE + `AMX GENLUT` Zoo + `jpeg0+1` + `MSR16`)**
 
-This repository is the inference R&D workspace, reproducible patch overlay ([`patches/`](patches/)), primary verbatim A100 & M3 Pro log archive ([`benchmarks/logs/`](benchmarks/logs/)), cross-platform kernel & mechinterp playbooks ([`docs/architecture/`](docs/architecture/)), macOS production deployment kit ([`deploy/macos/`](deploy/macos/)), benchmarking/splicing suite ([`scripts/`](scripts/)), and quantitative keep/reject ledger ([`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md), `E001–E052`) for our **[`GBMilady/llama.cpp` (`m3pro-hyperopt`)](https://github.com/GBMilady/llama.cpp/tree/m3pro-hyperopt)** fork of `llama.cpp`, anchored on **`Qwen4-35B-A3B-Cyber-Q4_K_M` (`qwen4exp`) + lossless `DFlash2` speculative decoding**.
+This repository is the inference R&D workspace, reproducible patch overlay ([`patches/`](patches/)), primary verbatim A100 & M3 Pro log archive ([`benchmarks/logs/`](benchmarks/logs/)), cross-platform kernel & mechinterp playbooks ([`docs/architecture/`](docs/architecture/)), macOS production deployment kit ([`deploy/macos/`](deploy/macos/)), benchmarking/splicing suite ([`scripts/`](scripts/)), and quantitative keep/reject ledger ([`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md), `E001–E053`) for our **[`GBMilady/llama.cpp` (`m3pro-hyperopt`)](https://github.com/GBMilady/llama.cpp/tree/m3pro-hyperopt)** fork of `llama.cpp`, anchored on **`Qwen4-35B-A3B-Cyber-Q4_K_M` (`qwen4exp`) + lossless `DFlash2` speculative decoding**.
 
 ---
 
@@ -35,7 +35,7 @@ This repository is the inference R&D workspace, reproducible patch overlay ([`pa
 1. **Roofline-First Discipline:** Every optimization starts with an exact GGUF byte-level audit ([`scripts/inspect_gguf.py`](scripts/inspect_gguf.py)) and hardware profiler receipts (`nsys --cuda-graph-trace=node` on CUDA; `GGML_METAL_PROFILE=1` hardware `GPUStartTime/GPUEndTime` on Apple Silicon).
 2. **Zero Further Quantization:** Target weights (`Q4_K_M` MoE / `Q8_0` dense / `BF16` HC) and greedy output distributions stay intact. Every kernel change must pass `test-backend-ops` (`CUDA0` / `MTL0`) and greedy output parity.
 3. **Brutal Honesty Over Cherry-Picking:** Every negative result, revert, tail latency (`p95`/`p99`), and cognitive failure mode is logged verbatim in [`docs/experiments/EXPERIMENTS.md`](docs/experiments/EXPERIMENTS.md).
-4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`03ab4fa`) stays clean; all `94` patch milestones (`103` exported `.patch` files) replay cleanly via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA), backed by a `0 sorry` Lean 4 proof suite ([`formalization/HyperoptExactness.lean`](formalization/HyperoptExactness.lean)) verified in GitHub Actions CI. Verbatim primary A100 & M3 Pro logs backing `Patches 0027–0094` are committed directly under [`benchmarks/logs/`](benchmarks/logs/).
+4. **Clean Upstream Overlay:** Upstream `llama.cpp` (`9c6a37d`, `+524` commits caught up cleanly) stays clean; all `97` patch milestones (`107` exported `.patch` files + single 1-step reconciled rollup [`patches/rollup/qwen4-hyperopt-over-9c6a37dab.patch`](patches/rollup/qwen4-hyperopt-over-9c6a37dab.patch)) replay cleanly via [`scripts/apply_patches.sh`](scripts/apply_patches.sh) (macOS) or [`scripts/colab_a100_setup.sh`](scripts/colab_a100_setup.sh) (Linux/CUDA), backed by a `0 sorry` Lean 4 proof suite ([`formalization/HyperoptExactness.lean`](formalization/HyperoptExactness.lean)) verified in GitHub Actions CI. Verbatim primary A100 & M3 Pro logs backing `Patches 0027–0097` are committed directly under [`benchmarks/logs/`](benchmarks/logs/).
 
 ---
 
@@ -171,9 +171,9 @@ All benchmarks below ran live on **`Qwen4-35B-A3B-Cyber-Q4_K_M` + `DFlash2`** vi
 | **`llama-server` Idle `<think>`-Strip KV Compaction (`0068`)** | Turn-2 (`--no-reasoning-preserve`): `cache_n=95`, re-prefills `898` tok → **`2560.9 ms` TTFT** | Async preemptible `512`-tok compaction on idle (`1.69 s` in background) → Turn-2 **`cache_n=968`**, prefill **`25` tok (`-97.2%`)**, **`350.7 ms` TTFT (`7.30×` faster!!)**; mid-compaction preemption keeps `163` valid tok (`1873.9 ms`) | **`3/3` SHA-256 bit-exact** across OFF / ON / PREEMPT; [`m3pro_p0068_server_idle_think_compact_ab.log`](benchmarks/logs/m3pro/m3pro_p0068_server_idle_think_compact_ab.log) |
 | **DFlash2 LoRA Retune (`selector_hidden` + `gamma=0.85` + Top-K KL) + `~13 ms` Hot-Swap (`0069`)** | Base DFlash2 (`B=12, tau=0.15`): `77.27 t/s` agg (`62.3%` acc; `MATH_CRT 97.76 t/s`, `mean len 7.63`) | Trained `7.35 MB` (`94`-tensor) GGUF LoRA in `74 s` on M3 Pro MPS ([`train_dflash2_lora.py`](scripts/train_dflash2_lora.py) + [`harvest_dflash2_data.cpp`](scripts/harvest_dflash2_data.cpp)); **`POST /draft-lora-adapters`**: **`13.07 ms` cold / `0.12 ms` warm swap** keeping **`1,779/1,780` target KV+GDN tokens intact**; retuned **`79.86 t/s` agg (`+3.35%`)**, **`65.6%` acc (`+3.3%`)**, **`MATH_CRT 104.94 t/s` (`mean len 7.86`)** | **`3/3` SHA-256 bit-exact**; [`m3pro_p0069_dflash2_lora_retune_train.log`](benchmarks/logs/m3pro/m3pro_p0069_dflash2_lora_retune_train.log), [`m3pro_p0069_dflash2_lora_hotswap_ab.log`](benchmarks/logs/m3pro/m3pro_p0069_dflash2_lora_hotswap_ab.log) |
 
-### 2D. Post-Gigacontext Extensions (`Patches 0070–0094`: Production Serving, MechInterp, Apple9 Prefill MMA & 5-Engine Heterogeneous Co-Execution)
+### 2D. Post-Gigacontext Extensions (`Patches 0070–0097`: Production Serving, MechInterp, Apple9 Prefill MMA, 5-Engine Co-Execution & Unified Per-Quant Metal Parity)
 
-Building on top of the Gigacontext foundation (`0001–0069`), `Patches 0070–0094` expand the fork across four production and silicon frontiers (detailed in [`docs/architecture/metal-optimization-playbook.md`](docs/architecture/metal-optimization-playbook.md), [`docs/architecture/mechinterp-steering-and-telemetry.md`](docs/architecture/mechinterp-steering-and-telemetry.md), [`deploy/macos/README.md`](deploy/macos/README.md), and `E048–E052`):
+Building on top of the Gigacontext foundation (`0001–0069`), `Patches 0070–0097` expand the fork across five production and silicon frontiers (detailed in [`docs/architecture/metal-optimization-playbook.md`](docs/architecture/metal-optimization-playbook.md), [`docs/architecture/mechinterp-steering-and-telemetry.md`](docs/architecture/mechinterp-steering-and-telemetry.md), [`deploy/macos/README.md`](deploy/macos/README.md), and `E048–E053`):
 
 | Pillar (`Patches`) | Key Architecture / Kernels | Measured Hardware Impact (Apple M3 Pro `36 GB`) | Parity & Audit Status |
 |---|---|---|---|
@@ -181,6 +181,7 @@ Building on top of the Gigacontext foundation (`0001–0069`), `Patches 0070–0
 | **Wave VIII: Mechanistic Interpretability — Consensual Steering & Qwen4-Scope (`0074–0074g, 0075–0075b, 0080–0080b, 0087`)** | Sparse non-contiguous `cvec` `layer_active` mask + SHA-256 consent leases + 4-Tier Relief Valve (`[MARK_STRAIN]`/`[STEP_DOWN]`/`[PAUSE_HOLD]`/`[DISARM_STEERING]`) + Two-Clocks n-gram/entropy loop alarm + 3 rounds of audit hardening (`POST 403` prod lockoff, `0600` token file, global `steered_dirty` isolation across all 4 `prompt_save()` paths & `SLOT_SAVE`/`SLOT_RESTORE`); `Qwen4-Scope` `GET /telemetry(/stream)` SSE with `QW4T v3` whole-brain taps (`L18/L21/L31` mid-VA, `HC C0..C3`, GDN z-gate, QSA heads, `prefill_last`, `turb_va_entropy`) | Single-sync deferred eval callback (`0080`) collapses **`42` Metal GPU syncs → `1`** (bit-exact); `50×` faster entropy (`0075b`); 2s sliding-window `tok_per_s` (`0080b`) fixes `2–4×` DFlash2 burst inflation | 3-round adversarial audit closure (`0074e–0074g`); full spec in [`mechinterp-steering-and-telemetry.md`](docs/architecture/mechinterp-steering-and-telemetry.md) (`E049`) |
 | **Wave IX: Apple9 G15S Prefill Megaboost & MMA Kernels (`0079–0079b, 0083–0086`)** | Precompiled `default.metallib` (`-DGGML_METAL_HAS_BF16`), `MTLBinaryArchive` FC base-name dedup (`34→100` cached kernels), `hi4_fast_rt2` drafter LM head (`T=9..16`), `S0_2x4` vectorized `sa` TG stores, **Chunked WY-Form FP32 8×8 MMA `GATED_DELTA_NET`** (`0085`), and **Grouped-Row 8:1 GQA MMA FlashAttention (`Q4_0` KV)** (`0086`) | **GDN prefill `4.70×` faster at `pp2048`** (`832.8 → 177.4 ms`, `-17.3%` GPU, **`577.2 t/s`**) & `1.41×` at `pp512`; **FA prefill `4.49–5.51×` faster** (**`pp4096 +18.9%` `458.5 → 545.2 t/s`**, **`pp8192 +28.0%` `416.2 → 532.5 t/s`**); clean DFlash2 KV reset across M-RoPE image gaps (`0079b`) | `89/89` `MTL0` GDN + `370/370` `MTL0` FA PASS; SHA-exact QSA needle `4dc2344cc9ecf167` (`E050`) |
 | **Wave X: 5-Engine Heterogeneous Apple Silicon Stack (`0088–0094`)** | **4-slot single-dispatch multi-function MIL `H15` ANE `mmproj`** (`0088–0091`, `82` procs, opt-in async `MTLSharedEvent` `shexp`/`DFlash2`, Accelerate `cblas_sgemm` fallback, ABBA lock & refcounted timeout hardening); **Pure-userland `AMX GENLUT` 6-Quant Zoo** (`0092, 0094`: `Q4_0`/`Q4_K` Mode 12, `Q5_0`/`Q5_K` Mode 14 `320B/8K`, `Q2_K`/`TQ2_0` Mode 8 `512w/load`, `Q4` Mode 11 + `AMX_FMA32`); **Zero-GPU Vision Ingestion** (`0093`: `jpeg0+1` ImageIO HW decode + cascaded `<=3.75×` `MSR16` scaler) | **`H15` ANE `mmproj`:** `1,624 → 1,023–1,138 ms` (**`1.40–1.44×` vs AMX, `0%` GPU**), live warm screenshot OCR `~427–493 ms`; **`AMX GENLUT` Zoo (`0.00 W` GPU):** **`2.01 TFLOPS`** `Q4_0`, **`1.98 TFLOPS` (`5.60×` vs CPU)** `Q5_0/Q5_K`, **`2.38 TFLOPS` (`3.76×` vs CPU)** `TQ2_0`, live `-ngld 0` DFlash2 `50.62 → 53.80 t/s`; **Zero-GPU Vision:** `4K → 1024×576` preprocess **`22.66 → 8.63 ms` (`2.63×` faster, `0.18 W` GPU)** | Twice-audited ANE (`0` P0/P1); `34/34` BLAS + `34/34` FMA32 + `3081/3081` CPU `MUL_MAT` PASS (`0.0 MiB` leaked); vision `MAE=0.127/255, PSNR=52.75 dB, cos=0.994115` (`E051–E052`) |
+| **Wave XI: Upstream `+524` Catchup, Ring-0 `H15` ANE Async Pipe & Unified Per-Quant Metal Parity (`0095–0097`)** | **Active-Cell Sparse RLT ViT** for Qwen3-VL/Qwen4-VL (`0095/0095b`, direct upstream `mtmd_output`); **Upstream `+524` catchup** (`03ab4fa → 9c6a37d`, 1-step rollup, Sonoma `#34287` `MTLCopyAllDevices` fix, 5 `#32358` `steered_dirty` closures); **Ring-0 `H15` ANE Double-Buffered `IOSurfaceSharedEvent` Async Pipe + `Metal↔ANE` Event Bridge + `2 MiB` `mach_vm_map` Shared Metal VM** (`0096`); **Unified `Q2_K`/`Q3_K`/`Q4_K` Metal Parity** (`0097`: vectorized `dequantize_q2_K/q3_K<half4x4>` + runtime per-quant `Patch 0055` fused MoE `gate+up+SwiGLU`) | **`H15` ANE Async Pipe:** `1,464/1,464` live `mmproj` evals **`580.8 → 462.1 µs/eval` (`-20.4%` / `1.26×`)**, live prod wake **`4.37–5.94 s`**, warm vision **`255–276 ms`**; **Unified Per-Quant Metal (`40L T=256 mul_mm_id`):** **`Q2_K` `67.6 ms` (`-13.5%` faster than `Q4_K` `78.1 ms`!)**, **`Q3_K` `77.4 ms`**, **`Q2_K T=1` fused SwiGLU `1.26×`** (`0.409 → 0.324 ms`) | `7,051/7,051` catchup + `102/102` `MUL_MAT` + `63/63` `MUL_MAT_ID` + `25/25` `GET_ROWS` PASS; **bit-exact `0.00e+00`** across all 6 fused SwiGLU shapes; `3/3` GitHub Actions CI green (`E053`) |
 
 ---
 
@@ -189,7 +190,7 @@ Building on top of the Gigacontext foundation (`0001–0069`), `Patches 0070–0
 ### Build the Patched Fork
 
 ```bash
-# macOS Apple Silicon (Metal 3 — replays Patches 0001..0060 over upstream llama.cpp 03ab4fa & runs tests)
+# macOS Apple Silicon (Metal 3 — applies 1-step rollup over upstream llama.cpp 9c6a37dab & runs tests)
 RUN_TESTS=1 ./scripts/apply_patches.sh
 
 # Linux / NVIDIA CUDA (Ampere sm_80+ A100 / Ada / Hopper — applies overlay & builds with Ninja)
@@ -281,10 +282,12 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 | `GGML_ANE_MMPROJ` / `_SHEXP` / `_DFLASH2` | `1` / `0` / `0` | `Patches 0088–0091` 4-slot single-dispatch `H15` ANE `mmproj` (`_MODE=auto\|dense\|p256\|p16`, `_FUSED=1`) and opt-in async `MTLSharedEvent` `shexp`/`DFlash2`. |
 | `GGML_AMX_GENLUT` / `_F32` / `_STATS` | `1` / `0` / `0` | `Patches 0092, 0094` pure-userland Apple Silicon `AMX GENLUT` 6-quant Zoo (`Q4_0`/`Q4_K`/`Q5_0`/`Q5_K`/`Q2_K`/`TQ2_0`; `_F32=1` enables Mode 11 `AMX_FMA32`; `_CACHE_MB`, `_MIN_M`, `_BLAS_MAX_M`). |
 | `MTMD_APPLE_HW_DECODE` / `_RESIZE` | `1` / `1` | `Patch 0093` Zero-GPU Apple Silicon vision ingestion (`jpeg0+1` ImageIO decode + cascaded `<=3.75×` `MSR16` hardware scaler; `_RESIZE_MIN_PX`, `_STATS=1`). |
+| `GGML_ANE_CACHE_INFERENCE` / `_ASYNC_PIPE` | `1` / `1` | `Patch 0096` `H11ANEIn` cached request mapping (strictly scoped to single-proc single-slot bundles) and double-buffered rolling `IOSurfaceSharedEvent` multi-tile async pipe (`-20.4%` ANE eval latency). |
+| `GGML_METAL_ALIGN_2MB` | `1` (on) | `Patch 0096` Darwin `mach_vm_map` `2 MiB`-aligned zero-filled anonymous VM for `>= 2 MiB` shared Metal buffers (avoids `16 KiB` IOGPU store-buffer stalls). |
 
 ---
 
-## Verified Patch Overlay (`patches/0001..0099` — 10 Waves, 103 Exported Patch Files Covering Patches `0001–0094`)
+## Verified Patch Overlay (`patches/0001..0103` + 1-Step Rollup — 11 Waves, 107 Exported Patch Files Covering Patches `0001–0097`)
 
 | Wave | Patches | Scope & Headline Impact |
 |---|---|---|
@@ -298,9 +301,10 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 | **Wave VIII: MechInterp — Consensual Steering & Qwen4-Scope Telemetry** | `0074–0074g, 0075–0075b, 0080–0080b, 0087` | Sparse `cvec` `layer_active`, SHA-256 consent leases, 4-Tier Relief Valve, Two-Clocks loop alarm, 3-round adversarial audit hardening (`POST 403` prod lockoff, `0600` token file, `steered_dirty` isolation); `Qwen4-Scope` `1`-sync deferred whole-brain telemetry (`42 → 1` Metal syncs, `QW4T v3`, `prefill_last`, `turb_va_entropy`). |
 | **Wave IX: Apple9 G15S Prefill Megaboost & MMA Kernels** | `0079–0079b, 0083–0086` | Precompiled `default.metallib`, `MTLBinaryArchive` FC dedup (`34→100`), `hi4_fast_rt2` (`T=9..16`), `S0_2x4` `sa` TG stores, **Chunked WY-Form MMA `GATED_DELTA_NET` (`4.70×` @ `pp2048`)**, **Grouped-Row `8:1` GQA MMA FlashAttention (`4.49–5.51×`, `+28.0%` @ `pp8192`)**, & M-RoPE image-gap DFlash2 fix. |
 | **Wave X: 5-Engine Heterogeneous Apple Silicon Stack** | `0088–0094` | Twice-audited 4-slot single-dispatch `H15` ANE `mmproj` (`1.40–1.44×` vs AMX, `0%` GPU), pure-userland `AMX GENLUT` 6-Quant Zoo (`2.01–2.38 TFLOPS`, up to **`5.60×` vs CPU**, `0.00 W` GPU, Mode 11 `FMA32`), & Zero-GPU Vision Ingestion (`jpeg0+1` + cascaded `MSR16`, **`2.63×` faster** 4K Qwen-VL preprocess at `0.18 W` GPU). |
+| **Wave XI: Upstream `+524` Catchup, Ring-0 `H15` ANE Pipe & Per-Quant Metal Parity** | `0095–0097` | Active-cell Sparse RLT ViT (`0095/0095b`), clean `+524`-commit upstream `9c6a37d` merge + 1-step rollup (`7,051/7,051` M3 Pro PASS), hardened Ring-0 `H15` ANE rolling `IOSurfaceSharedEvent` async pipe (`-20.4%` ANE evals) + `2 MiB` `mach_vm_map` Metal VM (`0096`), & unified `Q2_K`/`Q3_K`/`Q4_K` Metal parity (`0097`, bit-exact `0.00e+00`, `Q2_K` prefill `-13.5%` vs `Q4_K`). |
 
 <details>
-<summary><b>Expand Full Patch-by-Patch Ledger (<code>0001..0094</code>)</b></summary>
+<summary><b>Expand Full Patch-by-Patch Ledger (<code>0001..0097</code>)</b></summary>
 
 | # | Patch | Verified Impact |
 |---|---|---|
@@ -395,6 +399,9 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 | `0092` | **Apple Silicon `AMX GENLUT` (`Mode 12: u4→f16`) + `FMA16` Exact `Q4_0`/`Q4_K` Engine (`ggml-amx-genlut.h/.cpp`):** Zero-NEON hardware 4-bit LUT dequant directly into AMX `Z` accumulators with `0.00 W` GPU usage | **M3 Pro (`0.00 W` GPU):** **`2.01 TFLOPS`** `Q4_0` / **`1.99 TFLOPS`** `Q4_K` (`1.5–3.6×` vs CPU, `1.6–16.5×` vs BLAS); live `-ngld 0 --no-repack` DFlash2 `50.62 → 53.80 t/s` bit-exact SHA `4f00ba6da4f3e5a5`; `34/34` BLAS + `3081/3081` CPU PASS |
 | `0093` | **Zero-GPU Apple Silicon Vision Ingestion (`tools/mtmd/mtmd-hw-apple.h/.mm`):** `jpeg0+1` ImageIO HW decode (native HEIC/AVIF/WebP + `0.05 ms` placeholder probes) + cascaded `<=3.75×` `MSR16` (`scaler0`) HW resize staying below Apple's `4.00×` single-pass cliff | **M3 Pro (`0.18 W` GPU):** `4K → 1024×576` Qwen-VL preprocess **`22.66 → 8.63 ms` (`2.63×` faster)**, `MAE = 0.127/255`, `PSNR = 52.75 dB`, `cos = 0.994115` |
 | `0094` | **Apple Silicon `AMX GENLUT` 6-Quant Zoo (`Q5_0`/`Q5_K` Mode 14, `Q2_K`/`TQ2_0` Mode 8, `Q4` Mode 11 `AMX_FMA32`):** Zero-pad `320 B / 8K` Mode 14 5-bit dequant, `512 w/load` Mode 8 2-bit dequant, and opt-in exact FP32 Mode 11 `FMA32` outlier path | **M3 Pro (`0.00 W` GPU):** `Q5_0`/`Q5_K` **`1.98 TFLOPS` (`5.60×` vs CPU, `cos = 1.0000000`)**, `TQ2_0` **`2.38 TFLOPS` (`3.76×` vs CPU)**, `Q2_K` **`1.41 TFLOPS` (`3.49×` vs CPU)**; `34/34` BLAS + `34/34` FMA32 + `3081/3081` CPU PASS (`171` AMX calls, `0` fallbacks, `0.0 MiB` leaked) |
+| `0095`–`0095b` | **Active-Cell Sparse RLT ViT for Qwen3-VL/Qwen4-VL (`tools/mtmd/`):** Opt-in active-cell sparse vision token compaction (`0095`) + upstream `#35055` direct `mtmd_output` backend buffer sizing (`0095b`), reconciled cleanly across **`+524` upstream `llama.cpp` commits (`03ab4fa → 9c6a37d`)** with Sonoma `#34287` `MTLCopyAllDevices` fallback & 5 `#32358` `steered_dirty` closures | **M3 Pro (`3a4c5bc28`):** **`7,051/7,051` `MTL0` + `BLAS` + `CPU` PASS**, `3/3` GitHub Actions CI green, `0` prod perf regressions (`+8.5%` code `tg256`, `-11.2%` warm vision), 1-step rollup over `9c6a37dab` |
+| `0096` | **Hardened Ring-0 `H15` ANE Cached/Async `IOSurfaceSharedEvent` Pipeline, `Metal↔ANE` Event Bridge & `2 MiB` `mach_vm_map` Shared Metal VM (`ggml-ane.h/.mm`, `ggml-metal-device.m`):** Double-buffered rolling async ANE pipe (`shared_ptr<AneAsyncState>` timeout UAF closure), `H11ANEIn` `cacheInference:YES` scoped to single-proc single-slot bundles (auto-unmap on 2-slot async), `ggml_ane_shared_event_from_mtl_port`, & Darwin `mach_vm_map` `2 MiB` zero-filled shared VM | **M3 Pro (`720e2ed93`):** **`1,464/1,464` async `mmproj` ANE evals** (`0` errors, exact parity) **`580.8 → 462.1 µs/eval` (`-20.4%` / `1.26×`)**, 3-image wall `18.97 → 17.42 s`, prod `:18440` wake **`4.37 s`** (`p0096-720e2ed`) |
+| `0097` | **Unified Per-Quant Metal Parity (`Q2_K` & `Q3_K` alongside `Q4_K` in ONE Binary — `dequantize.h`, `mul_mv.metal`, `ggml-metal-{fusion,device,ops}`):** Vectorized `dequantize_q2_K<half4x4>` (`packed_uint4` + `0x64006400u` `half2` FMA), 2-byte-aligned `packed_ushort4` branchless `dequantize_q3_K<half4x4>`, & runtime per-quant `Patch 0055` fused MoE `gate+up+SwiGLU` (`Q4_K` untouched) | **M3 Pro (`4787c1b45`):** `102/102` `MUL_MAT` + `63/63` `MUL_MAT_ID` + `25/25` `GET_ROWS` PASS; **bit-exact `0.00e+00`** across all 6 fused SwiGLU shapes; `Q2_K T=1` fused **`1.26×`** (`0.409 → 0.324 ms`); `40L T=256 mul_mm_id` **`Q2_K` `67.6 ms` (`-13.5%` vs `Q4_K` `78.1 ms`)** & **`Q3_K` `77.4 ms`**; live `:18440` `p0097-4787c1b45` (`67.94 t/s` `Q4_K_M`) |
 
 </details>
 
@@ -406,7 +413,7 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 .
 ├── README.md                                          # Overview, verified scoreboards, architecture & quickstart
 ├── deploy/
-│   └── macos/                                         # Socket-activated launchd qwen4-engine (qwen4-serve/proxy/ctl, p0094)
+│   └── macos/                                         # Socket-activated launchd qwen4-engine (qwen4-serve/proxy/ctl, p0097)
 ├── docs/
 │   ├── architecture/
 │   │   ├── framework-design.md                        # 5-tier multi-model roofline methodology
@@ -416,11 +423,11 @@ python3 scripts/splice_fable_eval.py --state /content/state_33m_n7_compact.state
 │   │   ├── long-context-sgf-qsa-gauntlet.md           # Empirical SGF + QSA 8K–1M gauntlet
 │   │   └── cross-platform-distributed-findings.md     # CUDA/HIP/XPU & distributed inference knowledge base
 │   ├── experiments/
-│   │   └── EXPERIMENTS.md                             # Full quantitative keep/reject ledger (E001–E052)
+│   │   └── EXPERIMENTS.md                             # Full quantitative keep/reject ledger (E001–E053)
 │   └── references/
 │       └── strata-analysis.md                         # Full source audit of Niko1221/Strata
 ├── formalization/                                     # Lean 4 exactness proof suite (0 sorry, 96 declarations, CI-verified)
-├── patches/                                           # 103 exported git patches (Patches 0001..0094) over llama.cpp (03ab4fa)
+├── patches/                                           # 107 exported git patches (0001..0097) + 1-step rollup over llama.cpp (9c6a37d)
 ├── scripts/
 │   ├── apply_patches.sh                               # Reproducible macOS Metal patch-apply + Release builder
 │   ├── colab_a100_setup.sh                            # Automated Linux/CUDA A100 patch + Ninja builder

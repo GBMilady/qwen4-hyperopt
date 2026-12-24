@@ -478,7 +478,7 @@ Benchmarking on **100% cold DRAM** (>72 MB ring buffers bypassing the 24 MB SLC,
 
 ---
 
-## 8. Post-Gigacontext Apple Silicon Frontier: Apple9 Prefill MMA & 5-Engine Heterogeneous Co-Execution (`Patches 0079–0094`)
+## 8. Post-Gigacontext Apple Silicon Frontier: Apple9 Prefill MMA, 5-Engine Co-Execution & Per-Quant Parity (`Patches 0079–0097`)
 
 After saturating `G15S` decode bandwidth and reaching `16.78M` context on a 36 GB laptop, Rounds 20–24 pushed two orthogonal frontiers on Apple Silicon: (a) unlocking Apple9 `simdgroup_matrix` MMA across prefill bottlenecks (`GATED_DELTA_NET` and `8:1` GQA FlashAttention), and (b) offloading non-LLM work onto the **other four silicon engines** on the die (`H15` ANE, `AMX GENLUT`, `jpeg0+1` hardware decoders, and `MSR16` hardware scaler) at near-zero GPU power.
 
@@ -523,5 +523,21 @@ After saturating `G15S` decode bandwidth and reaching `16.78M` context on a 36 G
     - **The `MSR16` (`scaler0`) `4.00×` Hardware Cliff Law (`MTMD_APPLE_HW_RESIZE=1`):**
       - Apple's dedicated `AppleM2ScalerCSC` (`MSR16` / `IOSurfaceAccelerator`) hardware scaler exhibits a razor-sharp **`4.00×` single-pass downscale ratio wall** (`>= 5.00×` returns `kIOReturnBadArgument`, which causes higher-level `VideoToolbox` APIs to silently punt large downscales onto the `~10 W` Metal GPU!).
       - Cascading `MSR16` passes with a strict **`<= 3.75×` per-pass ratio cap** keeps 100% of 4K→VLM resizing on the `0.18 W` hardware scaler: **`4K → 1024×576` Qwen-VL preprocessing drops from `22.66 → 8.63 ms` (`2.63×` faster, `cos = 0.994115`)** with zero Metal GPU contention during concurrent LLM decode!
+
+44. **Round 25 (`Patches 0095–0096`) — Active-Cell Sparse RLT ViT, Hardened Ring-0 `H15` ANE Async `IOSurfaceSharedEvent` Pipe & `2 MiB` `mach_vm_map` Shared Metal VM:**
+    - **Active-Cell Sparse RLT ViT (`Patches 0095, 0095b`):** Opt-in sparse active-cell vision token compaction for Qwen3-VL/Qwen4-VL integrated cleanly with upstream `#35055` direct `mtmd_output` backend buffer sizing.
+    - **Fifth Iron `H11ANEIn` Hardware Law (Discovered Live on `T6030`):** `[_ANEInMemoryModel mapIOSurfacesWithRequest:req cacheInference:YES error:&err]` pins the loaded model to **one single `(procedureIndex, in_surface, out_surface)` tuple**; submitting any other `procedureIndex` (`proc=1..26` of a multi-function bundle) or a second double-buffered IOSurface slot fails with `ANEProgramProcessRequestDirect() status=0x2 : statusType=0x9`!
+      - **Fix (`Patch 0096`, `ggml-ane.mm`):** Restrict `cacheInference:YES` (`GGML_ANE_CACHE_INFERENCE=1`) strictly to single-procedure single-slot bundles (`reqs.size() == 1`) and auto-unmap before entering the 2-slot rolling `IOSurfaceSharedEvent` async pipeline (`GGML_ANE_ASYNC_PIPE=1`).
+      - **Zero-UAF Async Completion:** Capture a heap-retained `std::shared_ptr<AneAsyncState>` by value in the ObjC `setCompletionHandler:` block (never raw stack pointers) so late `H11ANEFrameReceiver::FrameDone` callbacks can never cause stack UAF, and trip fail-closed `rt.load_broken` on hardware timeout.
+      - **Live M3 Pro `mmproj-BF16` A/B (`3×` `1,520`-patch images, `-mmdev BLAS`):** **`1,464/1,464` async ANE evals** (`0` errors, exact parity) dropped **`580.8 → 462.1 µs/eval` (`-20.4%` / `1.26×`)**, cutting 3-image CLI wall time `18.97 → 17.42 s`.
+    - **`2 MiB`-Aligned Anonymous Shared Metal VM (`Patch 0096`, `ggml-metal-device.m`, `GGML_METAL_ALIGN_2MB=1`):** Uses Darwin native `mach_vm_map(..., mask=(2 MiB - 1), VM_FLAGS_ANYWHERE)` for `>= 2 MiB` shared Metal buffers — eliminating `16 KiB` IOGPU store-buffer stalls (`2.18×` host→shared write bandwidth / `2.28×` fewer cycles/byte under live EL0 PMU) while preserving `vm_allocate`'s zero-fill and direct `vm_deallocate` OS return (zero `libmalloc` cache retention).
+
+45. **Round 26 (`Patch 0097`) — Unified Per-Quant Metal Parity (`Q2_K` & `Q3_K` alongside `Q4_K` in ONE Binary):**
+    - **Why `Q2_K`/`Q3_K` Previously Lagged `Q4_K` on Metal Prefill:** `Q4_K` enjoyed both a vectorized `dequantize_q4_K<half4x4>` specialization (`packed_uint4` + `0x64006400u` `half2` FMA) and `Patch 0055` fused MoE `gate+up+SwiGLU`, while `Q2_K` and `Q3_K` fell back to scalar byte loops + FP32 dequant and 3 unfused MoE dispatches.
+    - **Alignment-Safe Vectorized Dequantizers (`dequantize.h`):**
+      - `dequantize_q2_K<half4x4>`: `sizeof(block_q2_K) == 84` (`% 4 == 0`) → safe 128-bit `packed_uint4` load + `((w >> q_shift) & 0x00030003u) | 0x64006400u` `half2` FMA.
+      - `dequantize_q3_K<half4x4>`: **`sizeof(block_q3_K) == 110` (`% 4 == 2` on odd blocks!)** → uses strictly 2-byte-aligned `packed_ushort4` loads + branchless `(q_low2 | (hbit << 2)) - 4` via `0x64006400u - 1028.0h` in pure `half2` (zero UB, zero branches, zero FP32 ops).
+    - **Runtime Per-Quant Fused MoE `gate+up+SwiGLU` (`mul_mv.metal`, `ggml-metal-{fusion,device,ops}`):** Dispatches `Q4_K` (untouched), `Q3_K`, and `Q2_K` dynamically via `m_gate->src[0]->type` inside ONE unified binary.
+    - **Live M3 Pro (`MTL0`) Proof:** `102/102` `MUL_MAT` + `63/63` `MUL_MAT_ID (Q2_K/Q3_K)` + `25/25` `GET_ROWS` PASS; **bit-exact `0.00e+00`** across all 6 fused SwiGLU shapes; `Q2_K T=1` fused SwiGLU **`1.26×`** (`0.409 → 0.324 ms`); `40L T=256 mul_mm_id` flipped **`Q2_K` (`67.6 ms`, `-13.5%`)** & **`Q3_K` (`77.4 ms`)** **faster than `Q4_K` (`78.1 ms`)**!
 
 

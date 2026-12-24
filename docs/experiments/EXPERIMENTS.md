@@ -1104,5 +1104,24 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - `Q4_0` / `Q4_K` opt-in `GGML_AMX_GENLUT_F32=1` (`Mode 11` + `AMX_FMA32`): exact FP32 accumulation path.
      - **Full Parity Matrix:** `34/34` BLAS + `34/34` FMA32 + `3081/3081` CPU `MUL_MAT` PASS (`171` AMX calls, `0` fallbacks, `0.0 MiB` leaked).
 
+---
+
+### E053 — Wave XI: Upstream `+524` Reconciliation (`9c6a37dab`), Hardened Ring-0 `H15` ANE Async Pipeline (`0096`) & Unified Per-Quant Metal Parity (`0097`)
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `llama.cpp` `3a4c5bc28`, `12a58d5c6`, `720e2ed93`, `4787c1b45`; live on prod `:18440` as `p0097-4787c1b45`)
+- **Status:** **KEEP**
+- **Verified Receipts:**
+  1. **Upstream `+524`-Commit Catchup & Patch `0095/0095b` (`3a4c5bc28`, `12a58d5c6`):**
+     - Cleanly merged `+524` upstream `ggml-org/llama.cpp` commits (`03ab4fa..9c6a37dab`) across 23 conflicting files with zero force-push, pruned `1,187` inherited upstream dev branches from `GBMilady/llama.cpp` (6 clean branches left), closed 6 static CUDA merge audit P0/P1s, closed 5 `#32358` shared-prefix `steered_dirty` bypasses, fixed live upstream `#34287` Sonoma `MTLCreateSystemDefaultDevice() == nil` regression, and exported a single 1-step reconciled rollup (`patches/rollup/qwen4-hyperopt-over-9c6a37dab.patch`).
+     - **Hardware & CI Verification:** `7,051/7,051` M3 Pro tests PASS (`MTL0 TOP_K` `534`, `LIGHTNING_INDEXER` `293`, `GATED_DELTA_NET` `89`, `FLASH_ATTN_EXT` `5,921`, `MUL_MAT_ID q4_K` `165`, `BLAS AMX` `9`, `CPU 6-quant` `40`) + `3/3` GitHub Actions CI green (`Lean 4`, `PR Hygiene`, Linux x86_64 `test-backend-ops`).
+     - **Head-to-Head Prod A/B (`p0095-3a4c5bc` vs `p0094-a636fed`, `T=0, seed=42`):** Code `tg256` `64.87 → 70.40 t/s` (`+8.5%`, exact identical `197/390` `50.5%` DFlash2 acc), `pp~2K` `563.6 → 557.8–599.2 t/s` (parity), warm vision OCR `287.1 → 254.8 ms` (`-11.2%`, exact verbatim).
+  2. **Patch `0096` (`720e2ed93`, `ggml-ane.h/.mm`, `ggml-metal-device.m`) — Hardened Ring-0 `H15` ANE SharedEvent Pipe & `2 MiB` `mach_vm_map` Shared Metal VM:**
+     - **Live `H11ANEIn` Hardware Invariant Discovered & Fixed:** `mapIOSurfacesWithRequest:req cacheInference:YES` pins the loaded `_ANEInMemoryModel` to ONE `(procedureIndex, in_surface, out_surface)` tuple; any second procedure or second IOSurface slot fails with `ANEProgramProcessRequestDirect() status=0x2 : statusType=0x9`. Scoped `cacheInference:YES` strictly to single-procedure single-slot bundles (`reqs.size() == 1`) with automatic unmap before 2-slot rolling async requests.
+     - **Hardening:** Heap-retained `std::shared_ptr<AneAsyncState>` in `ane_eval_tiles_locked` completion block (eliminates `FrameDone` timeout stack UAF) + fail-closed `rt.load_broken` on timeout + `if (!sig)` before `@[sig]` + `instancesRespondToSelector:` on `ggml_ane_shared_event_from_mtl_port` + Darwin native `mach_vm_map(..., mask=(2 MiB - 1), VM_FLAGS_ANYWHERE)` (zero-filled anonymous VM with direct `vm_deallocate`).
+     - **Live `mmproj-BF16` A/B (`-mmdev BLAS`, 3× `1,520`-patch images):** BASE `1,464/1,464` evals @ `580.8 µs/eval` (`850.2 ms` ANE, `18.97 s` wall) → Patch `0096` **`1,464/1,464` async evals @ `462.1 µs/eval` (`676.5 ms` ANE, `-20.4%` / `1.26×`, `17.42 s` wall, `0` errors, exact parity)**; prod `:18440` wake **`4.37 s`**.
+  3. **Patch `0097` (`4787c1b45`, `dequantize.h`, `mul_mv.metal`, `ggml-metal-{fusion,device,ops}`) — Unified Per-Quant Metal Parity (`Q2_K` & `Q3_K` alongside `Q4_K`):**
+     - Single unified binary (runtime `op->src[0]->type` dispatch, zero `#ifdef` splits, `Q4_K` untouched): vectorized `dequantize_q2_K<half4x4>` (`packed_uint4` + `0x64006400u` `half2` FMA), 2-byte-aligned `packed_ushort4` branchless `dequantize_q3_K<half4x4>` (safe for `sizeof(block_q3_K) == 110`), & runtime per-quant `Patch 0055` fused MoE `gate+up+SwiGLU`.
+     - **Hardware Parity & Speed (`MTL0`, 0 Metal warnings):** `102/102` `MUL_MAT`, `63/63` `MUL_MAT_ID (Q2_K/Q3_K)`, `25/25` `GET_ROWS` PASS; **bit-exact `0.00e+00`** vs unfused Metal across all 6 fused SwiGLU shapes (`Q2_K`/`Q3_K`/`Q4_K` × `T=1` & `T=12 + skip=-1 + odd N=515`); `Q2_K T=1` fused SwiGLU `0.409 → 0.324 ms` (**`1.26×`**, and `1.28×` faster than `Q4_K` `0.414 ms`); `40L T=256 mul_mm_id` prefill **`Q2_K = 67.6 ms` (`-13.5%` faster than `Q4_K` `78.1 ms`)** & **`Q3_K = 77.4 ms`** (flipped from `+16.5%` slower to faster than `Q4_K`). Live prod `:18440` `p0097-4787c1b45`: `5.94 s` wake, `67.94 t/s` code `tg256` (exact `197/390` `50.5%` DFlash2 acc).
+
+
 
 
