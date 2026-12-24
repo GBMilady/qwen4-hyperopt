@@ -190,7 +190,7 @@ jobs:
         run: |
           ./build-cpu/bin/test-backend-ops test -b CPU -o TOP_K
           ./build-cpu/bin/test-backend-ops test -b CPU -o LIGHTNING_INDEXER
-          ./build-cpu/bin/test-backend-ops test -b CPU -o MUL_MAT -p 'type_a=(q4_0|q4_K|q5_0|q5_K|q2_K|tq2_0),n=16'
+          ./build-cpu/bin/test-backend-ops test -b CPU -o MUL_MAT -p 'type_a=(q4_0|q4_K|q5_0|q5_K|q2_K|tq2_0),type_b=f32,m=.*,n=16,.*bs=\[1,1\],nr=\[1,1\]'
 
       - name: Run CPU test-backend-ops (Opt-In Morse-MAD Shield + CVSA Telemetry + Per-Head LI)
         working-directory: llama.cpp

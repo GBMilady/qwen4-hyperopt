@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Reproducible Linux/CUDA setup & build script for Qwen4-35B-A3B + Patches 0001..0026 on A100/H100/L4/consumer CUDA
+# Reproducible Linux/CUDA setup & build script for Qwen4-35B-A3B + Patches 0001..0095 (reconciled over upstream 9c6a37dab) on A100/H100/L4/consumer CUDA
 set -euo pipefail
 
 WORK_DIR="${WORK_DIR:-/content}"
 PATCH_TAR="${PATCH_TAR:-$WORK_DIR/qwen4_patches.tar.gz}"
 LLAMA_DIR="$WORK_DIR/llama.cpp"
 MODEL_DIR="$WORK_DIR/models"
-BASE_COMMIT="03ab4fa"
+BASE_COMMIT="${BASE_COMMIT:-9c6a37dab}"
+ROLLUP_REL="${ROLLUP_REL:-patches/rollup/qwen4-hyperopt-over-9c6a37dab.patch}"
 CUDA_ARCH="${CUDA_ARCH:-80;90}"
 
 echo "=== [1/5] Host & GPU Inventory ==="
@@ -37,8 +38,15 @@ git clean -fd
 
 git config user.name "Hyperopt Builder"
 git config user.email "hyperopt@local"
-echo "Applying $(ls "$WORK_DIR/overlay/patches/"*.patch | wc -l) patches..."
-git am "$WORK_DIR/overlay/patches/"*.patch
+if [ -f "$WORK_DIR/overlay/$ROLLUP_REL" ]; then
+    echo "Applying reconciled rollup patch $ROLLUP_REL over $BASE_COMMIT..."
+    git apply --3way "$WORK_DIR/overlay/$ROLLUP_REL"
+    git add -A
+    git commit -m "Apply qwen4-hyperopt rollup over upstream $BASE_COMMIT"
+else
+    echo "Applying $(ls "$WORK_DIR/overlay/patches/"*.patch | wc -l) patches..."
+    git am "$WORK_DIR/overlay/patches/"*.patch
+fi
 echo "Patched HEAD: $(git rev-parse --short HEAD) ($(git log -1 --pretty=%s))"
 
 echo "=== [4/5] Build Release CUDA binaries (CUDA_ARCH=$CUDA_ARCH) ==="

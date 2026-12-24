@@ -8,7 +8,8 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLAMA_DIR="${LLAMA_DIR:-$ROOT_DIR/llama.cpp}"
 BUILD_DIR="${BUILD_DIR:-$LLAMA_DIR/build}"
 PATCH_DIR="$ROOT_DIR/patches"
-BASE_COMMIT="03ab4fa"
+ROLLUP_PATCH="${ROLLUP_PATCH:-$PATCH_DIR/rollup/qwen4-hyperopt-over-9c6a37dab.patch}"
+BASE_COMMIT="${BASE_COMMIT:-9c6a37dab}"
 BRANCH="${BRANCH:-m3pro-hyperopt}"
 
 echo "=== Qwen4 / Multi-Model Metal Hyperopt Engine Builder ==="
@@ -24,14 +25,21 @@ fi
 cd "$LLAMA_DIR"
 
 if [ "${REAPPLY:-0}" = "1" ]; then
-    echo "[2/4] Resetting branch '$BRANCH' to upstream base $BASE_COMMIT and re-applying patches..."
+    echo "[2/4] Resetting branch '$BRANCH' to upstream base $BASE_COMMIT and applying reconciled rollup patch..."
     git checkout -B "$BRANCH" "$BASE_COMMIT"
-    for p in "$PATCH_DIR"/*.patch; do
-        echo "  -> Applying $(basename "$p")"
-        git am --3way "$p"
-    done
+    if [ -f "$ROLLUP_PATCH" ]; then
+        echo "  -> Applying rollup $(basename "$ROLLUP_PATCH")"
+        git apply --3way "$ROLLUP_PATCH"
+        git add -A
+        git commit -m "Apply qwen4-hyperopt rollup over upstream $BASE_COMMIT"
+    else
+        for p in "$PATCH_DIR"/*.patch; do
+            echo "  -> Applying $(basename "$p")"
+            git am --3way "$p"
+        done
+    fi
 else
-    echo "[2/4] Keeping existing '$BRANCH' checkout (set REAPPLY=1 to cleanly replay all patches from $BASE_COMMIT)."
+    echo "[2/4] Keeping existing '$BRANCH' checkout (set REAPPLY=1 to cleanly replay rollup over $BASE_COMMIT)."
 fi
 
 echo "[3/4] Configuring CMake (Release, Metal 3 embedded library, native ARM64 dotprod+i8mm, Accelerate BLAS)..."

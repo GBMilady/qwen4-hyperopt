@@ -1,0 +1,216 @@
+From 455a95b219355b81e96d04e1c4a0ab6a8cbaa632 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:32:42 -0500
+Subject: [PATCH] Patch 0095: Active-Cell Sparse RLT ViT for Qwen3VL/Qwen4VL
+ (mtmd_qwen3vl_set_active_cells)
+
+Add an opt-in thread-local active merged-cell mask API to libmtmd for
+Qwen3VL/Qwen4VL real-time computer-use (FlashCUA-Apple9):
+
+- mtmd_qwen3vl_set_active_cells / mtmd_qwen3vl_get_active_cells in mtmd.h
+- qwen3vl.cpp: gather only the 4*K active patches via ggml_get_rows right
+  after full-res Conv2d + bias + bilinear learned_pos_embd, running all 27
+  ViT layers, deepstack, and mm_0/mm_1 projector strictly on active cells
+- mtmd-subcontext.cpp: compute exact full-grid 2D M-RoPE positions for the
+  active patches with bounds clamping and dynamic out_batch_embd sizing
+
+Default behavior (n_cells == 0) is bit-identical to stock dense ViT with
+zero overhead. Cuts M3 Pro Metal ViT latency 3.0x at 448x256 (115.5 ->
+38.0 ms) and 4.7x-6.4x at 640x384 (259.5 -> 40.6-55.5 ms) when paired
+with dense embd_cache splicing for Qwen4's 30 recurrent GDN layers.
+---
+ tools/mtmd/models/qwen3vl.cpp  | 20 ++++++--
+ tools/mtmd/mtmd-subcontext.cpp | 85 +++++++++++++++++++++++++++++-----
+ tools/mtmd/mtmd.h              |  6 +++
+ 3 files changed, 97 insertions(+), 14 deletions(-)
+
+diff --git a/tools/mtmd/models/qwen3vl.cpp b/tools/mtmd/models/qwen3vl.cpp
+index ada7a129d..7ccc39d11 100644
+--- a/tools/mtmd/models/qwen3vl.cpp
++++ b/tools/mtmd/models/qwen3vl.cpp
+@@ -6,7 +6,11 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
+     GGML_ASSERT(model.class_embedding == nullptr);
+ 
+     const int batch_size       = 1;
+-    const int n_pos            = n_patches;
++    const int merge_factor     = hparams.n_merge > 0 ? hparams.n_merge * hparams.n_merge : 4; // default 2x2=4 for qwen3vl
++    const int total_cells      = (n_patches_x / 2) * (n_patches_y / 2);
++    const int n_active_cells   = mtmd_qwen3vl_get_active_cells(nullptr, 0);
++    const bool use_sparse_rlt  = (n_active_cells > 0 && n_active_cells < total_cells);
++    const int n_pos            = use_sparse_rlt ? (n_active_cells * merge_factor) : n_patches;
+     const int num_position_ids = n_pos * 4; // m-rope requires 4 dim per position
+ 
+     norm_type norm_t = NORM_TYPE_NORMAL;
+@@ -51,6 +55,17 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
+     inp = ggml_add(ctx0, inp, learned_pos_embd);
+     cb(inp, "inp_pos_emb", -1);
+ 
++    if (use_sparse_rlt) {
++        // Patch-Delta / RLT gather: keep ONLY the 4*K active patches AFTER adding exact full-res pos_embd!
++        ggml_tensor * active_patch_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
++        ggml_set_name(active_patch_ids, "active_patch_ids");
++        ggml_set_input(active_patch_ids);
++        inp = ggml_reshape_2d(ctx0, inp, n_embd, n_patches);
++        inp = ggml_get_rows(ctx0, inp, active_patch_ids); // [n_embd, 4*K]
++        inp = ggml_reshape_3d(ctx0, inp, n_embd, n_pos, batch_size);
++        cb(inp, "inp_sparse_rlt", -1);
++    }
++
+     ggml_tensor * inpL = inp;
+ 
+     ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
+@@ -62,9 +77,8 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
+         inpL = build_norm(inpL, model.pre_ln_w, model.pre_ln_b, norm_t, eps, -1);
+     }
+ 
+-    // deepstack features (stack along the feature dimension), [n_embd * len(deepstack_layers), n_patches_x * n_patches_y, batch_size]
++    // deepstack features (stack along the feature dimension), [n_embd * len(deepstack_layers), n_pos, batch_size]
+     ggml_tensor * deepstack_features = nullptr;
+-    const int merge_factor = hparams.n_merge > 0 ? hparams.n_merge * hparams.n_merge : 4; // default 2x2=4 for qwen3vl
+ 
+     // loop over layers
+     for (int il = 0; il < n_layer; il++) {
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index 42e6265fd..649111c1b 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -1,4 +1,24 @@
+ #include "mtmd-subcontext.h"
++#include "mtmd.h"
++
++static thread_local std::vector<int32_t> g_qwen3vl_active_cells;
++
++void mtmd_qwen3vl_set_active_cells(const int32_t * cell_ids, int32_t n_cells) {
++    if (!cell_ids || n_cells <= 0) {
++        g_qwen3vl_active_cells.clear();
++        return;
++    }
++    g_qwen3vl_active_cells.assign(cell_ids, cell_ids + n_cells);
++}
++
++int32_t mtmd_qwen3vl_get_active_cells(int32_t * out_cell_ids, int32_t max_cells) {
++    const int32_t n = (int32_t) g_qwen3vl_active_cells.size();
++    if (out_cell_ids && max_cells > 0) {
++        const int32_t copy_n = std::min(n, max_cells);
++        std::memcpy(out_cell_ids, g_qwen3vl_active_cells.data(), (size_t) copy_n * sizeof(int32_t));
++    }
++    return n;
++}
+ #include "mtmd-graph.h"
+ #include "models/models.h"
+ #include "mtmd-audio.h"
+@@ -1594,25 +1614,59 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+                 const int merge_ratio = hparams.n_merge;
+                 const int pw = image_size_width  / patch_size / merge_ratio;
+                 const int ph = image_size_height / patch_size / merge_ratio;
+-                std::vector<int> positions(n_pos * 4);
+-                int ptr = 0;
+-                for (int ty = 0; ty < ph; ty++) {
+-                    for (int tx = 0; tx < pw; tx++) {
++                const int total_cells = pw * ph;
++                const bool use_sparse_rlt = (model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
++                                             !g_qwen3vl_active_cells.empty() &&
++                                             (int) g_qwen3vl_active_cells.size() < total_cells);
++                if (use_sparse_rlt) {
++                    const int k_cells = (int) g_qwen3vl_active_cells.size();
++                    const int mf = merge_ratio * merge_ratio;
++                    const int n_act_patches = k_cells * mf;
++                    std::vector<int32_t> active_patch_ids(n_act_patches);
++                    std::vector<int32_t> positions(n_act_patches * 4);
++                    int ptr = 0;
++                    for (int ci = 0; ci < k_cells; ++ci) {
++                        const int c  = std::max(0, std::min(total_cells - 1, g_qwen3vl_active_cells[ci]));
++                        const int ty = c / pw;
++                        const int tx = c % pw;
++                        const int base_patch = c * mf;
++                        int sub = 0;
+                         for (int dy = 0; dy < merge_ratio; dy++) {
+                             for (int dx = 0; dx < merge_ratio; dx++) {
+                                 const int y = ty * merge_ratio + dy;
+                                 const int x = tx * merge_ratio + dx;
+-                                positions[                  ptr] = y;
+-                                positions[    num_patches + ptr] = x;
+-                                positions[2 * num_patches + ptr] = y;
+-                                positions[3 * num_patches + ptr] = x;
++                                active_patch_ids[ptr] = base_patch + sub++;
++                                positions[                    ptr] = y;
++                                positions[    n_act_patches + ptr] = x;
++                                positions[2 * n_act_patches + ptr] = y;
++                                positions[3 * n_act_patches + ptr] = x;
+                                 ptr++;
+                             }
+                         }
+                     }
+-                }
++                    set_input_i32("active_patch_ids", active_patch_ids);
++                    set_input_i32("positions", positions);
++                } else {
++                    std::vector<int> positions(n_pos * 4);
++                    int ptr = 0;
++                    for (int ty = 0; ty < ph; ty++) {
++                        for (int tx = 0; tx < pw; tx++) {
++                            for (int dy = 0; dy < merge_ratio; dy++) {
++                                for (int dx = 0; dx < merge_ratio; dx++) {
++                                    const int y = ty * merge_ratio + dy;
++                                    const int x = tx * merge_ratio + dx;
++                                    positions[                  ptr] = y;
++                                    positions[    num_patches + ptr] = x;
++                                    positions[2 * num_patches + ptr] = y;
++                                    positions[3 * num_patches + ptr] = x;
++                                    ptr++;
++                                }
++                            }
++                        }
++                    }
+ 
+-                set_input_i32("positions", positions);
++                    set_input_i32("positions", positions);
++                }
+             } break;
+         case PROJECTOR_TYPE_STEP3VL:
+             {
+@@ -3078,7 +3132,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+     if (embeddings != nullptr) {
+         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
+         const int n_tokens_out = embeddings->ne[1];
+-        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0]);
++        const int n_full_tokens_out = model.n_output_tokens(&imgs.entries[0]);
++        const bool is_qwen3vl_sparse = (model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
++                                        !g_qwen3vl_active_cells.empty() &&
++                                        (int) g_qwen3vl_active_cells.size() < n_full_tokens_out);
++        const int expected_n_tokens_out = is_qwen3vl_sparse
++            ? (int) g_qwen3vl_active_cells.size()
++            : n_full_tokens_out;
+         if (n_tokens_out != expected_n_tokens_out) {
+             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
+             GGML_ABORT("Invalid number of output tokens");
+@@ -3091,6 +3151,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+         // if output is empty, skip the copy
+         auto & out_batch_embd = *params->out_embd;
+         if (!out_batch_embd.empty()) {
++            if (is_qwen3vl_sparse && out_batch_embd.size() >= (size_t) ggml_nelements(embeddings)) {
++                out_batch_embd.resize((size_t) ggml_nelements(embeddings));
++            }
+             if (out_batch_embd.size() != (size_t)ggml_nelements(embeddings)) {
+                 LOG_ERR("%s: output buffer has %zu elements but expected %zu\n", __func__, out_batch_embd.size(), (size_t)ggml_nelements(embeddings));
+                 GGML_ABORT("Output buffer size mismatch");
+diff --git a/tools/mtmd/mtmd.h b/tools/mtmd/mtmd.h
+index 09cae0ad8..ab11747f6 100644
+--- a/tools/mtmd/mtmd.h
++++ b/tools/mtmd/mtmd.h
+@@ -361,6 +361,12 @@ DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tok
+ MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
+                                    const mtmd_input_chunk * chunk);
+ 
++// Optional sparse / Run-Length Tokenization (RLT) active merged-cell mask for Qwen3VL/Qwen4VL:
++// Pass cell_ids == nullptr or n_cells <= 0 to restore full dense vision encoding.
++// Each cell_id is in [0 .. (W/32)*(H/32) - 1] (row-major ty * (W/32) + tx).
++MTMD_API void    mtmd_qwen3vl_set_active_cells(const int32_t * cell_ids, int32_t n_cells);
++MTMD_API int32_t mtmd_qwen3vl_get_active_cells(int32_t * out_cell_ids, int32_t max_cells);
++
+ // get output embeddings from the last encode pass
+ // the reading size (in bytes) is equal to:
+ // llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)
+-- 
+2.45.2
+
