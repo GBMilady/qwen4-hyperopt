@@ -1,0 +1,33 @@
+From 12a58d5c60bbd60e40207e01581c076d58b2e627 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:04:56 -0500
+Subject: [PATCH] Patch 0095b: Support upstream mtmd_output direct backend
+ buffer for Qwen3VL sparse RLT
+
+---
+ tools/mtmd/mtmd-subcontext.cpp | 9 ++++-----
+ 1 file changed, 4 insertions(+), 5 deletions(-)
+
+diff --git a/tools/mtmd/mtmd-subcontext.cpp b/tools/mtmd/mtmd-subcontext.cpp
+index 4e879b1fc..fa9a00900 100644
+--- a/tools/mtmd/mtmd-subcontext.cpp
++++ b/tools/mtmd/mtmd-subcontext.cpp
+@@ -3372,11 +3372,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
+         auto & out_batch_embd = *params->out_embd;
+         const size_t n_embd_elements = (size_t) ggml_nelements(embeddings);
+         if (params->output) {
+-            const size_t n_elements = params->output->n_elements;
+-            if (is_qwen3vl_sparse && n_elements != n_embd_elements) {
+-                LOG_ERR("%s: sparse qwen3vl output size mismatch with direct backend output (%zu vs %zu)\n",
+-                        __func__, n_elements, n_embd_elements);
+-                GGML_ABORT("Sparse qwen3vl output buffer size mismatch");
++            size_t n_elements = params->output->n_elements;
++            if (is_qwen3vl_sparse && n_elements >= n_embd_elements) {
++                params->output->n_elements = n_embd_elements;
++                n_elements = n_embd_elements;
+             }
+             if (n_elements > 0) {
+                 if (n_elements != n_embd_elements) {
+-- 
+2.45.2
+
