@@ -238,6 +238,7 @@ cmd_deploy() {
     [[ -f "$src_bin/default.metallib" ]] && cp -p "$src_bin/default.metallib" "$rel_dir/bin/"
     cp -a "$src_bin"/lib*.dylib "$rel_dir/lib/"
     for b in "$rel_dir"/bin/*; do
+        [[ "$b" == *.metallib ]] && continue
         fix_rpath "$b" "@loader_path/../lib"
     done
     for l in "$rel_dir"/lib/*.dylib; do

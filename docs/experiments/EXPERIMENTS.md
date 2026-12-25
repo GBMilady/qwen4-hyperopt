@@ -1288,3 +1288,16 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - *Hardware Guard Caught Live:* `MSR_ASE_CORE` rejects downscales (`4K → 1024×576`) with `kIOReturnBadArgument`, while standard `MSR16` downscale already yields `0 LSB` ringing (`6.061 ms` / `165.0 FPS`) — scoped strictly to upscale passes with automatic fallback to standard `ForceMaxSpeed`.
   4. **Honest Negative Control (`Q5_K` `384B` 3×128B-Pair Slab Padding — FALSIFIED & REVERTED):**
      - Padding `Q5_0`/`Q5_K` `320 B` (8 K-steps) to `384 B` to eliminate the trailing `pair=0` `64B` `AMX_LDX` regressed `Q5_K` `256×4096×4096` **`-22.4%`** (`1,556.6 → 1,208.7 GFLOPS` on `BLAS`; `-4.2%` to `-26%` on `CPU`), raising cycles `+33.5%` (`21.31G → 28.45G`), `LD_UOP` `+13.3%`, and `L1D_MLD` `+2.6%` due to `+20%` dead-zero slab bloat. Reverted cleanly; kept universal `128B` alignment on all `PackedAct` & scratch buffers.
+
+---
+
+### E063 — Patch `0104` (`3a997c4aa`): Promotion of `AMX_MATFP BF16→FP32`, Signed `AMX_MATINT Q4_0` & Upscale-Scoped `MSR_ASE_CORE` + Prod `:18440` Rollout
+- **Date:** 2026-12-25 (`Apple M3 Pro 36 GB`, `llama.cpp` `m3pro-hyperopt @ 3a997c4aa`, exported as `patches/0110-Patch-0104-Native-AMX-MATFP-BF16-Signed-AMX-MATINT-Q4-MSR-ASE.patch`)
+- **Status:** **KEEP & DEPLOYED (`p0104-3a997c4aa` live on `:18440`)**
+- **Promoted Changes (`2` files, `+526/-72` lines; plus `deploy/macos/qwen4-ctl` `*.metallib` guard on `fix_rpath`):**
+  1. Native `AMX_MATFP BF16→FP32` (`ggml-amx-genlut.cpp`, default ON, `GGML_AMX_GENLUT_BF16=0|1`, `blas_max_m=16384` for `BF16`, L2-blocked `mt`-outer/`nt`-inner, NEON 4-wide RNE packing, `128B` alignment, lock-free `BLAS` `next_nt` work-stealing).
+  2. Opt-in signed `AMX_MATINT s8×s8→s16` (`ggml-amx-genlut.cpp`, `GGML_AMX_Q4_MATINT=1`, `32×64 = 4,096 ops/inst` for bounded `Q4_0` `K=32`).
+  3. Opt-in upscale-scoped `MSR_ASE_CORE` (`tools/mtmd/mtmd-hw-apple.mm`, `MTMD_APPLE_HW_MSR_ASE=1`, `DirectionalScalingEnable=@YES` on upscale passes + automatic `ForceMaxSpeed` fallback).
+- **Prod Build Verification & Live `:18440` Receipts:**
+  - `test-backend-ops` (`948/948` PASS): `BF16` **`414/414` CPU + `4/4` BLAS**, `Q4_0 (GGML_AMX_Q4_MATINT=1)` **`131/131` CPU + `3/3` BLAS**, `Q4_K` **`159/159` CPU**, `Q5_K` **`101/101` CPU**, `Q8_0` **`136/136` CPU**.
+  - Live prod `:18440` (`p0104-3a997c4aa`, `4` cached `.state` files = `2,970.9 MiB` preserved): clean socket-activated cold wake, `100%` deterministic greedy code completion (`192/192` tok, `57.62 t/s` non-thinking `sha=2607bed242864d13`), and exact verbatim vision OCR (`ggml-gh-bot` + both bullet headings verbatim).
