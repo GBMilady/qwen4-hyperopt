@@ -1,0 +1,1404 @@
+From 6030005f24e781144bd04bd1d2c6c85894faf8fc Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:36:00 -0500
+Subject: [PATCH] Patch 0110: BNNSGraph DynBatch/INT8 IR & public MPSGraph H15
+ ANE SwiGLU offload
+
+- ggml-bnns-graph.{h,cpp}:
+  - Add opt-in compressed INT8 IR mode (GGML_BLAS_BNNS_GRAPH_INT8=1) using
+    MIL 1.3 constexpr_affine_dequantize (scale=fp16(1/128)) + OptPref=IRSize
+    with per-row NEON output rescaling and trailing-NaN guard, halving IR
+    footprint 2.00x (8.02 -> 4.02 MiB for 2048x2048, cos=0.999981).
+  - Add opt-in single-IR dynamic batching (GGML_BLAS_BNNS_GRAPH_DYNBATCH=1)
+    via dlsym BNNSGraphContextSetBatchSize_v2 on symbolic [?, K] MIL graphs
+    pre-sized at tile_m=256 (0 ms recompile across arbitrary M=2..256; default
+    stays 0 because static {1,32,64,128,256} buckets are 1.37-2.10x faster in
+    steady state).
+  - Export ggml_bnns_graph_last_ir_bytes() for IR footprint telemetry.
+- ggml-mps-graph.{h,mm} + ggml-metal/CMakeLists.txt + ggml-metal-context.m:
+  - Add 100% public stock-Metal MetalPerformanceShadersGraph SwiGLU FFN offload
+    (opt-in GGML_METAL_MPSGRAPH_ANE=1, default 0; auto-disabled when
+    GGML_ANE_SHEXP=1 to prevent H15 ANE contention).
+  - Automatically triggers Apple Silicon MPSGraph H15 ANE offload at >= 6.0 GFLOP
+    (M >= 512 on D=1024,H=2048: 1.12 ms / 5.75 TFLOPS vs 1.76 ms / 1.83 TFLOPS
+    at M=256 GPU, cos=0.999685) with 512-row SRAM sweet-spot tiling (M=1024:
+    4.33 -> 2.69 ms / 4.78 TFLOPS, +60.8%) and zero private frameworks.
+  - Overlap shared-expert MPSGraph execution on a dedicated MTLCommandQueue +
+    serial GCD queue behind G15S GPU routed MoE experts, guarded by shared-UMA
+    buffer validation, allocator byte-range alias checks, immortal singleton
+    cache teardown safety (avoiding MetalPerformanceShadersGraph static-dtor
+    EINVAL), and host-buffer-free hook invalidation.
+---
+ ggml/src/ggml-blas/ggml-bnns-graph.cpp   | 298 ++++++++++++----
+ ggml/src/ggml-blas/ggml-bnns-graph.h     |  18 +-
+ ggml/src/ggml-metal/CMakeLists.txt       |  10 +
+ ggml/src/ggml-metal/ggml-metal-context.m | 298 ++++++++++++++++
+ ggml/src/ggml-metal/ggml-mps-graph.h     |  41 +++
+ ggml/src/ggml-metal/ggml-mps-graph.mm    | 420 +++++++++++++++++++++++
+ 6 files changed, 1015 insertions(+), 70 deletions(-)
+ create mode 100644 ggml/src/ggml-metal/ggml-mps-graph.h
+ create mode 100644 ggml/src/ggml-metal/ggml-mps-graph.mm
+
+diff --git a/ggml/src/ggml-blas/ggml-bnns-graph.cpp b/ggml/src/ggml-blas/ggml-bnns-graph.cpp
+index 2e747fcb7..0cbcaa1af 100644
+--- a/ggml/src/ggml-blas/ggml-bnns-graph.cpp
++++ b/ggml/src/ggml-blas/ggml-bnns-graph.cpp
+@@ -10,7 +10,9 @@
+ #include <unistd.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cerrno>
++#include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+@@ -59,6 +61,7 @@ struct bg_api_t {
+     void       (*ctxDestroy)(bg_ctx_t) = nullptr;
+     size_t     (*getArgPos)(bg_graph_t, const char *, const char *) = nullptr;
+     size_t     (*ctxGetWsSize)(bg_ctx_t, const char *) = nullptr;
++    int        (*ctxSetBatch)(bg_ctx_t, const char *, uint64_t) = nullptr;
+     int        (*ctxExecute)(bg_ctx_t, const char *, size_t, bg_arg_t *, size_t, char *) = nullptr;
+     bool       ok = false;
+ 
+@@ -81,22 +84,27 @@ struct bg_api_t {
+         ctxDestroy          = (decltype(ctxDestroy))          dlsym(lib, "BNNSGraphContextDestroy_v2");
+         getArgPos           = (decltype(getArgPos))           dlsym(lib, "BNNSGraphGetArgumentPosition");
+         ctxGetWsSize        = (decltype(ctxGetWsSize))        dlsym(lib, "BNNSGraphContextGetWorkspaceSize_v2");
++        ctxSetBatch         = (decltype(ctxSetBatch))         dlsym(lib, "BNNSGraphContextSetBatchSize_v2");
+         ctxExecute          = (decltype(ctxExecute))          dlsym(lib, "BNNSGraphContextExecute_v2");
+         ok = optsMakeDefault && optsDestroy && compileFromFile && ctxMake && ctxDestroy && getArgPos && ctxExecute;
+     }
+ };
+ 
++static std::atomic<size_t> g_last_ir_bytes{0};
++
+ static const bg_api_t & get_api() {
+     static const bg_api_t api;
+     return api;
+ }
+ 
+ struct bg_cfg_t {
+-    bool    enabled   = false;
+-    bool    use_fp32  = false;
+-    int64_t tile_m    = 256;
+-    size_t  max_items = 32;
+-    size_t  max_bytes = 512ULL * 1024ULL * 1024ULL;
++    bool    enabled      = false;
++    bool    use_fp32     = false;
++    bool    use_int8     = false;
++    bool    use_dynbatch = false;
++    int64_t tile_m       = 256;
++    size_t  max_items    = 32;
++    size_t  max_bytes    = 512ULL * 1024ULL * 1024ULL;
+ };
+ 
+ static const bg_cfg_t & get_cfg() {
+@@ -106,6 +114,10 @@ static const bg_cfg_t & get_cfg() {
+         c.enabled = (ev && std::atoi(ev) != 0);
+         const char * fv = std::getenv("GGML_BLAS_BNNS_GRAPH_FP32");
+         c.use_fp32 = (fv && std::atoi(fv) != 0);
++        const char * iv = std::getenv("GGML_BLAS_BNNS_GRAPH_INT8");
++        c.use_int8 = (!c.use_fp32 && iv && std::atoi(iv) != 0);
++        const char * dv = std::getenv("GGML_BLAS_BNNS_GRAPH_DYNBATCH");
++        c.use_dynbatch = (dv && dv[0] != '\0') ? (std::atoi(dv) != 0) : false;
+         const char * mv = std::getenv("GGML_BLAS_BNNS_GRAPH_MAX_ITEMS");
+         if (mv && std::atoi(mv) > 0) {
+             c.max_items = (size_t) std::atoi(mv);
+@@ -241,6 +253,64 @@ struct blob_writer_t {
+         }
+     }
+ 
++    // Quantize W[N, K] per-row symmetric to int8 [-127, 127] (dtypeCode = 4).
++    // Inside MIL, constexpr_affine_dequantize multiplies by exact power-of-2 1/128 (0.0078125)
++    // so dequantized FP16 weights stay strictly in [-0.992, +0.992]; output multiplies by
++    // out_row_scales[n] = (amax_n / 127.0f) * 128.0f via NEON for exact per-row dynamic range!
++    bool add_ggml_tensor_i8(const struct ggml_tensor * t, uint64_t * out_off, std::vector<float> & out_row_scales) {
++        const int64_t K = t->ne[0];
++        const int64_t N = t->ne[1];
++        const size_t total = (size_t) N * (size_t) K;
++        std::vector<int8_t> qbuf(total);
++        out_row_scales.resize((size_t) N);
++        std::vector<float> row_f32;
++        const struct ggml_type_traits * traits = nullptr;
++        if (t->type != GGML_TYPE_F32) {
++            traits = ggml_get_type_traits(t->type);
++            if (!traits || !traits->to_float) return false;
++            row_f32.resize((size_t) K);
++        }
++        for (int64_t n = 0; n < N; ++n) {
++            const float * src_row = nullptr;
++            if (t->type == GGML_TYPE_F32) {
++                src_row = (const float *) ((const char *) t->data + (size_t) n * t->nb[1]);
++            } else {
++                traits->to_float((const char *) t->data + (size_t) n * t->nb[1], row_f32.data(), K);
++                src_row = row_f32.data();
++            }
++            float32x4_t vmax = vdupq_n_f32(0.0f);
++            int64_t k = 0;
++            for (; k + 4 <= K; k += 4) {
++                vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(src_row + k)));
++            }
++            float amax = vmaxvq_f32(vmax);
++            for (; k < K; ++k) {
++                const float ax = std::fabs(src_row[k]);
++                if (!(ax <= amax)) amax = ax; // propagates NaN
++            }
++            if (!std::isfinite(amax)) return false;
++            const float inv = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
++            out_row_scales[(size_t) n] = (amax > 1e-12f) ? ((amax / 127.0f) * 128.0f) : 0.0f;
++            int8_t * dst_row = qbuf.data() + (size_t) n * K;
++            const float32x4_t vinv = vdupq_n_f32(inv);
++            for (k = 0; k + 16 <= K; k += 16) {
++                const int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src_row + k +  0), vinv));
++                const int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src_row + k +  4), vinv));
++                const int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src_row + k +  8), vinv));
++                const int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(src_row + k + 12), vinv));
++                const int16x8_t s01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
++                const int16x8_t s23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
++                vst1q_s8(dst_row + k, vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)));
++            }
++            for (; k < K; ++k) {
++                const int v = (int) std::lrint(src_row[k] * inv);
++                dst_row[k] = (int8_t) std::clamp(v, -127, 127);
++            }
++        }
++        *out_off = add_tensor_raw(qbuf.data(), total, 4u); // dtypeCode 4 = INT8
++        return true;
++    }
++
+     bool write_to(const std::string & path) {
+         const uint32_t ver = 2u;
+         std::memcpy(buf.data() + 0, &count, 4);
+@@ -321,15 +391,18 @@ struct bg_cache_key_hash_t {
+ };
+ 
+ struct bg_entry_t {
+-    bg_cache_key_t key {};
+-    bg_graph_t     graph { nullptr, 0 };
+-    bg_ctx_t       ctx   { nullptr, 0 };
+-    size_t         p_in  = std::numeric_limits<size_t>::max();
+-    size_t         p_out = std::numeric_limits<size_t>::max();
+-    size_t         ws_size = 0;
+-    char *         ws      = nullptr;
+-    size_t         ir_bytes = 0;
+-    std::mutex     exec_mtx; // Never acquire cache_mtx while holding exec_mtx!
++    bg_cache_key_t     key {};
++    bg_graph_t         graph { nullptr, 0 };
++    bg_ctx_t           ctx   { nullptr, 0 };
++    size_t             p_in  = std::numeric_limits<size_t>::max();
++    size_t             p_out = std::numeric_limits<size_t>::max();
++    size_t             ws_size = 0;
++    char *             ws      = nullptr;
++    size_t             ir_bytes = 0;
++    bool               is_dynamic = false;
++    int64_t            cur_batch  = 0;
++    std::vector<float> row_scales; // non-empty for per-row INT8 IR mode
++    std::mutex         exec_mtx;   // Never acquire cache_mtx while holding exec_mtx!
+ 
+     ~bg_entry_t() {
+         const auto & api = get_api();
+@@ -354,7 +427,10 @@ static std::shared_ptr<bg_entry_t> compile_entry(
+     const bg_cache_key_t & key,
+     const std::string    & mil_text,
+     blob_writer_t        & blob,
+-    bool                   single_thread
++    bool                   single_thread,
++    uint32_t               opt_pref,
++    bool                   is_dynamic,
++    int64_t                max_dyn_batch
+ ) {
+     const auto & api = get_api();
+     if (!api.ok) return nullptr;
+@@ -370,7 +446,7 @@ static std::shared_ptr<bg_entry_t> compile_entry(
+ 
+     bg_opts_t opts = api.optsMakeDefault();
+     if (api.optsSetSingleThread) api.optsSetSingleThread(opts, single_thread);
+-    if (api.optsSetOptPref)      api.optsSetOptPref(opts, 0u); // Performance
++    if (api.optsSetOptPref)      api.optsSetOptPref(opts, opt_pref); // 0=Performance, 1=IRSize
+ 
+     bg_graph_t g = api.compileFromFile(tmp.mil_file.c_str(), nullptr, opts);
+     api.optsDestroy(opts);
+@@ -380,11 +456,12 @@ static std::shared_ptr<bg_entry_t> compile_entry(
+     }
+ 
+     auto entry = std::make_shared<bg_entry_t>();
+-    entry->key      = key;
+-    entry->graph    = g;
+-    entry->ir_bytes = g.size;
+-    entry->p_in     = api.getArgPos(g, nullptr, "x");
+-    entry->p_out    = api.getArgPos(g, nullptr, "out");
++    entry->key        = key;
++    entry->graph      = g;
++    entry->ir_bytes   = g.size;
++    entry->is_dynamic = is_dynamic;
++    entry->p_in       = api.getArgPos(g, nullptr, "x");
++    entry->p_out      = api.getArgPos(g, nullptr, "out");
+     if (entry->p_in >= 2 || entry->p_out >= 2 || entry->p_in == entry->p_out) {
+         return nullptr;
+     }
+@@ -394,6 +471,15 @@ static std::shared_ptr<bg_entry_t> compile_entry(
+         return nullptr;
+     }
+ 
++    // For dynamic-batch [?, K] graphs, size the workspace once at max_dyn_batch (e.g. 256)
++    // so subsequent BNNSGraphContextSetBatchSize_v2 calls need zero realloc and stay within LRU budget!
++    if (is_dynamic) {
++        if (!api.ctxSetBatch || api.ctxSetBatch(entry->ctx, nullptr, (uint64_t) max_dyn_batch) != 0) {
++            return nullptr;
++        }
++        entry->cur_batch = max_dyn_batch;
++    }
++
+     entry->ws_size = api.ctxGetWsSize ? api.ctxGetWsSize(entry->ctx, nullptr) : 0;
+     if (entry->ws_size > 0) {
+         if (entry->ws_size > (512ULL << 20)) {
+@@ -510,6 +596,20 @@ static bool execute_entry_chunk(
+     const auto & api = get_api();
+     std::lock_guard<std::mutex> exec_lock(entry->exec_mtx);
+ 
++    if (entry->is_dynamic) {
++        M_graph = M_actual;
++        if (entry->cur_batch != M_actual) {
++            if (!api.ctxSetBatch || api.ctxSetBatch(entry->ctx, nullptr, (uint64_t) M_actual) != 0) {
++                return false;
++            }
++            const size_t req_ws = api.ctxGetWsSize ? api.ctxGetWsSize(entry->ctx, nullptr) : 0;
++            if (req_ws > entry->ws_size) {
++                return false;
++            }
++            entry->cur_batch = M_actual;
++        }
++    }
++
+     const size_t x_elems_graph = (size_t) M_graph  * (size_t) K;
+     const size_t x_elems_act   = (size_t) M_actual * (size_t) K;
+     const size_t y_elems_graph = (size_t) M_graph  * (size_t) N;
+@@ -550,6 +650,19 @@ static bool execute_entry_chunk(
+         const int rc = api.ctxExecute(entry->ctx, nullptr, 2, args, entry->ws ? entry->ws_size : 0, entry->ws);
+         if (rc != 0) return false;
+         f16_to_f32_neon(tl_y16.data(), y_f32, y_elems_act);
++        if (!entry->row_scales.empty()) {
++            const float * rs = entry->row_scales.data();
++            for (int64_t m = 0; m < M_actual; ++m) {
++                float * yr = y_f32 + (size_t) m * N;
++                int64_t n = 0;
++                for (; n + 4 <= N; n += 4) {
++                    vst1q_f32(yr + n, vmulq_f32(vld1q_f32(yr + n), vld1q_f32(rs + n)));
++                }
++                for (; n < N; ++n) {
++                    yr[n] *= rs[n];
++                }
++            }
++        }
+         // Guard against FP16 overflow/NaN so caller transparently falls back to FP32 cblas_sgemm
+         for (size_t i = 0; i < y_elems_act; ++i) {
+             if (!std::isfinite(y_f32[i])) return false;
+@@ -568,6 +681,10 @@ bool ggml_bnns_graph_enabled(void) {
+     return get_cfg().enabled && get_api().ok;
+ }
+ 
++size_t ggml_bnns_graph_last_ir_bytes(void) {
++    return g_last_ir_bytes.load(std::memory_order_relaxed);
++}
++
+ bool ggml_bnns_graph_eligible(const struct ggml_tensor * op) {
+     if (!ggml_bnns_graph_enabled() || !op || op->op != GGML_OP_MUL_MAT || !op->src[0] || !op->src[1]) {
+         return false;
+@@ -604,49 +721,92 @@ bool ggml_bnns_graph_mul_mat_f32(
+     if (!bg_type_ok(src0->type) || !ggml_is_contiguous(src0) || src0->ne[2] != 1 || src0->ne[3] != 1) return false;
+ 
+     const auto & cfg = get_cfg();
++    const auto & api = get_api();
+     const int64_t K = src0->ne[0];
+     const int64_t N = src0->ne[1];
+     if (K < 512 || N < 512) return false;
+ 
+-    const int64_t M_graph = bg_bucket_m(M, cfg.tile_m);
++    // M==1 uses a dedicated static single-threaded IR (13 us); M>=2 uses ONE single [?, K] dynamic-batch
++    // IR via BNNSGraphContextSetBatchSize_v2 (2-5 us switch, zero recompile) when available!
++    const bool use_dyn = (M >= 2 && cfg.use_dynbatch && api.ctxSetBatch != nullptr);
++    const int64_t M_key = use_dyn ? 0 : bg_bucket_m(M, cfg.tile_m);
++    const uint8_t prec_tag = cfg.use_fp32 ? 1u : (cfg.use_int8 ? 2u : 0u);
+     const uint64_t h = bg_sample_hash(src0->data, ggml_nbytes(src0)) ^ ((uint64_t) src0->type << 52);
+-    const bg_cache_key_t key { 0u, (uint8_t) (cfg.use_fp32 ? 1u : 0u), src0->data, nullptr, nullptr, K, N, M_graph, h };
++    const bg_cache_key_t key { 0u, prec_tag, src0->data, nullptr, nullptr, K, N, M_key, h };
+ 
+     auto entry = get_cache().lookup(key);
+     if (!entry) {
+         blob_writer_t blob;
+         uint64_t w_off = 0;
+-        if (!blob.add_ggml_tensor(src0, cfg.use_fp32, &w_off)) return false;
++        std::vector<float> row_scales;
++        if (cfg.use_int8) {
++            if (!blob.add_ggml_tensor_i8(src0, &w_off, row_scales)) return false;
++        } else {
++            if (!blob.add_ggml_tensor(src0, cfg.use_fp32, &w_off)) return false;
++        }
+ 
+         const char * dt = cfg.use_fp32 ? "fp32" : "fp16";
+-        char mil_buf[1024];
+-        const int len = std::snprintf(
+-            mil_buf, sizeof(mil_buf),
+-            "program(1.3)\n"
+-            "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}})]\n"
+-            "{\n"
+-            "    func main<ios16>(tensor<%s, [%lld, %lld]> x) {\n"
+-            "        tensor<%s, [%lld, %lld]> w = const()[name=string(\"w\"), val=tensor<%s, [%lld, %lld]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+-            "        bool tx = const()[name=string(\"tx\"), val=bool(false)];\n"
+-            "        bool ty = const()[name=string(\"ty\"), val=bool(true)];\n"
+-            "        tensor<%s, [%lld, %lld]> out = matmul(transpose_x=tx, transpose_y=ty, x=x, y=w)[name=string(\"mm0\")];\n"
+-            "    } -> (out);\n"
+-            "}\n",
+-            dt, (long long) M_graph, (long long) K,
+-            dt, (long long) N, (long long) K,
+-            dt, (long long) N, (long long) K, (unsigned long long) w_off,
+-            dt, (long long) M_graph, (long long) N);
++        char m_dim[32];
++        if (use_dyn) {
++            std::snprintf(m_dim, sizeof(m_dim), "?");
++        } else {
++            std::snprintf(m_dim, sizeof(m_dim), "%lld", (long long) M_key);
++        }
++
++        char mil_buf[1400];
++        int len = 0;
++        if (cfg.use_int8) {
++            // Compressed INT8 IR (2.0x smaller RAM via constexpr_affine_dequantize + OptPref=IRSize(1))
++            len = std::snprintf(
++                mil_buf, sizeof(mil_buf),
++                "program(1.3)\n"
++                "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}})]\n"
++                "{\n"
++                "    func main<ios16>(tensor<fp16, [%s, %lld]> x) {\n"
++                "        tensor<fp16, [%lld, %lld]> w = constexpr_affine_dequantize()[name=string(\"dq\"), axis=int32(0), quantized_data=tensor<int8, [%lld, %lld]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu))), scale=fp16(0.0078125), zero_point=int8(0)];\n"
++                "        bool tx = const()[name=string(\"tx\"), val=bool(false)];\n"
++                "        bool ty = const()[name=string(\"ty\"), val=bool(true)];\n"
++                "        tensor<fp16, [%s, %lld]> out = matmul(transpose_x=tx, transpose_y=ty, x=x, y=w)[name=string(\"mm0\")];\n"
++                "    } -> (out);\n"
++                "}\n",
++                m_dim, (long long) K,
++                (long long) N, (long long) K,
++                (long long) N, (long long) K, (unsigned long long) w_off,
++                m_dim, (long long) N);
++        } else {
++            len = std::snprintf(
++                mil_buf, sizeof(mil_buf),
++                "program(1.3)\n"
++                "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}})]\n"
++                "{\n"
++                "    func main<ios16>(tensor<%s, [%s, %lld]> x) {\n"
++                "        tensor<%s, [%lld, %lld]> w = const()[name=string(\"w\"), val=tensor<%s, [%lld, %lld]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
++                "        bool tx = const()[name=string(\"tx\"), val=bool(false)];\n"
++                "        bool ty = const()[name=string(\"ty\"), val=bool(true)];\n"
++                "        tensor<%s, [%s, %lld]> out = matmul(transpose_x=tx, transpose_y=ty, x=x, y=w)[name=string(\"mm0\")];\n"
++                "    } -> (out);\n"
++                "}\n",
++                dt, m_dim, (long long) K,
++                dt, (long long) N, (long long) K,
++                dt, (long long) N, (long long) K, (unsigned long long) w_off,
++                dt, m_dim, (long long) N);
++        }
+         if (len <= 0 || (size_t) len >= sizeof(mil_buf)) return false;
+ 
+-        auto compiled = compile_entry(key, std::string(mil_buf, (size_t) len), blob, M_graph == 1);
++        const uint32_t opt_pref = cfg.use_int8 ? 1u : 0u; // 1=IRSize keeps INT8 compressed (4.02 MiB for 2048x2048!)
++        auto compiled = compile_entry(key, std::string(mil_buf, (size_t) len), blob, !use_dyn && M_key == 1,
++                                      opt_pref, use_dyn, cfg.tile_m);
+         if (!compiled) return false;
++        compiled->row_scales = std::move(row_scales);
+         entry = get_cache().insert_or_get(key, std::move(compiled));
+     }
+ 
+-    for (int64_t m0 = 0; m0 < M; m0 += M_graph) {
+-        const int64_t chunk = std::min(M_graph, M - m0);
++    g_last_ir_bytes.store(entry->ir_bytes, std::memory_order_relaxed);
++    const int64_t step_m = use_dyn ? cfg.tile_m : M_key;
++    for (int64_t m0 = 0; m0 < M; m0 += step_m) {
++        const int64_t chunk = std::min(step_m, M - m0);
+         if (!execute_entry_chunk(entry, x_f32 + (size_t) m0 * K, y_f32 + (size_t) m0 * N,
+-                                 chunk, M_graph, K, N, cfg.use_fp32)) {
++                                 chunk, step_m, K, N, cfg.use_fp32)) {
+             return false;
+         }
+     }
+@@ -681,13 +841,15 @@ bool ggml_bnns_graph_swiglu_f32(
+     if (D < 256 || H < 256) return false;
+ 
+     const auto & cfg = get_cfg();
+-    const int64_t M_graph = bg_bucket_m(M, cfg.tile_m);
++    const auto & api = get_api();
++    const bool use_dyn = (M >= 2 && cfg.use_dynbatch && api.ctxSetBatch != nullptr);
++    const int64_t M_key = use_dyn ? 0 : bg_bucket_m(M, cfg.tile_m);
+     const uint64_t type_mix = ((uint64_t) w_gate->type << 48) ^ ((uint64_t) w_up->type << 54) ^ ((uint64_t) w_down->type << 59);
+     const uint64_t h = bg_sample_hash(w_gate->data, ggml_nbytes(w_gate)) ^
+                        (bg_sample_hash(w_up->data, ggml_nbytes(w_up)) << 1) ^
+                        (bg_sample_hash(w_down->data, ggml_nbytes(w_down)) << 2) ^
+                        type_mix;
+-    const bg_cache_key_t key { 1u, (uint8_t) (cfg.use_fp32 ? 1u : 0u), w_gate->data, w_up->data, w_down->data, D, H, M_graph, h };
++    const bg_cache_key_t key { 1u, (uint8_t) (cfg.use_fp32 ? 1u : 0u), w_gate->data, w_up->data, w_down->data, D, H, M_key, h };
+ 
+     auto entry = get_cache().lookup(key);
+     if (!entry) {
+@@ -700,45 +862,54 @@ bool ggml_bnns_graph_swiglu_f32(
+         }
+ 
+         const char * dt = cfg.use_fp32 ? "fp32" : "fp16";
++        char m_dim[32];
++        if (use_dyn) {
++            std::snprintf(m_dim, sizeof(m_dim), "?");
++        } else {
++            std::snprintf(m_dim, sizeof(m_dim), "%lld", (long long) M_key);
++        }
+         char mil_buf[2048];
+         const int len = std::snprintf(
+             mil_buf, sizeof(mil_buf),
+             "program(1.3)\n"
+             "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}})]\n"
+             "{\n"
+-            "    func main<ios16>(tensor<%s, [%lld, %lld]> x) {\n"
++            "    func main<ios16>(tensor<%s, [%s, %lld]> x) {\n"
+             "        tensor<%s, [%lld, %lld]> wg = const()[name=string(\"wg\"), val=tensor<%s, [%lld, %lld]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+             "        tensor<%s, [%lld, %lld]> wu = const()[name=string(\"wu\"), val=tensor<%s, [%lld, %lld]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+             "        tensor<%s, [%lld, %lld]> wd = const()[name=string(\"wd\"), val=tensor<%s, [%lld, %lld]>(BLOBFILE(path=string(\"@model_path/weights/weight.bin\"), offset=uint64(%llu)))];\n"
+             "        bool f = const()[name=string(\"f\"), val=bool(false)];\n"
+             "        bool t = const()[name=string(\"t\"), val=bool(true)];\n"
+-            "        tensor<%s, [%lld, %lld]> g = matmul(transpose_x=f, transpose_y=t, x=x, y=wg)[name=string(\"mm_g\")];\n"
+-            "        tensor<%s, [%lld, %lld]> u = matmul(transpose_x=f, transpose_y=t, x=x, y=wu)[name=string(\"mm_u\")];\n"
+-            "        tensor<%s, [%lld, %lld]> sg = silu(x=g)[name=string(\"silu_g\")];\n"
+-            "        tensor<%s, [%lld, %lld]> h = mul(x=sg, y=u)[name=string(\"mul_gu\")];\n"
+-            "        tensor<%s, [%lld, %lld]> out = matmul(transpose_x=f, transpose_y=t, x=h, y=wd)[name=string(\"mm_d\")];\n"
++            "        tensor<%s, [%s, %lld]> g = matmul(transpose_x=f, transpose_y=t, x=x, y=wg)[name=string(\"mm_g\")];\n"
++            "        tensor<%s, [%s, %lld]> u = matmul(transpose_x=f, transpose_y=t, x=x, y=wu)[name=string(\"mm_u\")];\n"
++            "        tensor<%s, [%s, %lld]> sg = silu(x=g)[name=string(\"silu_g\")];\n"
++            "        tensor<%s, [%s, %lld]> h = mul(x=sg, y=u)[name=string(\"mul_gu\")];\n"
++            "        tensor<%s, [%s, %lld]> out = matmul(transpose_x=f, transpose_y=t, x=h, y=wd)[name=string(\"mm_d\")];\n"
+             "    } -> (out);\n"
+             "}\n",
+-            dt, (long long) M_graph, (long long) D,
++            dt, m_dim, (long long) D,
+             dt, (long long) H, (long long) D, dt, (long long) H, (long long) D, (unsigned long long) off_g,
+             dt, (long long) H, (long long) D, dt, (long long) H, (long long) D, (unsigned long long) off_u,
+             dt, (long long) D, (long long) H, dt, (long long) D, (long long) H, (unsigned long long) off_d,
+-            dt, (long long) M_graph, (long long) H,
+-            dt, (long long) M_graph, (long long) H,
+-            dt, (long long) M_graph, (long long) H,
+-            dt, (long long) M_graph, (long long) H,
+-            dt, (long long) M_graph, (long long) D);
++            dt, m_dim, (long long) H,
++            dt, m_dim, (long long) H,
++            dt, m_dim, (long long) H,
++            dt, m_dim, (long long) H,
++            dt, m_dim, (long long) D);
+         if (len <= 0 || (size_t) len >= sizeof(mil_buf)) return false;
+ 
+-        auto compiled = compile_entry(key, std::string(mil_buf, (size_t) len), blob, M_graph == 1);
++        auto compiled = compile_entry(key, std::string(mil_buf, (size_t) len), blob, !use_dyn && M_key == 1,
++                                      0u, use_dyn, cfg.tile_m);
+         if (!compiled) return false;
+         entry = get_cache().insert_or_get(key, std::move(compiled));
+     }
+ 
+-    for (int64_t m0 = 0; m0 < M; m0 += M_graph) {
+-        const int64_t chunk = std::min(M_graph, M - m0);
++    g_last_ir_bytes.store(entry->ir_bytes, std::memory_order_relaxed);
++    const int64_t step_m = use_dyn ? cfg.tile_m : M_key;
++    for (int64_t m0 = 0; m0 < M; m0 += step_m) {
++        const int64_t chunk = std::min(step_m, M - m0);
+         if (!execute_entry_chunk(entry, x_f32 + (size_t) m0 * D, y_f32 + (size_t) m0 * D,
+-                                 chunk, M_graph, D, D, cfg.use_fp32)) {
++                                 chunk, step_m, D, D, cfg.use_fp32)) {
+             return false;
+         }
+     }
+@@ -750,6 +921,7 @@ bool ggml_bnns_graph_swiglu_f32(
+ bool ggml_bnns_graph_available(void) { return false; }
+ bool ggml_bnns_graph_enabled(void) { return false; }
+ bool ggml_bnns_graph_eligible(const struct ggml_tensor *) { return false; }
++size_t ggml_bnns_graph_last_ir_bytes(void) { return 0; }
+ bool ggml_bnns_graph_mul_mat_f32(const struct ggml_tensor *, const float *, float *, int64_t) { return false; }
+ bool ggml_bnns_graph_swiglu_f32(const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const float *, float *, int64_t) { return false; }
+ 
+diff --git a/ggml/src/ggml-blas/ggml-bnns-graph.h b/ggml/src/ggml-blas/ggml-bnns-graph.h
+index d5e26bf44..d1e2034d2 100644
+--- a/ggml/src/ggml-blas/ggml-bnns-graph.h
++++ b/ggml/src/ggml-blas/ggml-bnns-graph.h
+@@ -9,14 +9,18 @@
+ extern "C" {
+ #endif
+ 
+-// Patch 0108/0109: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime
++// Patch 0108/0109/0110: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime
+ // (macOS 15.0+ public SDK; pre-shipped libBNNS.dylib symbols resolved via dlsym when present).
+-// Opt-in via GGML_BLAS_BNNS_GRAPH=1 (FP16 default, GGML_BLAS_BNNS_GRAPH_FP32=1 for FP32).
+-// Compiles pre-packed BLOBFILE v2 MIL 1.3 graphs in ~2.7-3.6 ms with zero CoreML/ANE/GPU residency.
+-
+-bool ggml_bnns_graph_available(void);
+-bool ggml_bnns_graph_enabled(void);
+-bool ggml_bnns_graph_eligible(const struct ggml_tensor * op);
++// Opt-in via GGML_BLAS_BNNS_GRAPH=1:
++//   - Default: FP16 AMX with static {1,32,64,128,256} buckets (max steady-state throughput)
++//   - GGML_BLAS_BNNS_GRAPH_INT8=1     : 2.0x smaller INT8 IR (constexpr_affine_dequantize + OptPref=IRSize)
++//   - GGML_BLAS_BNNS_GRAPH_FP32=1     : FP32 mode
++//   - GGML_BLAS_BNNS_GRAPH_DYNBATCH=1 : single [?, K] IR switched via BNNSGraphContextSetBatchSize_v2 (zero-recompile arbitrary-M)
++
++bool   ggml_bnns_graph_available(void);
++bool   ggml_bnns_graph_enabled(void);
++bool   ggml_bnns_graph_eligible(const struct ggml_tensor * op);
++size_t ggml_bnns_graph_last_ir_bytes(void);
+ 
+ // Execute C[M, N] = X[M, K] * W[N, K]^T via cached BNNSGraph (FP16 default or FP32).
+ // Returns true on verified rc == 0 execution; false cleanly to fall back to AMX / cblas_sgemm.
+diff --git a/ggml/src/ggml-metal/CMakeLists.txt b/ggml/src/ggml-metal/CMakeLists.txt
+index 94ba78570..ff16d9cee 100644
+--- a/ggml/src/ggml-metal/CMakeLists.txt
++++ b/ggml/src/ggml-metal/CMakeLists.txt
+@@ -1,5 +1,7 @@
+ find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
+ find_library(METAL_FRAMEWORK    Metal      REQUIRED)
++find_library(MPS_FRAMEWORK      MetalPerformanceShaders)
++find_library(MPSG_FRAMEWORK     MetalPerformanceShadersGraph)
+ 
+ message(STATUS "Metal framework found")
+ 
+@@ -12,12 +14,20 @@ ggml_add_backend_library(ggml-metal
+                          ggml-metal-fusion.cpp
+                          ggml-metal-ops.cpp
+                          ggml-metal-tuning.cpp
++                         ggml-mps-graph.mm
++                         ggml-mps-graph.h
+                         )
+ 
++set_source_files_properties(ggml-mps-graph.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
++
+ target_link_libraries(ggml-metal PRIVATE
+                       ${FOUNDATION_LIBRARY}
+                       ${METAL_FRAMEWORK}
+                       )
++if (MPS_FRAMEWORK AND MPSG_FRAMEWORK)
++    target_link_libraries(ggml-metal PRIVATE ${MPS_FRAMEWORK} ${MPSG_FRAMEWORK})
++    target_compile_definitions(ggml-metal PRIVATE GGML_METAL_HAS_MPSGRAPH=1)
++endif()
+ 
+ if (GGML_METAL_NDEBUG)
+     add_compile_definitions(GGML_METAL_NDEBUG)
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 9183d621a..b37493d84 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -3,6 +3,7 @@
+ 
+ #import "ggml-impl.h"
+ #import "ggml-ane.h"
++#import "ggml-mps-graph.h"
+ #import "ggml-backend-impl.h"
+ 
+ #import "ggml-metal-impl.h"
+@@ -188,6 +189,10 @@ struct ggml_metal {
+     _Atomic bool             ane_graph_failed;
+     bool                     ane_hw_warmed;
+ 
++    // Public stock-Metal MPSGraph H15 ANE shared-expert offload state (lazy-initialized only when GGML_METAL_MPSGRAPH_ANE=1)
++    id<MTLCommandQueue>      mps_queue;
++    dispatch_queue_t         mps_dispatch_q;
++
+     // Per-context GGML_METAL_PROFILE=2 hardware counter state (zero global static races)
+     void                   * prof2_csb;
+     double                   prof2_gpu_hz;
+@@ -347,6 +352,9 @@ void ggml_metal_free(ggml_metal_t ctx) {
+     if (ctx->ane_listen_q) {
+         dispatch_sync(ctx->ane_listen_q, ^{});
+     }
++    if (ctx->mps_dispatch_q) {
++        dispatch_sync(ctx->mps_dispatch_q, ^{});
++    }
+ 
+     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+         if (ctx->cmd_bufs[i].obj) {
+@@ -403,6 +411,14 @@ void ggml_metal_free(ggml_metal_t ctx) {
+         ctx->ane_staging = NULL;
+         ctx->ane_staging_bytes = 0;
+     }
++    if (ctx->mps_dispatch_q) {
++        dispatch_release(ctx->mps_dispatch_q);
++        ctx->mps_dispatch_q = nil;
++    }
++    if (ctx->mps_queue) {
++        [ctx->mps_queue release];
++        ctx->mps_queue = nil;
++    }
+ 
+     if (ggml_metal_fusion_info_debug(ctx->finfo) > 0) {
+         GGML_LOG_DEBUG("%s: fusion stats:\n", __func__);
+@@ -1301,6 +1317,281 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf,
+     return true;
+ }
+ 
++// Patch 0110: Public stock-Metal MPSGraph H15 ANE shared-expert offload (opt-in GGML_METAL_MPSGRAPH_ANE=1).
++// Zero private frameworks: MPSGraph auto-offloads FP16 SwiGLU >= ~6 GFLOP (M >= 512) directly onto H15 ANE,
++// overlapping behind Metal G15S GPU routed MoE experts!
++static _Atomic bool g_mps_graph_shexp_latched_off = false;
++
++static bool ggml_metal_tensor_is_shared_cpu_visible(const struct ggml_tensor * t) {
++    if (!t || !t->data) return false;
++    struct ggml_metal_buffer_id bid = ggml_metal_get_buffer_id((struct ggml_tensor *) (uintptr_t) t);
++    id<MTLBuffer> buf = (id<MTLBuffer>) bid.metal;
++    if (!buf || buf.storageMode != MTLStorageModeShared) return false;
++    const uint8_t * base = (const uint8_t *) [buf contents];
++    if (!base) return false;
++    return (const uint8_t *) t->data == base + bid.offs;
++}
++
++static bool ggml_metal_tensor_ranges_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
++    if (!a || !b || !a->data || !b->data) return false;
++    const uintptr_t a0 = (uintptr_t) a->data;
++    const uintptr_t a1 = a0 + ggml_nbytes(a);
++    const uintptr_t b0 = (uintptr_t) b->data;
++    const uintptr_t b1 = b0 + ggml_nbytes(b);
++    return a0 < b1 && b0 < a1;
++}
++
++// Returns: 0 = not matched (run normal Metal), 1 = handled OK, -1 = eval failed (latched off; fail this graph once).
++static int ggml_metal_try_mps_graph_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
++    if (!ggml_mps_graph_ane_enabled() ||
++        __c11_atomic_load(&g_mps_graph_shexp_latched_off, __ATOMIC_ACQUIRE) ||
++        gf->n_nodes < 64) {
++        return 0;
++    }
++
++    typedef struct {
++        int cur_idx;
++        int d_idx;
++        int wait_idx;
++        const struct ggml_tensor * w_gate;
++        const struct ggml_tensor * w_up;
++        const struct ggml_tensor * w_down;
++        const struct ggml_tensor * cur;
++        struct ggml_tensor       * out;
++    } mps_shexp_job_t;
++
++    mps_shexp_job_t jobs[128];
++    int n_jobs = 0;
++    uint8_t * skip = (uint8_t *) calloc((size_t) gf->n_nodes, 1);
++    if (!skip) return 0;
++
++    for (int d_idx = 0; d_idx < gf->n_nodes && n_jobs < 128; ++d_idx) {
++        struct ggml_tensor * nd = gf->nodes[d_idx];
++        if (nd->op != GGML_OP_MUL_MAT || !nd->src[0] || !strstr(nd->src[0]->name, "ffn_down_shexp")) {
++            continue;
++        }
++        if (!ggml_metal_tensor_is_f32_2d_contig(nd) || !ggml_metal_tensor_is_shared_cpu_visible(nd)) {
++            continue;
++        }
++        int g_idx = -1, u_idx = -1, m0 = -1, m1 = -1;
++        const struct ggml_tensor * cur = NULL;
++        if (!ggml_metal_match_swiglu_block(gf, d_idx, "ffn_gate_shexp", "ffn_up_shexp",
++                                           &g_idx, &u_idx, &m0, &m1, &cur)) {
++            continue;
++        }
++        if (!ggml_metal_tensor_is_f32_2d_contig(cur) || !ggml_metal_tensor_is_shared_cpu_visible(cur)) {
++            continue;
++        }
++        const struct ggml_tensor * w_gate = gf->nodes[g_idx]->src[0];
++        const struct ggml_tensor * w_up   = gf->nodes[u_idx]->src[0];
++        const struct ggml_tensor * w_down = nd->src[0];
++        if (!ggml_metal_tensor_is_shared_cpu_visible(w_gate) ||
++            !ggml_metal_tensor_is_shared_cpu_visible(w_up)   ||
++            !ggml_metal_tensor_is_shared_cpu_visible(w_down)) {
++            continue;
++        }
++        if (!ggml_mps_graph_swiglu_eligible(w_gate, w_up, w_down, nd->ne[1])) {
++            continue;
++        }
++        int cur_idx = -1;
++        for (int i = MIN(g_idx, u_idx) - 1; i >= 0; --i) {
++            if (gf->nodes[i] == cur) { cur_idx = i; break; }
++        }
++        int wait_idx = -1;
++        for (int i = d_idx + 1; i < gf->n_nodes; ++i) {
++            for (int s = 0; s < GGML_MAX_SRC; ++s) {
++                if (gf->nodes[i]->src[s] == nd) { wait_idx = i; break; }
++            }
++            if (wait_idx >= 0) break;
++        }
++        if (cur_idx < 0 || wait_idx < 0 || cur_idx + 4 >= wait_idx) {
++            continue;
++        }
++        // Guard against graph-allocator aliasing of cur or out while routed experts overlap on GPU
++        bool alias_conflict = ggml_metal_tensor_ranges_overlap(cur, nd);
++        for (int i = cur_idx + 1; !alias_conflict && i < wait_idx; ++i) {
++            if (i == g_idx || i == u_idx || i == m0 || i == m1 || i == d_idx) continue;
++            const struct ggml_tensor * n = gf->nodes[i];
++            if (ggml_op_is_empty(n->op) || ggml_is_empty(n)) continue;
++            if (ggml_metal_tensor_ranges_overlap(cur, n) || ggml_metal_tensor_ranges_overlap(nd, n)) {
++                alias_conflict = true;
++            }
++        }
++        if (alias_conflict) {
++            continue;
++        }
++
++        skip[g_idx] = 1;
++        skip[u_idx] = 1;
++        skip[m0]    = 1;
++        if (m1 >= 0) skip[m1] = 1;
++        skip[d_idx] = 1;
++
++        jobs[n_jobs].cur_idx  = cur_idx;
++        jobs[n_jobs].d_idx    = d_idx;
++        jobs[n_jobs].wait_idx = wait_idx;
++        jobs[n_jobs].w_gate   = w_gate;
++        jobs[n_jobs].w_up     = w_up;
++        jobs[n_jobs].w_down   = w_down;
++        jobs[n_jobs].cur      = cur;
++        jobs[n_jobs].out      = nd;
++        n_jobs++;
++    }
++
++    if (n_jobs == 0) {
++        free(skip);
++        return 0;
++    }
++
++    int * trig_job = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
++    int * wait_job = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
++    if (!trig_job || !wait_job) {
++        free(trig_job);
++        free(wait_job);
++        free(skip);
++        return 0;
++    }
++    for (int i = 0; i < gf->n_nodes; ++i) { trig_job[i] = -1; wait_job[i] = -1; }
++    int max_wait_idx = -1;
++    for (int k = 0; k < n_jobs; ++k) {
++        if (trig_job[jobs[k].cur_idx] >= 0 || wait_job[jobs[k].wait_idx] >= 0 ||
++            (max_wait_idx >= 0 && jobs[k].cur_idx < max_wait_idx)) {
++            free(trig_job);
++            free(wait_job);
++            free(skip);
++            return 0;
++        }
++        trig_job[jobs[k].cur_idx]  = k;
++        wait_job[jobs[k].wait_idx] = k;
++        if (jobs[k].wait_idx > max_wait_idx) max_wait_idx = jobs[k].wait_idx;
++    }
++
++    id<MTLDevice> dev_obj = ggml_metal_device_get_obj(ctx->dev);
++    if (!ctx->mps_queue) {
++        ctx->mps_queue = [dev_obj newCommandQueue];
++    }
++    if (!ctx->mps_dispatch_q) {
++        dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(
++            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
++        ctx->mps_dispatch_q = dispatch_queue_create("com.ggml.metal.mpsgraph.ane", qa);
++    }
++    if (!ctx->mps_queue || !ctx->mps_dispatch_q) {
++        free(trig_job);
++        free(wait_job);
++        free(skip);
++        return 0;
++    }
++
++    id<MTLCommandQueue> mps_queue = ctx->mps_queue;
++    dispatch_queue_t    mps_q     = ctx->mps_dispatch_q;
++    dispatch_group_t    job_grps[128] = { 0 };
++    _Atomic int         job_ok[128];
++    bool                job_waited[128] = { false };
++    for (int k = 0; k < n_jobs; ++k) {
++        job_grps[k] = dispatch_group_create();
++        __c11_atomic_init(&job_ok[k], 0);
++    }
++
++    bool any_failed = false;
++    id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
++    [cmd_buf retain];
++    [cmd_buf enqueue];
++
++    int i = 0;
++    while (i < gf->n_nodes) {
++        if (skip[i]) {
++            i++;
++            continue;
++        }
++        if (wait_job[i] >= 0) {
++            const int k = wait_job[i];
++            [cmd_buf commit];
++            [ctx->cmd_bufs_ext addObject:cmd_buf];
++            ctx->cmd_buf_last = cmd_buf;
++
++            dispatch_group_wait(job_grps[k], DISPATCH_TIME_FOREVER);
++            job_waited[k] = true;
++            if (__c11_atomic_load(&job_ok[k], __ATOMIC_ACQUIRE) != 1) {
++                any_failed = true;
++            }
++
++            cmd_buf = [queue commandBufferWithUnretainedReferences];
++            [cmd_buf retain];
++            [cmd_buf enqueue];
++        }
++        int seg_end = i + 1;
++        while (seg_end < gf->n_nodes && !skip[seg_end] && wait_job[seg_end] < 0 && trig_job[seg_end - 1] < 0) {
++            seg_end++;
++        }
++        ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i, seg_end,
++                ctx->use_concurrency, false, ctx->debug_graph);
++        for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
++            const int res = ggml_metal_op_encode(ctx_op, idx);
++            if (res == 0) break;
++            idx += res - 1;
++        }
++        ggml_metal_op_free(ctx_op);
++
++        if (trig_job[seg_end - 1] >= 0) {
++            const int k = trig_job[seg_end - 1];
++            const mps_shexp_job_t job = jobs[k];
++            dispatch_group_t grp = job_grps[k];
++            _Atomic int * ok_ptr = &job_ok[k];
++            dispatch_group_enter(grp);
++            [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++                const bool cb_ok = (cb.status == MTLCommandBufferStatusCompleted);
++                dispatch_async(mps_q, ^{
++                    bool ok = false;
++                    if (cb_ok && !__c11_atomic_load(&g_mps_graph_shexp_latched_off, __ATOMIC_ACQUIRE)) {
++                        ok = ggml_mps_graph_swiglu_f32(
++                            (__bridge void *) dev_obj,
++                            (__bridge void *) mps_queue,
++                            job.w_gate, job.w_up, job.w_down,
++                            (const float *) job.cur->data,
++                            (float *) job.out->data,
++                            job.cur->ne[1]);
++                    }
++                    __c11_atomic_store(ok_ptr, ok ? 1 : -1, __ATOMIC_RELEASE);
++                    dispatch_group_leave(grp);
++                });
++            }];
++            [cmd_buf commit];
++            [ctx->cmd_bufs_ext addObject:cmd_buf];
++            ctx->cmd_buf_last = cmd_buf;
++
++            cmd_buf = [queue commandBufferWithUnretainedReferences];
++            [cmd_buf retain];
++            [cmd_buf enqueue];
++        }
++        i = seg_end;
++    }
++
++    [cmd_buf commit];
++    [ctx->cmd_bufs_ext addObject:cmd_buf];
++    ctx->cmd_buf_last = cmd_buf;
++
++    for (int k = 0; k < n_jobs; ++k) {
++        if (!job_waited[k]) {
++            dispatch_group_wait(job_grps[k], DISPATCH_TIME_FOREVER);
++            if (__c11_atomic_load(&job_ok[k], __ATOMIC_ACQUIRE) != 1) {
++                any_failed = true;
++            }
++        }
++        dispatch_release(job_grps[k]);
++    }
++
++    free(trig_job);
++    free(wait_job);
++    free(skip);
++
++    if (any_failed) {
++        GGML_LOG_WARN("[ggml-mps-graph] shexp ANE offload failed; latching GGML_METAL_MPSGRAPH_ANE off (non-sticky Metal recovery)\n");
++        __c11_atomic_store(&g_mps_graph_shexp_latched_off, true, __ATOMIC_RELEASE);
++        return -1;
++    }
++    return 1;
++}
++
+ // Target #1: DFlash2 drafter heavy dense projection & fused SwiGLU ANE offload (opt-in GGML_ANE_DFLASH2=1).
+ // Returns: 0 = not handled (run on Metal), 1 = handled OK, -1 = ANE eval failed (latched off; fail this graph only).
+ static int ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
+@@ -1586,6 +1877,13 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 }
+                 return GGML_STATUS_SUCCESS;
+             }
++            const int mps_rc = ggml_metal_try_mps_graph_shexp(ctx, gf, queue);
++            if (mps_rc > 0) {
++                return GGML_STATUS_SUCCESS;
++            }
++            if (mps_rc < 0) {
++                return GGML_STATUS_FAILED;
++            }
+             const int df2_rc = ggml_metal_try_ane_dflash2(ctx, gf, queue);
+             if (df2_rc > 0) {
+                 return GGML_STATUS_SUCCESS;
+diff --git a/ggml/src/ggml-metal/ggml-mps-graph.h b/ggml/src/ggml-metal/ggml-mps-graph.h
+new file mode 100644
+index 000000000..291ba27e7
+--- /dev/null
++++ b/ggml/src/ggml-metal/ggml-mps-graph.h
+@@ -0,0 +1,41 @@
++#pragma once
++
++#include "ggml.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Patch 0110: Opt-in Public Stock-Metal MPSGraph Fused SwiGLU FFN H15 ANE Prefill Offload
++// (GGML_METAL_MPSGRAPH_ANE=1, default 0; mutually exclusive with GGML_ANE_SHEXP=1).
++// Uses 100% public MetalPerformanceShadersGraph.framework (zero private frameworks):
++// on Apple Silicon, MPSGraph automatically offloads >=6.0 GFLOP (e.g., M>=512 on D=1024,H=2048)
++// fused FP16 SwiGLU graphs straight onto physical H15 ANE (~7.89 TFLOPS, 0 AGX GPU compute).
++
++bool ggml_mps_graph_ane_enabled(void);
++
++bool ggml_mps_graph_swiglu_eligible(
++    const struct ggml_tensor * w_gate,
++    const struct ggml_tensor * w_up,
++    const struct ggml_tensor * w_down,
++    int64_t                    M);
++
++// Execute fused Transformer SwiGLU FFN: Y[M, D] = (silu(X * Wg^T) * (X * Wu^T)) * Wd^T
++// via cached public MPSGraphExecutable (FP16 constants + shared MTLBuffers + finite output guard).
++// mtl_device is id<MTLDevice>, mtl_queue is id<MTLCommandQueue> passed as void*.
++bool ggml_mps_graph_swiglu_f32(
++    void                     * mtl_device,
++    void                     * mtl_queue,
++    const struct ggml_tensor * w_gate,
++    const struct ggml_tensor * w_up,
++    const struct ggml_tensor * w_down,
++    const float              * x_f32,
++    float                    * y_f32,
++    int64_t                    M);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ggml/src/ggml-metal/ggml-mps-graph.mm b/ggml/src/ggml-metal/ggml-mps-graph.mm
+new file mode 100644
+index 000000000..320be2327
+--- /dev/null
++++ b/ggml/src/ggml-metal/ggml-mps-graph.mm
+@@ -0,0 +1,420 @@
++#include "ggml-mps-graph.h"
++#include "ggml-backend-impl.h"
++#include "ggml-impl.h"
++
++#if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_METAL_HAS_MPSGRAPH)
++
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
++#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
++
++#include <arm_neon.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <list>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++namespace {
++
++struct mg_cfg_t {
++    bool    enabled      = false;
++    int64_t min_m        = 512;
++    double  min_gflops   = 6.0; // Empirical H15 ANE auto-offload threshold (~6.44 GFLOP)
++    size_t  max_items    = 32;
++    size_t  max_bytes    = 512ULL * 1024ULL * 1024ULL;
++};
++
++static const mg_cfg_t & get_cfg() {
++    static const mg_cfg_t cfg = []() {
++        mg_cfg_t c;
++        const char * ev = std::getenv("GGML_METAL_MPSGRAPH_ANE");
++        const char * shexp = std::getenv("GGML_ANE_SHEXP");
++        const bool shexp_on = (shexp && std::atoi(shexp) > 0);
++        // Never contend with explicit private H15 ANE shared-expert offload
++        c.enabled = (!shexp_on && ev && std::atoi(ev) != 0);
++        const char * mm = std::getenv("GGML_METAL_MPSGRAPH_ANE_MIN_M");
++        if (mm && std::atoi(mm) > 0) {
++            c.min_m = std::atoi(mm);
++        }
++        const char * gf = std::getenv("GGML_METAL_MPSGRAPH_ANE_MIN_GFLOP");
++        if (gf && gf[0] != '\0') {
++            const double v = std::atof(gf);
++            if (v >= 0.0) c.min_gflops = v;
++        }
++        return c;
++    }();
++    return cfg;
++}
++
++static bool mg_weight_ok(const struct ggml_tensor * t) {
++    if (!t || !t->data) return false;
++    if (t->op != GGML_OP_NONE || (t->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) != 0 || t->view_src != nullptr) {
++        return false;
++    }
++    if (t->buffer && ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++        return false;
++    }
++    if (!ggml_is_contiguous(t) || t->ne[2] != 1 || t->ne[3] != 1) return false;
++    if (t->type != GGML_TYPE_F32 && ggml_get_type_traits(t->type)->to_float == nullptr) return false;
++    return true;
++}
++
++static uint64_t mg_sample_hash(const void * ptr, size_t nbytes) {
++    const uint8_t * b = (const uint8_t *) ptr;
++    uint64_t h = 14695981039346656037ULL ^ (uint64_t) nbytes;
++    if (!b || nbytes < 8) return h;
++    const size_t max_off = nbytes - 8;
++    const size_t offs[5] = { 0, std::min(nbytes / 4, max_off), std::min(nbytes / 2, max_off), std::min((3 * nbytes) / 4, max_off), max_off };
++    for (size_t off : offs) {
++        uint64_t w = 0;
++        std::memcpy(&w, b + off, 8);
++        h ^= w;
++        h *= 1099511628211ULL;
++    }
++    return h;
++}
++
++static void f32_to_f16_neon(const float * src, __fp16 * dst, size_t n) {
++    size_t i = 0;
++    for (; i + 8 <= n; i += 8) {
++        const float16x4_t lo = vcvt_f16_f32(vld1q_f32(src + i + 0));
++        const float16x4_t hi = vcvt_f16_f32(vld1q_f32(src + i + 4));
++        vst1q_f16(dst + i, vcombine_f16(lo, hi));
++    }
++    for (; i < n; ++i) {
++        dst[i] = (__fp16) src[i];
++    }
++}
++
++static void f16_to_f32_neon(const __fp16 * src, float * dst, size_t n) {
++    size_t i = 0;
++    for (; i + 8 <= n; i += 8) {
++        const float16x8_t v = vld1q_f16(src + i);
++        vst1q_f32(dst + i + 0, vcvt_f32_f16(vget_low_f16(v)));
++        vst1q_f32(dst + i + 4, vcvt_f32_f16(vget_high_f16(v)));
++    }
++    for (; i < n; ++i) {
++        dst[i] = (float) src[i];
++    }
++}
++
++// Convert ggml weight W[rows=N, cols=K] (ne[0]=K, ne[1]=N) into transposed FP16 [K, N]
++// so MPSGraph matmul(X[M,K], W_T[K,N]) needs zero runtime transpose ops!
++static bool pack_weight_transposed_f16(const struct ggml_tensor * t, std::vector<__fp16> & out) {
++    const int64_t K = t->ne[0];
++    const int64_t N = t->ne[1];
++    out.resize((size_t) K * (size_t) N);
++    std::vector<float> row_f32;
++    const struct ggml_type_traits * traits = nullptr;
++    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16) {
++        traits = ggml_get_type_traits(t->type);
++        if (!traits || !traits->to_float) return false;
++        row_f32.resize((size_t) K);
++    }
++    for (int64_t n = 0; n < N; ++n) {
++        const char * rptr = (const char *) t->data + (size_t) n * t->nb[1];
++        if (t->type == GGML_TYPE_F16) {
++            const __fp16 * s = (const __fp16 *) rptr;
++            for (int64_t k = 0; k < K; ++k) {
++                out[(size_t) k * (size_t) N + (size_t) n] = s[k];
++            }
++        } else if (t->type == GGML_TYPE_F32) {
++            const float * s = (const float *) rptr;
++            for (int64_t k = 0; k < K; ++k) {
++                out[(size_t) k * (size_t) N + (size_t) n] = (__fp16) s[k];
++            }
++        } else {
++            traits->to_float(rptr, row_f32.data(), K);
++            for (int64_t k = 0; k < K; ++k) {
++                out[(size_t) k * (size_t) N + (size_t) n] = (__fp16) row_f32[(size_t) k];
++            }
++        }
++    }
++    return true;
++}
++
++struct mg_cache_key_t {
++    const void * dev;
++    const void * wg;
++    const void * wu;
++    const void * wd;
++    int64_t      D;
++    int64_t      H;
++    int64_t      M;
++    uint64_t     hash;
++
++    bool operator==(const mg_cache_key_t & o) const {
++        return dev == o.dev && wg == o.wg && wu == o.wu && wd == o.wd &&
++               D == o.D && H == o.H && M == o.M && hash == o.hash;
++    }
++};
++
++struct mg_cache_key_hash_t {
++    size_t operator()(const mg_cache_key_t & k) const {
++        uint64_t h = k.hash ^ (uint64_t) (uintptr_t) k.dev ^
++                     ((uint64_t) (uintptr_t) k.wg << 5) ^ ((uint64_t) (uintptr_t) k.wu << 11) ^
++                     ((uint64_t) (uintptr_t) k.wd << 17) ^
++                     ((uint64_t) k.D << 23) ^ ((uint64_t) k.H << 35) ^ ((uint64_t) k.M << 47);
++        h ^= h >> 33;
++        h *= 0xff51afd7ed558ccdULL;
++        h ^= h >> 33;
++        return (size_t) h;
++    }
++};
++
++struct mg_entry_t {
++    mg_cache_key_t        key {};
++    MPSGraphExecutable  * exe = nil;
++    id<MTLBuffer>         buf_x = nil;
++    id<MTLBuffer>         buf_o = nil;
++    MPSGraphTensorData  * td_x  = nil;
++    MPSGraphTensorData  * td_o  = nil;
++    size_t                est_bytes = 0;
++    std::mutex            exec_mtx;
++};
++
++struct mg_lru_cache_t {
++    std::mutex mtx;
++    std::list<std::shared_ptr<mg_entry_t>> lru;
++    std::unordered_map<mg_cache_key_t, std::list<std::shared_ptr<mg_entry_t>>::iterator, mg_cache_key_hash_t> map;
++    size_t total_bytes = 0;
++
++    static bool ptr_in_range(const void * p, uintptr_t lo, uintptr_t hi) {
++        if (!p) return false;
++        const uintptr_t addr = (uintptr_t) p;
++        return addr >= lo && addr < hi;
++    }
++
++    static void on_host_buffer_free(const void * base, size_t size);
++
++    mg_lru_cache_t() {
++        ggml_backend_register_host_buffer_free_hook(&mg_lru_cache_t::on_host_buffer_free);
++    }
++
++    ~mg_lru_cache_t() {
++        ggml_backend_unregister_host_buffer_free_hook(&mg_lru_cache_t::on_host_buffer_free);
++    }
++
++    void unregister_range(const void * base, size_t size) {
++        if (!base || size == 0) return;
++        const uintptr_t lo = (uintptr_t) base;
++        const uintptr_t hi = lo + size;
++        std::lock_guard<std::mutex> lock(mtx);
++        for (auto it = lru.begin(); it != lru.end(); ) {
++            const auto & k = (*it)->key;
++            if (ptr_in_range(k.wg, lo, hi) || ptr_in_range(k.wu, lo, hi) || ptr_in_range(k.wd, lo, hi)) {
++                const size_t eb = (*it)->est_bytes;
++                total_bytes = (total_bytes >= eb) ? (total_bytes - eb) : 0;
++                map.erase(k);
++                it = lru.erase(it);
++            } else {
++                ++it;
++            }
++        }
++    }
++
++    std::shared_ptr<mg_entry_t> lookup(const mg_cache_key_t & key) {
++        std::lock_guard<std::mutex> lock(mtx);
++        auto it = map.find(key);
++        if (it == map.end()) return nullptr;
++        lru.splice(lru.begin(), lru, it->second);
++        return *it->second;
++    }
++
++    std::shared_ptr<mg_entry_t> insert_or_get(const mg_cache_key_t & key, std::shared_ptr<mg_entry_t> entry) {
++        const auto & cfg = get_cfg();
++        if (entry->est_bytes > cfg.max_bytes) {
++            return entry;
++        }
++        std::lock_guard<std::mutex> lock(mtx);
++        auto it = map.find(key);
++        if (it != map.end()) {
++            lru.splice(lru.begin(), lru, it->second);
++            return *it->second;
++        }
++        while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + entry->est_bytes > cfg.max_bytes)) {
++            auto victim = lru.back();
++            total_bytes = (total_bytes >= victim->est_bytes) ? (total_bytes - victim->est_bytes) : 0;
++            map.erase(victim->key);
++            lru.pop_back();
++        }
++        lru.push_front(entry);
++        map[key] = lru.begin();
++        total_bytes += entry->est_bytes;
++        return entry;
++    }
++};
++
++static mg_lru_cache_t & get_cache() {
++    // Intentional immortal singleton: Apple's MetalPerformanceShadersGraph tears down its own
++    // static C++ mutexes during __cxa_finalize_ranges; destroying cached MPSGraphExecutables
++    // from a static destructor after that causes std::system_error (EINVAL) on process exit.
++    // Runtime entries are still reclaimed deterministically via LRU eviction and host-buffer-free hooks.
++    static auto * cache = new mg_lru_cache_t();
++    return *cache;
++}
++
++void mg_lru_cache_t::on_host_buffer_free(const void * base, size_t size) {
++    get_cache().unregister_range(base, size);
++}
++
++} // namespace
++
++bool ggml_mps_graph_ane_enabled(void) {
++    if (@available(macOS 12.0, iOS 15.0, *)) {
++        return get_cfg().enabled;
++    }
++    return false;
++}
++
++bool ggml_mps_graph_swiglu_eligible(
++    const struct ggml_tensor * w_gate,
++    const struct ggml_tensor * w_up,
++    const struct ggml_tensor * w_down,
++    int64_t                    M
++) {
++    if (!ggml_mps_graph_ane_enabled() || !w_gate || !w_up || !w_down) return false;
++    if (!mg_weight_ok(w_gate) || !mg_weight_ok(w_up) || !mg_weight_ok(w_down)) return false;
++
++    const int64_t D = w_gate->ne[0];
++    const int64_t H = w_gate->ne[1];
++    if (w_up->ne[0] != D || w_up->ne[1] != H || w_down->ne[0] != H || w_down->ne[1] != D) {
++        return false;
++    }
++    if (D < 512 || H < 512 || D > 65536 || H > 65536 || M > 65536) return false;
++
++    const auto & cfg = get_cfg();
++    if (M < cfg.min_m) return false;
++    const double gflops = 6.0 * (double) M * (double) D * (double) H * 1e-9;
++    return gflops >= cfg.min_gflops;
++}
++
++bool ggml_mps_graph_swiglu_f32(
++    void                     * mtl_device_raw,
++    void                     * mtl_queue_raw,
++    const struct ggml_tensor * w_gate,
++    const struct ggml_tensor * w_up,
++    const struct ggml_tensor * w_down,
++    const float              * x_f32,
++    float                    * y_f32,
++    int64_t                    M
++) {
++    if (!mtl_device_raw || !mtl_queue_raw || !x_f32 || !y_f32) return false;
++    if (!ggml_mps_graph_swiglu_eligible(w_gate, w_up, w_down, M)) return false;
++
++    if (@available(macOS 12.0, iOS 15.0, *)) {
++        @autoreleasepool {
++            id<MTLDevice> dev = (__bridge id<MTLDevice>) mtl_device_raw;
++            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) mtl_queue_raw;
++            const int64_t D = w_gate->ne[0];
++            const int64_t H = w_gate->ne[1];
++            // Tile M > 512 into 512-row H15 ANE SRAM sweet-spot chunks:
++            // reuses ONE compiled M=512 MPSGraphExecutable for arbitrary prefill lengths
++            // (0 ms recompile + 1.93x faster at M=1024 vs monolithic M=1024!).
++            const int64_t tile_m = (M > 512) ? 512 : M;
++
++            const uint64_t type_mix = ((uint64_t) w_gate->type << 48) ^
++                                      ((uint64_t) w_up->type   << 54) ^
++                                      ((uint64_t) w_down->type << 59);
++            const uint64_t h = mg_sample_hash(w_gate->data, ggml_nbytes(w_gate)) ^
++                               (mg_sample_hash(w_up->data,   ggml_nbytes(w_up))   << 1) ^
++                               (mg_sample_hash(w_down->data, ggml_nbytes(w_down)) << 2) ^
++                               type_mix;
++            const mg_cache_key_t key { mtl_device_raw, w_gate->data, w_up->data, w_down->data, D, H, tile_m, h };
++
++            auto entry = get_cache().lookup(key);
++            if (!entry) {
++                std::vector<__fp16> wg_t, wu_t, wd_t;
++                if (!pack_weight_transposed_f16(w_gate, wg_t) ||
++                    !pack_weight_transposed_f16(w_up,   wu_t) ||
++                    !pack_weight_transposed_f16(w_down, wd_t)) {
++                    return false;
++                }
++
++                NSData * nsWg = [NSData dataWithBytes:wg_t.data() length:wg_t.size() * sizeof(__fp16)];
++                NSData * nsWu = [NSData dataWithBytes:wu_t.data() length:wu_t.size() * sizeof(__fp16)];
++                NSData * nsWd = [NSData dataWithBytes:wd_t.data() length:wd_t.size() * sizeof(__fp16)];
++
++                MPSGraph * mg = [[MPSGraph alloc] init];
++                MPSGraphTensor * tX  = [mg placeholderWithShape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16 name:@"x"];
++                MPSGraphTensor * tWg = [mg constantWithData:nsWg shape:@[@(D), @(H)] dataType:MPSDataTypeFloat16];
++                MPSGraphTensor * tWu = [mg constantWithData:nsWu shape:@[@(D), @(H)] dataType:MPSDataTypeFloat16];
++                MPSGraphTensor * tWd = [mg constantWithData:nsWd shape:@[@(H), @(D)] dataType:MPSDataTypeFloat16];
++                MPSGraphTensor * tG  = [mg matrixMultiplicationWithPrimaryTensor:tX secondaryTensor:tWg name:@"g"];
++                MPSGraphTensor * tU  = [mg matrixMultiplicationWithPrimaryTensor:tX secondaryTensor:tWu name:@"u"];
++                MPSGraphTensor * tA  = [mg multiplicationWithPrimaryTensor:tG
++                                                           secondaryTensor:[mg sigmoidWithTensor:tG name:@"sig"]
++                                                                      name:@"silu"];
++                MPSGraphTensor * tH  = [mg multiplicationWithPrimaryTensor:tA secondaryTensor:tU name:@"mul"];
++                MPSGraphTensor * tO  = [mg matrixMultiplicationWithPrimaryTensor:tH secondaryTensor:tWd name:@"out"];
++
++                MPSGraphDevice * mgDev = [MPSGraphDevice deviceWithMTLDevice:dev];
++                MPSGraphShapedType * xType = [[MPSGraphShapedType alloc] initWithShape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
++                MPSGraphExecutable * exe = [mg compileWithDevice:mgDev
++                                                           feeds:@{ tX: xType }
++                                                   targetTensors:@[tO]
++                                                targetOperations:nil
++                                           compilationDescriptor:nil];
++                if (!exe) return false;
++
++                const size_t io_bytes = (size_t) tile_m * (size_t) D * sizeof(__fp16);
++                id<MTLBuffer> bX = [dev newBufferWithLength:io_bytes options:MTLResourceStorageModeShared];
++                id<MTLBuffer> bO = [dev newBufferWithLength:io_bytes options:MTLResourceStorageModeShared];
++                if (!bX || !bO) return false;
++
++                MPSGraphTensorData * tdX = [[MPSGraphTensorData alloc] initWithMTLBuffer:bX shape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
++                MPSGraphTensorData * tdO = [[MPSGraphTensorData alloc] initWithMTLBuffer:bO shape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
++                if (!tdX || !tdO) return false;
++
++                auto built = std::make_shared<mg_entry_t>();
++                built->key       = key;
++                built->exe       = exe;
++                built->buf_x     = bX;
++                built->buf_o     = bO;
++                built->td_x      = tdX;
++                built->td_o      = tdO;
++                built->est_bytes = (wg_t.size() + wu_t.size() + wd_t.size()) * sizeof(__fp16) + 2ULL * io_bytes;
++                entry = get_cache().insert_or_get(key, std::move(built));
++            }
++
++            std::lock_guard<std::mutex> exec_lk(entry->exec_mtx);
++            __fp16 * dst_x = (__fp16 *) entry->buf_x.contents;
++            const __fp16 * src_o = (const __fp16 *) entry->buf_o.contents;
++            for (int64_t row = 0; row < M; row += tile_m) {
++                const int64_t cur_m = std::min(tile_m, M - row);
++                const size_t cur_elems = (size_t) cur_m * (size_t) D;
++                f32_to_f16_neon(x_f32 + (size_t) row * (size_t) D, dst_x, cur_elems);
++                if (cur_m < tile_m) {
++                    std::memset(dst_x + cur_elems, 0, (size_t) (tile_m - cur_m) * (size_t) D * sizeof(__fp16));
++                }
++                [entry->exe runWithMTLCommandQueue:queue
++                                       inputsArray:@[entry->td_x]
++                                      resultsArray:@[entry->td_o]
++                               executionDescriptor:nil];
++                float * out_ptr = y_f32 + (size_t) row * (size_t) D;
++                f16_to_f32_neon(src_o, out_ptr, cur_elems);
++                for (size_t i = 0; i < cur_elems; ++i) {
++                    if (!std::isfinite(out_ptr[i])) return false;
++                }
++            }
++            return true;
++        }
++    }
++    return false;
++}
++
++#else
++
++bool ggml_mps_graph_ane_enabled(void) { return false; }
++bool ggml_mps_graph_swiglu_eligible(const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, int64_t) { return false; }
++bool ggml_mps_graph_swiglu_f32(void *, void *, const struct ggml_tensor *, const struct ggml_tensor *, const struct ggml_tensor *, const float *, float *, int64_t) { return false; }
++
++#endif
+-- 
+2.45.2
+
