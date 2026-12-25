@@ -1158,6 +1158,22 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - Page-aligned ANE IOSurfaces (`16 KiB`) for zero-copy `newBufferWithBytesNoCopy` + Metal `kernel_ane_pack_f32_to_f16_T` / `kernel_ane_unpack_f16_T_to_f32` + direct `_ANESharedWaitEvent` / `_ANESharedSignalEvent` (`kANEFEnableFWToFWSignal`) with fail-safe signal-on-error and `hw_inflight` barrier drain.
      - Live M3 Pro SwiGLU FFN (`2048→512→2048 T=256`, `30` iters): `Sync CPU-bounce` `0.718 ms/iter` → **`HW SharedEvent GPU→ANE→GPU` `0.408–0.430 ms/iter` (`1.67×–1.75×` faster)**, **`cos = 1.000000`, `maxErr = 0.000000` (100% bit-exact!)**.
 
+---
+
+### E056 — Wave XII Part 3 (`Patch 0100` — 100th Patch Milestone!): Apple9 `G15S` Hardware `MTLTextureCompressionTypeLossless` + `0xcf` MMA GEMM (`F16` & `BF16`)
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `llama.cpp` `0ff010d84`)
+- **Status:** **KEEP** (opt-in `GGML_METAL_LOSSLESS_TEX=1`)
+- **Verified Receipts:**
+  - **Architecture:** LRU-bounded private `MTLTextureCompressionTypeLossless` (`MTLPixelFormatRGBA32Uint`, `8×16b/texel`) cache in `ggml-metal-device.m` (`GGML_METAL_LOSSLESS_TEX_MB`, default `1024 MiB`) using a **dedicated `blit_queue`** (eliminating serial-queue deadlock with `dev->mtl_queue`), populated strictly via `MTLBlitCommandEncoder copyFromBuffer:toTexture:` (never `ShaderWrite`), with content-hash validation + automatic invalidation on `ggml_metal_buffer_free`. Dispatches `kernel_mul_mm_f16_f32_lossless_tex` (`64_N × 32_K`, `0xcf` `simdgroup_half8x8`) and `kernel_mul_mm_bf16_f32_lossless_tex` (`64_N × 16_K`, `simdgroup_float8x8`).
+  - **Parity:** **`885/885` `MTL0` `F16` + `BF16` `MUL_MAT` `test-backend-ops` PASS** (`0` failures).
+  - **Live `256 MiB` Cold LPDDR5 A/B (`8192×16384`, defeats `24 MiB` SLC):**
+    - `F16 BlkSp 75% M=8`: `2.274 → 1.223 ms` (`0.94 → 1.76 TFLOPS`, **`1.86×`**)
+    - `F16 BlkSp 75% M=16`: `2.395 → 1.358 ms` (`1.79 → 3.16 TFLOPS`, **`1.76×`**)
+    - `F16 BlkSp 75% M=32`: `2.691 → 2.236 ms` (`3.19 → 3.84 TFLOPS`, **`1.20×`**, bit-exact `L2 = 326.214694`)
+    - `F16 Dense  0% M=32`: `2.828 → 2.779 ms` (`3.04 → 3.09 TFLOPS`, bit-exact `L2 = 655.053521`)
+    - `BF16 BlkSp 75% M=16`: `2.372 → 1.927 ms` (`1.81 → 2.23 TFLOPS`, **`1.23×`**, `L2 = 230.587321 vs 230.587322`)
+    - *(Honest note: Dense `0%` `M=8/16` is slightly slower via texture fetch `2.30→2.59 ms` / `2.48→2.70 ms`, so keeping `GGML_METAL_LOSSLESS_TEX=1` opt-in protects dense low-batch shapes while giving `1.20–1.86×` on sparse/structured F16/BF16 weights.)*
+
 
 
 

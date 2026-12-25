@@ -22172,10 +22172,10 @@ index b35067724..516fa1c42 100644
          id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index bc078489a..7dffd5d3e 100644
+index bc078489a..bbd8dac95 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -124,6 +124,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(gg
+@@ -124,6 +124,35 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(gg
      return res;
  }
  
@@ -22197,10 +22197,21 @@ index bc078489a..7dffd5d3e 100644
 +    return res;
 +}
 +
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_lossless_tex(ggml_metal_library_t lib, enum ggml_type type) {
++    const char * name = (type == GGML_TYPE_BF16)
++        ? "kernel_mul_mm_bf16_f32_lossless_tex"
++        : "kernel_mul_mm_f16_f32_lossless_tex";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++    return res;
++}
++
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d(ggml_metal_library_t lib, const ggml_tensor * op, ggml_op_pool op_pool) {
      GGML_ASSERT(ggml_is_contiguous(op->src[0]));
      GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32 && op->src[0]->type == op->type);
-@@ -537,6 +555,67 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
+@@ -537,6 +566,67 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
      return res;
  }
  
@@ -22268,7 +22279,7 @@ index bc078489a..7dffd5d3e 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
          ggml_metal_library_t lib,
          const ggml_tensor * op,
-@@ -578,6 +657,93 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
+@@ -578,6 +668,93 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
      return res;
  }
  
@@ -22362,7 +22373,7 @@ index bc078489a..7dffd5d3e 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_metal_library_t lib, const ggml_tensor * op) {
      char name[256];
      const char * base = nullptr;
-@@ -593,7 +759,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+@@ -593,7 +770,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
              break;
          case GGML_OP_DSV4_HC_POST:
              base = op->src[3] ? "kernel_dsv4_hc_post_f32" : "kernel_dsv4_hc_post_nocomb_f32";
@@ -22371,7 +22382,7 @@ index bc078489a..7dffd5d3e 100644
              break;
          default:
              GGML_ABORT("fatal error");
-@@ -606,6 +772,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+@@ -606,6 +783,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
          if (op->op == GGML_OP_DSV4_HC_PRE) {
              cv = ggml_metal_cv_init();
              ggml_metal_cv_set_int32(cv, (int32_t) op->src[0]->ne[1], FC_DSV4_HC + 0);
@@ -22381,7 +22392,7 @@ index bc078489a..7dffd5d3e 100644
          }
  
          res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-@@ -618,6 +787,141 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+@@ -618,6 +798,141 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
      return res;
  }
  
@@ -22523,7 +22534,7 @@ index bc078489a..7dffd5d3e 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
          ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
      GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
-@@ -813,6 +1117,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+@@ -813,6 +1128,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
      return res;
  }
  
@@ -22553,7 +22564,7 @@ index bc078489a..7dffd5d3e 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_metal_library_t lib, const ggml_tensor * op) {
      char base[256];
      char name[256];
-@@ -885,12 +1212,13 @@ static constexpr int     GGML_METAL_MMA_TILE          = 8;
+@@ -885,12 +1223,13 @@ static constexpr int     GGML_METAL_MMA_TILE          = 8;
  static constexpr int     GGML_METAL_MMA_NT_MAX        = 4;
  static constexpr int     GGML_METAL_MMA_SMEM_MAX      = 16384;
  
@@ -22572,7 +22583,7 @@ index bc078489a..7dffd5d3e 100644
  
  struct ggml_metal_mma_tiling {
      int nsg; // simdgroups per threadgroup, each over a slice of K
-@@ -907,9 +1235,9 @@ static int ggml_metal_halve_to_limit(int n, int64_t limit) {
+@@ -907,9 +1246,9 @@ static int ggml_metal_halve_to_limit(int n, int64_t limit) {
  }
  
  static size_t ggml_metal_mul_mv_mma_smem(int nsg, int nt, int rt, bool lut256) {
@@ -22584,7 +22595,7 @@ index bc078489a..7dffd5d3e 100644
  }
  
  // fewer src0 rows need more simdgroups per threadgroup (a finer K split) to fill the GPU.
-@@ -932,10 +1260,60 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+@@ -932,10 +1271,60 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
      }
      res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
  
@@ -22646,7 +22657,7 @@ index bc078489a..7dffd5d3e 100644
      return res;
  }
  
-@@ -952,6 +1330,131 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(
+@@ -952,6 +1341,131 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(
      return pipeline;
  }
  
@@ -22778,7 +22789,7 @@ index bc078489a..7dffd5d3e 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add) {
      char base[256];
      char name[256];
-@@ -1180,9 +1683,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1180,9 +1694,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
              } break;
          case GGML_TYPE_Q8_0:
              {
@@ -22792,7 +22803,7 @@ index bc078489a..7dffd5d3e 100644
              } break;
          case GGML_TYPE_MXFP4:
              {
-@@ -1214,6 +1718,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1214,6 +1729,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
              {
                  nsg = N_SG_Q4_K;
                  nr0 = N_R0_Q4_K;
@@ -22803,7 +22814,7 @@ index bc078489a..7dffd5d3e 100644
              } break;
          case GGML_TYPE_Q5_K:
              {
-@@ -1505,9 +2013,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+@@ -1505,9 +2024,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
              } break;
          case GGML_TYPE_Q8_0:
              {
@@ -22817,7 +22828,7 @@ index bc078489a..7dffd5d3e 100644
              } break;
          case GGML_TYPE_MXFP4:
              {
-@@ -1539,7 +2048,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+@@ -1539,7 +2059,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
              {
                  nsg = N_SG_Q4_K;
                  nr0 = N_R0_Q4_K;
@@ -22836,7 +22847,7 @@ index bc078489a..7dffd5d3e 100644
                      suffix = "_r4";
                      nr0 = N_R0_ID_Q4_K;
                  }
-@@ -1700,6 +2219,44 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+@@ -1700,6 +2230,44 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
      return res;
  }
  
@@ -22881,7 +22892,7 @@ index bc078489a..7dffd5d3e 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_metal_library_t lib, const ggml_tensor * op) {
      GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
      GGML_ASSERT(ggml_is_contiguous_1(op->src[0]));
-@@ -1855,6 +2412,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml
+@@ -1855,6 +2423,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml
      return res;
  }
  
@@ -22918,7 +22929,7 @@ index bc078489a..7dffd5d3e 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge(ggml_metal_library_t lib, const ggml_tensor * op) {
      assert(op->op == GGML_OP_TOP_K);
  
-@@ -2287,6 +2874,39 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+@@ -2287,6 +2885,39 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
      GGML_UNUSED(op);
  }
  
@@ -22958,7 +22969,7 @@ index bc078489a..7dffd5d3e 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_library_t lib, const ggml_tensor * op, int32_t n_fuse) {
      char base[256];
      char name[256];
-@@ -2463,9 +3083,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
+@@ -2463,9 +3094,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
                  break;
              }
              switch (n_fuse) {
@@ -22973,19 +22984,28 @@ index bc078489a..7dffd5d3e 100644
              } break;
          default: GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index f48867d0f..41b4f069d 100644
+index f48867d0f..ad863d8fe 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
-@@ -109,6 +109,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
+@@ -82,6 +82,7 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
+ 
+ void ggml_metal_encoder_set_bytes (ggml_metal_encoder_t encoder, void * data, size_t size, int idx);
+ void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx);
++void ggml_metal_encoder_set_texture(ggml_metal_encoder_t encoder, void * texture, int idx);
+ 
+ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx);
+ 
+@@ -109,6 +110,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
  
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_base              (ggml_metal_library_t lib, enum ggml_op op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy               (ggml_metal_library_t lib, enum ggml_type tsrc, enum ggml_type tdst);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_f32_2d_trans  (ggml_metal_library_t lib);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ane_io            (ggml_metal_library_t lib, bool is_unpack);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_lossless_tex(ggml_metal_library_t lib, enum ggml_type type);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_transpose     (ggml_metal_library_t lib, enum ggml_type tsrc, enum ggml_type tdst);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale     (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d           (ggml_metal_library_t lib, const struct ggml_tensor * op, enum ggml_op_pool op_pool);
-@@ -128,24 +130,60 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_ad
+@@ -128,24 +132,60 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_ad
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri               (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -23046,7 +23066,7 @@ index f48867d0f..41b4f069d 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
-@@ -155,6 +193,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fwht
+@@ -155,6 +195,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fwht
  
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k             (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix       (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -23056,7 +23076,7 @@ index f48867d0f..41b4f069d 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
-@@ -258,6 +299,13 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
+@@ -258,6 +301,13 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
          int32_t dv,
          int32_t nwg);
  
@@ -23070,7 +23090,7 @@ index f48867d0f..41b4f069d 100644
  // MTLResidencySet wrapper
  
  typedef void * ggml_metal_rset_t;
-@@ -328,6 +376,7 @@ typedef struct ggml_metal_event * ggml_metal_event_t;
+@@ -328,6 +378,7 @@ typedef struct ggml_metal_event * ggml_metal_event_t;
  
  void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
  void ggml_metal_event_encode_wait  (ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
@@ -23078,7 +23098,7 @@ index f48867d0f..41b4f069d 100644
  
  ggml_metal_device_t ggml_metal_device_init(int device, int n_devices);
  void ggml_metal_device_free(ggml_metal_device_t dev);
-@@ -343,6 +392,8 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
+@@ -343,6 +394,8 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
  void ggml_metal_device_rsets_rm (ggml_metal_device_t dev, ggml_metal_rset_t rset);
  
  void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev);
@@ -23087,7 +23107,7 @@ index f48867d0f..41b4f069d 100644
  
  ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev);
  void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev);
-@@ -358,6 +409,53 @@ struct ggml_metal_fusion_info;
+@@ -358,6 +411,53 @@ struct ggml_metal_fusion_info;
  // the device-owned fusion debugging context (NULL unless fusion debugging is enabled)
  struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev);
  
@@ -23141,8 +23161,24 @@ index f48867d0f..41b4f069d 100644
  //
  // device buffers
  //
+@@ -386,6 +486,15 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
+ //
+ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
+ 
++// Patch 0100: Hardware MTLTextureCompressionTypeLossless (RGBA32Uint) Blit-populated texture cache
++void * ggml_metal_device_lossless_tex_acquire(
++        ggml_metal_device_t dev,
++        struct ggml_metal_buffer_id src0,
++        uint32_t K,
++        uint32_t N,
++        enum ggml_type type,
++        uint64_t content_hash);
++
+ #ifdef __cplusplus
+ }
+ #endif
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index b2fc841f5..c56d10e3c 100644
+index b2fc841f5..fec572684 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -11,6 +11,11 @@
@@ -23452,7 +23488,18 @@ index b2fc841f5..c56d10e3c 100644
  
          [mtl_function release];
  
-@@ -905,6 +1141,56 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
+@@ -886,6 +1122,10 @@ void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_met
+     [encoder->obj setBuffer:buffer.metal offset:buffer.offs atIndex:idx];
+ }
+ 
++void ggml_metal_encoder_set_texture(ggml_metal_encoder_t encoder, void * texture, int idx) {
++    [encoder->obj setTexture:(__bridge id<MTLTexture>) texture atIndex:idx];
++}
++
+ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx) {
+     // ref: https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setthreadgroupmemorylength(_:index:)
+     GGML_ASSERT(size % 16 == 0);
+@@ -905,6 +1145,80 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
      [encoder->obj endEncoding];
  }
  
@@ -23506,10 +23553,34 @@ index b2fc841f5..c56d10e3c 100644
 +    float temp;
 +};
 +
++#define GGML_METAL_LOSSLESS_TEX_MAX_ENTRIES 64
++
++struct ggml_metal_lossless_tex_entry {
++    const void   * key_metal;
++    size_t         key_offs;
++    uint32_t       K;
++    uint32_t       N;
++    enum ggml_type type;
++    uint64_t       hash;
++    uint64_t       last_use;
++    size_t         bytes;
++    id<MTLTexture> tex;
++};
++
++struct ggml_metal_lossless_tex_cache {
++    NSLock * lock;
++    id<MTLCommandQueue> blit_queue;
++    struct ggml_metal_lossless_tex_entry entries[GGML_METAL_LOSSLESS_TEX_MAX_ENTRIES];
++    int      count;
++    size_t   cur_bytes;
++    size_t   max_bytes;
++    uint64_t clock;
++};
++
  struct ggml_metal_device {
      id<MTLDevice> mtl_device;
  
-@@ -922,6 +1208,15 @@ struct ggml_metal_device {
+@@ -922,6 +1236,18 @@ struct ggml_metal_device {
      // shared fusion debugging context
      struct ggml_metal_fusion_info * finfo;
  
@@ -23522,10 +23593,13 @@ index b2fc841f5..c56d10e3c 100644
 +    // lazy shared telemetry buffer for opt-in CVSA proxy coverage stats (Patch 0062)
 +    struct ggml_metal_cvsa_cache * cvsa_cache;
 +
++    // lazy hardware lossless-compressed texture cache for F16/BF16 weights (Patch 0100)
++    struct ggml_metal_lossless_tex_cache * lossless_tex_cache;
++
      // virtual address for GPU memory allocations
      atomic_uintptr_t addr_virt;
  };
-@@ -934,20 +1229,43 @@ struct ggml_metal_rsets {
+@@ -934,20 +1260,43 @@ struct ggml_metal_rsets {
      NSLock * lock;
  
      NSMutableArray * data;
@@ -23571,7 +23645,7 @@ index b2fc841f5..c56d10e3c 100644
  #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
  static void ggml_metal_dummy_work(ggml_metal_device_t dev) {
      if (dev->mtl_queue == nil) {
-@@ -978,6 +1296,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
+@@ -978,6 +1327,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
  
      res->lock = [[NSLock alloc] init];
      res->data = [[NSMutableArray alloc] init];
@@ -23579,7 +23653,7 @@ index b2fc841f5..c56d10e3c 100644
  
      // by default keep the memory wired for 3 minutes
      res->keep_alive_s = 3*60;
-@@ -991,39 +1310,152 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
+@@ -991,39 +1341,152 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
          res->keep_alive_s = 3*60;
      }
  
@@ -23636,15 +23710,15 @@ index b2fc841f5..c56d10e3c 100644
 -              while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
 -                  if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
 -                      [res->lock lock];
+-
+-                      for (int i = 0; i < (int) res->data.count; ++i) {
+-                          [res->data[i] requestResidency];
+-                      }
 +        uint64_t last_ka_ns = ggml_metal_uptime_ns();
 +        const uint64_t ka_interval_ns = res->keepalive_ms > 0 ? (uint64_t) res->keepalive_ms * 1000000ULL : 0ULL;
 +        const uint64_t ka_idle_min_ns = MAX(ka_interval_ns, 1000000000ULL);
 +        const uint64_t ka_window_ns   = (uint64_t) res->keep_alive_s * 1000000000ULL;
  
--                      for (int i = 0; i < (int) res->data.count; ++i) {
--                          [res->data[i] requestResidency];
--                      }
--
 -                      atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 +        while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
 +            const bool vm_pressure = ggml_metal_vm_under_pressure();
@@ -23750,7 +23824,7 @@ index b2fc841f5..c56d10e3c 100644
      });
  
  #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-@@ -1043,14 +1475,24 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
+@@ -1043,14 +1506,24 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
          return;
      }
  
@@ -23777,7 +23851,7 @@ index b2fc841f5..c56d10e3c 100644
      [rsets->data release];
      [rsets->lock release];
  
-@@ -1149,6 +1591,18 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+@@ -1149,6 +1622,18 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
      @autoreleasepool {
          if (dev->mtl_device == nil) {
              dev->mtl_device = MTLCreateSystemDefaultDevice();
@@ -23796,7 +23870,7 @@ index b2fc841f5..c56d10e3c 100644
  
              if (dev->mtl_device) {
                  dev->mtl_queue = [dev->mtl_device newCommandQueue];
-@@ -1324,6 +1778,17 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+@@ -1324,6 +1809,27 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                      snprintf(dev->props.desc, sizeof(dev->props.desc), "%s", gpu_name);
                  }
  
@@ -23811,10 +23885,20 @@ index b2fc841f5..c56d10e3c 100644
 +                dev->cvsa_cache->warn_thresh = 0.85f;
 +                dev->cvsa_cache->temp = 1.0f;
 +
++                dev->lossless_tex_cache = calloc(1, sizeof(struct ggml_metal_lossless_tex_cache));
++                dev->lossless_tex_cache->lock = [[NSLock alloc] init];
++                dev->lossless_tex_cache->blit_queue = [dev->mtl_device newCommandQueue];
++                {
++                    const char * mb_env = getenv("GGML_METAL_LOSSLESS_TEX_MB");
++                    long mb = (mb_env && mb_env[0] != '\0') ? atol(mb_env) : 1024L;
++                    if (mb < 64L) mb = 64L;
++                    dev->lossless_tex_cache->max_bytes = (size_t) mb * 1024ULL * 1024ULL;
++                }
++
                  dev->library = ggml_metal_library_init(dev);
                  if (!dev->library) {
                      GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
-@@ -1391,6 +1856,57 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
+@@ -1391,6 +1897,77 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
      assert(dev != NULL);
  
      @autoreleasepool {
@@ -23869,10 +23953,30 @@ index b2fc841f5..c56d10e3c 100644
 +            dev->cvsa_cache = NULL;
 +        }
 +
++        if (dev->lossless_tex_cache) {
++            [dev->lossless_tex_cache->lock lock];
++            for (int i = 0; i < dev->lossless_tex_cache->count; ++i) {
++                if (dev->lossless_tex_cache->entries[i].tex) {
++                    [dev->lossless_tex_cache->entries[i].tex release];
++                    dev->lossless_tex_cache->entries[i].tex = nil;
++                }
++            }
++            dev->lossless_tex_cache->count = 0;
++            dev->lossless_tex_cache->cur_bytes = 0;
++            if (dev->lossless_tex_cache->blit_queue) {
++                [dev->lossless_tex_cache->blit_queue release];
++                dev->lossless_tex_cache->blit_queue = nil;
++            }
++            [dev->lossless_tex_cache->lock unlock];
++            [dev->lossless_tex_cache->lock release];
++            free(dev->lossless_tex_cache);
++            dev->lossless_tex_cache = NULL;
++        }
++
          ggml_metal_fusion_info_free(dev->finfo);
  
          ggml_metal_rsets_free(dev->rsets);
-@@ -1424,6 +1940,178 @@ ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
+@@ -1424,6 +2001,312 @@ ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
      return dev->library;
  }
  
@@ -23886,6 +23990,140 @@ index b2fc841f5..c56d10e3c 100644
 +        ggml_metal_bp_q8_0_cache_release_buffers(c);
 +    }
 +    [c->lock unlock];
++}
++
++static void ggml_metal_device_lossless_tex_invalidate(ggml_metal_device_t dev, const void * metal_buf) {
++    if (!dev || !dev->lossless_tex_cache || !metal_buf) {
++        return;
++    }
++    struct ggml_metal_lossless_tex_cache * c = dev->lossless_tex_cache;
++    [c->lock lock];
++    int w = 0;
++    for (int i = 0; i < c->count; ++i) {
++        if (c->entries[i].key_metal == metal_buf) {
++            if (c->entries[i].tex) {
++                [c->entries[i].tex release];
++                c->entries[i].tex = nil;
++            }
++            c->cur_bytes -= c->entries[i].bytes;
++        } else {
++            if (w != i) c->entries[w] = c->entries[i];
++            w++;
++        }
++    }
++    c->count = w;
++    [c->lock unlock];
++}
++
++void * ggml_metal_device_lossless_tex_acquire(
++        ggml_metal_device_t dev,
++        struct ggml_metal_buffer_id src0,
++        uint32_t K,
++        uint32_t N,
++        enum ggml_type type,
++        uint64_t content_hash) {
++    if (!dev || !dev->lossless_tex_cache || !src0.metal || K == 0 || N == 0 || (K & 31u) != 0 || (N & 63u) != 0) {
++        return NULL;
++    }
++    const uint32_t K8 = K >> 3;
++    if (K8 > 16384u || N > 16384u) {
++        return NULL;
++    }
++    const size_t bytes = (size_t) K * (size_t) N * 2ULL;
++    struct ggml_metal_lossless_tex_cache * c = dev->lossless_tex_cache;
++    if (bytes > c->max_bytes) {
++        return NULL;
++    }
++
++    @autoreleasepool {
++        [c->lock lock];
++        for (int i = 0; i < c->count; ++i) {
++            struct ggml_metal_lossless_tex_entry * e = &c->entries[i];
++            if (e->key_metal == src0.metal && e->key_offs == src0.offs &&
++                e->K == K && e->N == N && e->type == type && e->hash == content_hash && e->tex != nil) {
++                e->last_use = ++c->clock;
++                void * res = (__bridge void *) e->tex;
++                [c->lock unlock];
++                return res;
++            }
++        }
++
++        // Evict LRU entries until room for new texture
++        while ((c->count >= GGML_METAL_LOSSLESS_TEX_MAX_ENTRIES || c->cur_bytes + bytes > c->max_bytes) && c->count > 0) {
++            int victim = 0;
++            for (int i = 1; i < c->count; ++i) {
++                if (c->entries[i].last_use < c->entries[victim].last_use) victim = i;
++            }
++            if (c->entries[victim].tex) {
++                [c->entries[victim].tex release];
++                c->entries[victim].tex = nil;
++            }
++            c->cur_bytes -= c->entries[victim].bytes;
++            c->entries[victim] = c->entries[c->count - 1];
++            c->count--;
++        }
++
++        MTLTextureDescriptor * td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint
++                                                                                       width:K8
++                                                                                      height:N
++                                                                                   mipmapped:NO];
++        td.storageMode = MTLStorageModePrivate;
++        td.usage       = MTLTextureUsageShaderRead;
++        if (@available(macOS 12.5, iOS 16.0, *)) {
++            td.compressionType = MTLTextureCompressionTypeLossless;
++        } else {
++            [c->lock unlock];
++            return NULL;
++        }
++
++        id<MTLTexture> tex = [dev->mtl_device newTextureWithDescriptor:td];
++        if (!tex) {
++            [c->lock unlock];
++            return NULL;
++        }
++
++        // Populate strictly via MTLBlitCommandEncoder on dedicated blit_queue (NEVER ShaderWrite & never deadlock dev->mtl_queue!)
++        if (!c->blit_queue) {
++            [tex release];
++            [c->lock unlock];
++            return NULL;
++        }
++        id<MTLCommandBuffer> cb = [c->blit_queue commandBuffer];
++        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++        [blit copyFromBuffer:src0.metal
++                sourceOffset:src0.offs
++           sourceBytesPerRow:(NSUInteger) K * 2u
++         sourceBytesPerImage:(NSUInteger) bytes
++                  sourceSize:MTLSizeMake(K8, N, 1)
++                   toTexture:tex
++            destinationSlice:0
++            destinationLevel:0
++           destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [blit endEncoding];
++        [cb commit];
++        [cb waitUntilCompleted];
++        if (cb.status != MTLCommandBufferStatusCompleted) {
++            [tex release];
++            [c->lock unlock];
++            return NULL;
++        }
++
++        struct ggml_metal_lossless_tex_entry * slot = &c->entries[c->count++];
++        slot->key_metal = src0.metal;
++        slot->key_offs  = src0.offs;
++        slot->K         = K;
++        slot->N         = N;
++        slot->type      = type;
++        slot->hash      = content_hash;
++        slot->last_use  = ++c->clock;
++        slot->bytes     = bytes;
++        slot->tex       = tex; // retained (+1)
++        c->cur_bytes   += bytes;
++
++        void * res = (__bridge void *) tex;
++        [c->lock unlock];
++        return res;
++    }
 +}
 +
 +bool ggml_metal_device_bp_q8_0_acquire(
@@ -24051,7 +24289,7 @@ index b2fc841f5..c56d10e3c 100644
  void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {
      if (rset == nil) {
          return;
-@@ -1457,11 +2145,79 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
+@@ -1457,11 +2340,79 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
          return;
      }
  
@@ -24070,7 +24308,7 @@ index b2fc841f5..c56d10e3c 100644
 +    }
 +#endif
 +
-     atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
++    atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
 +    atomic_store_explicit(&dev->rsets->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
 +}
 +
@@ -24094,7 +24332,7 @@ index b2fc841f5..c56d10e3c 100644
 +        }
 +    }
 +#endif
-+    atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
+     atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
 +    atomic_store_explicit(&dev->rsets->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
 +}
 +
@@ -24131,7 +24369,7 @@ index b2fc841f5..c56d10e3c 100644
  
      atomic_int value;
  };
-@@ -1482,12 +2238,17 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
+@@ -1482,12 +2433,17 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
      [cmd_buf encodeWaitForEvent:event value:atomic_load_explicit(&ev->value, memory_order_relaxed)];
  }
  
@@ -24149,7 +24387,7 @@ index b2fc841f5..c56d10e3c 100644
      ev->value = 0;
  
      return ev;
-@@ -1506,7 +2267,33 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
+@@ -1506,7 +2462,33 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
  
  void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
      id<MTLSharedEvent> event = ev->obj;
@@ -24184,7 +24422,7 @@ index b2fc841f5..c56d10e3c 100644
      if (!res) {
          GGML_ABORT("%s: failed to wait for event\n", __func__);
      }
-@@ -1979,7 +2766,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -1979,7 +2961,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
              if (!has_simdgroup_mm ||
                  op->src[0]->type != GGML_TYPE_F32 ||
                  op->src[2]->type != GGML_TYPE_F32 ||
@@ -24193,7 +24431,7 @@ index b2fc841f5..c56d10e3c 100644
                  op->type         != GGML_TYPE_F32 ||
                  !ggml_is_contiguous_rows(op->src[0]) ||
                  !ggml_is_contiguous_rows(op->src[1]) ||
-@@ -2155,6 +2942,46 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -2155,6 +3137,46 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                  }
                  return has_simdgroup_reduction;
              }
@@ -24240,7 +24478,7 @@ index b2fc841f5..c56d10e3c 100644
          default:
              return false;
      }
-@@ -2317,7 +3144,35 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
+@@ -2317,7 +3339,35 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
  
      // allocate shared buffer if the device supports it and it is required by the buffer type
      if (shared) {
@@ -24277,7 +24515,7 @@ index b2fc841f5..c56d10e3c 100644
          res->is_shared = true;
      } else {
          // use virtual address
-@@ -2350,6 +3205,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
+@@ -2350,6 +3400,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
  
      if (size_aligned > 0 && (res->all_data == NULL || res->buffers[0].metal == nil)) {
          GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
@@ -24287,7 +24525,7 @@ index b2fc841f5..c56d10e3c 100644
          free(res);
          return NULL;
      }
-@@ -2363,6 +3221,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
+@@ -2363,6 +3416,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
      }
  
      ggml_metal_device_rsets_add(dev, res->rset);
@@ -24297,7 +24535,7 @@ index b2fc841f5..c56d10e3c 100644
  
      //ggml_metal_log_allocated_size(device, size_aligned);
  
-@@ -2460,6 +3321,9 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
+@@ -2460,6 +3516,9 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
      }
  
      ggml_metal_device_rsets_add(dev, res->rset);
@@ -24307,12 +24545,13 @@ index b2fc841f5..c56d10e3c 100644
  
      return res;
  }
-@@ -2469,6 +3333,8 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+@@ -2469,6 +3528,9 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
          ggml_metal_device_rsets_rm(buf->dev, buf->rset);
  
          for (int i = 0; i < buf->n_buffers; i++) {
 +            ggml_metal_device_rsets_buf_rm(buf->dev, buf->buffers[i].metal);
 +            ggml_metal_device_bp_q8_0_invalidate(buf->dev, buf->buffers[i].metal);
++            ggml_metal_device_lossless_tex_invalidate(buf->dev, buf->buffers[i].metal);
              [buf->buffers[i].metal release];
          }
  
@@ -26017,7 +26256,7 @@ index 3a2ec4101..db1fd1792 100644
 +
  #endif // GGML_METAL_IMPL
 diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
-index 6cd24192b..0f2e51bb6 100644
+index 6cd24192b..27ae70477 100644
 --- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
 @@ -14,6 +14,9 @@
@@ -27518,7 +27757,7 @@ index 6cd24192b..0f2e51bb6 100644
  static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
      ggml_tensor * op = ctx->node(idx);
  
-@@ -2854,8 +4070,69 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+@@ -2854,8 +4070,137 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
          return ggml_metal_op_fwht(ctx, idx);
      }
  
@@ -27526,6 +27765,74 @@ index 6cd24192b..0f2e51bb6 100644
 -        return ggml_metal_op_mul_mat_mma(ctx, idx);
 +    if (ggml_metal_op_mul_mat_use_bitplane_q8_0(op) && ggml_metal_op_mul_mat_bitplane_q8_0(ctx, idx)) {
 +        return 1;
++    }
++
++    // Patch 0100: Opt-in Apple9 Hardware MTLTextureCompressionTypeLossless (RGBA32Uint) + 0xcf MMA GEMM
++    // for 2D F16/BF16 weights (GGML_METAL_LOSSLESS_TEX=1; populated strictly via Blit, bit-exact!).
++    {
++        static const int env_lossless_tex = []() {
++            const char * e = getenv("GGML_METAL_LOSSLESS_TEX");
++            return (e && atoi(e) > 0) ? 1 : 0;
++        }();
++        if (env_lossless_tex &&
++            (op->src[0]->type == GGML_TYPE_F16 || (op->src[0]->type == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
++            op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
++            props_dev->has_simdgroup_mm &&
++            !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
++            ggml_is_contiguous(op->src[0]) &&
++            op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
++            op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
++            (op->src[0]->ne[0] & 31) == 0 && (op->src[0]->ne[1] & 63) == 0 &&
++            op->src[0]->ne[0] <= 131072 && op->src[0]->ne[1] <= 16384 &&
++            op->src[1]->ne[1] >= 4 &&
++            op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
++            ggml_get_src_scale(op, 0) == nullptr) {
++            int n_f_chk = 0;
++            const bool has_fuse = ctx->use_fusion() && (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_f_chk) != nullptr);
++            if (!has_fuse) {
++                const uint32_t K = (uint32_t) op->src[0]->ne[0];
++                const uint32_t N = (uint32_t) op->src[0]->ne[1];
++                const uint32_t M = (uint32_t) op->src[1]->ne[1];
++                // Sample first/mid/last 64B of src0 so mutated/reused buffers never hit stale cached tiles
++                uint64_t h = 14695981039346656037ULL;
++                if (op->src[0]->data) {
++                    const uint8_t * base = (const uint8_t *) op->src[0]->data;
++                    const size_t nb = ggml_nbytes(op->src[0]);
++                    auto mix = [&](const uint8_t * p, size_t n) {
++                        for (size_t b = 0; b < n; ++b) { h ^= p[b]; h *= 1099511628211ULL; }
++                    };
++                    if (nb >= 64) {
++                        mix(base, 64);
++                        mix(base + (nb / 2) - 32, 64);
++                        mix(base + nb - 64, 64);
++                    }
++                }
++                ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
++                void * w_tex = ggml_metal_device_lossless_tex_acquire(ctx->dev, bid_src0, K, N, op->src[0]->type, h);
++                if (w_tex) {
++                    auto p_lt = ggml_metal_library_get_pipeline_mul_mm_lossless_tex(lib, op->src[0]->type);
++                    if (p_lt.pipeline) {
++                        struct {
++                            uint32_t M;
++                            uint32_t N;
++                            uint32_t K;
++                            uint32_t K8;
++                            uint64_t nb11;
++                            uint64_t nb1;
++                        } kargs = { M, N, K, K >> 3, op->src[1]->nb[1], op->nb[1] };
++                        const uint32_t m_blk = (op->src[0]->type == GGML_TYPE_BF16) ? 8u : 16u;
++                        ggml_metal_encoder_set_pipeline(enc, p_lt);
++                        ggml_metal_encoder_set_bytes   (enc, &kargs, sizeof(kargs), 0);
++                        ggml_metal_encoder_set_texture (enc, w_tex, 0);
++                        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
++                        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
++                        ggml_metal_encoder_dispatch_threadgroups(enc,
++                            (int) (N >> 6), (int) ((M + m_blk - 1u) / m_blk), 1, 128, 1, 1);
++                        return 1;
++                    }
++                }
++            }
++        }
 +    }
 +
 +    // Patch 0059: Barrier-free 128-bit float4 F32 router (ffn_gate_inp [2048,256]) & N=1 shexp gate ([2048,1])
@@ -27590,7 +27897,7 @@ index 6cd24192b..0f2e51bb6 100644
      }
  
      GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
-@@ -3100,7 +4377,108 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3100,7 +4445,108 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
      const uint32_t r2 = 1;
      const uint32_t r3 = 1;
  
@@ -27700,7 +28007,7 @@ index 6cd24192b..0f2e51bb6 100644
          // extra buffers for intermediate id mapping
          ggml_metal_buffer_id bid_tpe = bid_dst;
          bid_tpe.offs += ggml_nbytes(op);
-@@ -3138,7 +4516,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3138,7 +4584,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
              ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, ne02, 1, 1);
          }
  
@@ -27709,7 +28016,7 @@ index 6cd24192b..0f2e51bb6 100644
          {
              ggml_metal_kargs_mul_mm_id_zero args = {
                  /*.ne0  =*/ ne0,
-@@ -3160,7 +4538,46 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
+@@ -3160,7 +4606,46 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
          // this barrier is always needed because the next kernel has to wait for the id maps to be computed
          ggml_metal_op_concurrency_reset(ctx);
  
@@ -27757,7 +28064,7 @@ index 6cd24192b..0f2e51bb6 100644
              auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id(lib, op);
  
              ggml_metal_kargs_mul_mm_id args = {
-@@ -3564,8 +4981,9 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
+@@ -3564,8 +5049,9 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
                  (has_mask ? ggml_type_size(GGML_TYPE_F16)*ne31*ne32*ne33 : 0));
          }
      } else {
@@ -27769,7 +28076,7 @@ index 6cd24192b..0f2e51bb6 100644
  
          if (has_kvpad) {
              res += OP_FLASH_ATTN_EXT_NCPSG*(
-@@ -3635,11 +5053,14 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
+@@ -3635,11 +5121,14 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
      if (true) {
          const int64_t nwg = 32;
          const int64_t ne01_max = std::min(ne01, 32);
@@ -27785,7 +28092,7 @@ index 6cd24192b..0f2e51bb6 100644
      }
  
      return res;
-@@ -4406,6 +5827,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+@@ -4406,6 +5895,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                      nsg *= 2;
                  }
              }
@@ -27799,7 +28106,7 @@ index 6cd24192b..0f2e51bb6 100644
          } else {
              nwg = 32;
              nsg = 1;
-@@ -4459,6 +5887,49 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
+@@ -4459,6 +5955,49 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
              /*.n_kv_max_padded =*/ n_kv_max_padded,
          };
  
@@ -27849,7 +28156,7 @@ index 6cd24192b..0f2e51bb6 100644
          auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
  
          GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-@@ -4546,6 +6017,37 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
+@@ -4546,6 +6085,37 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
              ctx->count_fusions(fusion);
              return ggml_metal_op_moe_reduce(ctx, idx);
          }
@@ -27887,7 +28194,7 @@ index 6cd24192b..0f2e51bb6 100644
      }
  
      ggml_tensor * op = ctx->node(idx);
-@@ -4902,6 +6404,37 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
+@@ -4902,6 +6472,37 @@ int ggml_metal_op_norm(ggml_metal_op_t ctx, int idx) {
              }
          }
  
@@ -27925,17 +28232,13 @@ index 6cd24192b..0f2e51bb6 100644
          if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_NORM_SCALE) {
              n_fuse = n;
              fused_norm_scale = true;
-@@ -6429,40 +7962,599 @@ static int ggml_metal_op_top_k_bitonic_ncols_thold(void) {
+@@ -6429,7 +8030,271 @@ static int ggml_metal_op_top_k_bitonic_ncols_thold(void) {
      return 128;
  }
  
 -bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op) {
--    GGML_ASSERT(op->op == GGML_OP_TOP_K);
--
--    const int ncols = op->src[0]->ne[0];
 +static constexpr int GGML_METAL_TOP_K_PART_TILES = 32;
- 
--    return ncols > ggml_metal_op_top_k_bitonic_ncols_thold();
++
 +static bool ggml_metal_op_top_k_use_part(const ggml_tensor * op) {
 +    GGML_ASSERT(op->op == GGML_OP_TOP_K);
 +    const int64_t ncols = op->src[0]->ne[0];
@@ -27947,10 +28250,8 @@ index 6cd24192b..0f2e51bb6 100644
 +           top_k >= 1 && top_k <= 32 &&
 +           ncols >= 8192 &&
 +           nrows <= 64;
- }
- 
--size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
--    GGML_ASSERT(op->op == GGML_OP_TOP_K);
++}
++
 +static void ggml_metal_op_top_k_part(ggml_metal_op_t ctx, int idx) {
 +    ggml_tensor * op = ctx->node(idx);
 +
@@ -28201,13 +28502,13 @@ index 6cd24192b..0f2e51bb6 100644
 +}
 +
 +bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op) {
-+    GGML_ASSERT(op->op == GGML_OP_TOP_K);
-+
-+    const int ncols = op->src[0]->ne[0];
-+
-+    return ncols > ggml_metal_op_top_k_bitonic_ncols_thold();
-+}
-+
+     GGML_ASSERT(op->op == GGML_OP_TOP_K);
+ 
+     const int ncols = op->src[0]->ne[0];
+@@ -6437,6 +8302,52 @@ bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op) {
+     return ncols > ggml_metal_op_top_k_bitonic_ncols_thold();
+ }
+ 
 +static ggml_metal_top_k_post_cfg ggml_metal_get_top_k_post_cfg() {
 +    static const ggml_metal_top_k_post_cfg cfg = []() {
 +        ggml_metal_top_k_post_cfg c;
@@ -28254,10 +28555,10 @@ index 6cd24192b..0f2e51bb6 100644
 +    return true;
 +}
 +
-+size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
-+    GGML_ASSERT(op->op == GGML_OP_TOP_K);
+ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
+     GGML_ASSERT(op->op == GGML_OP_TOP_K);
  
-     const int64_t nrows = ggml_nrows(op->src[0]);
+@@ -6444,25 +8355,274 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
      const size_t tensor_bytes = ggml_nbytes(op);
  
      size_t total;
@@ -28534,7 +28835,7 @@ index 6cd24192b..0f2e51bb6 100644
      return 1;
  }
  
-@@ -6647,3 +8739,298 @@ int ggml_metal_op_count_equal(ggml_metal_op_t ctx, int idx) {
+@@ -6647,3 +8807,298 @@ int ggml_metal_op_count_equal(ggml_metal_op_t ctx, int idx) {
  
      return 1;
  }
@@ -33829,7 +34130,7 @@ index 8e8e04963..71838b5a2 100644
  // a simplified version of the above
  // no performance improvement, so keep the above version for now
 diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
-index 8687a2261..19f04ec1a 100644
+index 8687a2261..f36df7533 100644
 --- a/ggml/src/ggml-metal/kernels/misc.metal
 +++ b/ggml/src/ggml-metal/kernels/misc.metal
 @@ -83,16 +83,47 @@ kernel void kernel_argmax_part_f32(
@@ -34138,7 +34439,7 @@ index 8687a2261..19f04ec1a 100644
      if (i0 >= args.n_embd) {
          return;
      }
-@@ -1008,3 +1184,1916 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
+@@ -1008,3 +1184,2109 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
  
  template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
  template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
@@ -36055,6 +36356,199 @@ index 8687a2261..19f04ec1a 100644
 +    if (t >= args.n_tok || c >= args.K) return;
 +    dst[(int64_t) t * args.K + c] = float(src[(int64_t) c * args.row_stride_h + t]);
 +}
++
++// Patch 0100: Apple9 G15S Hardware MTLTextureCompressionTypeLossless (RGBA32Uint, 8x16b/texel)
++// + simdgroup_matrix (0xcf) MMA GEMM for F16 & BF16 weights (populated strictly via Blit, never ShaderWrite!).
++struct ggml_metal_kargs_lossless_mm {
++    uint32_t M;    // ne11 (tokens)
++    uint32_t N;    // ne01 (output cols, multiple of 64)
++    uint32_t K;    // ne00 (reduction dim, multiple of 32)
++    uint32_t K8;   // K / 8 (texel width)
++    uint64_t nb11; // src1 row stride in bytes
++    uint64_t nb1;  // dst  row stride in bytes
++};
++
++kernel void kernel_mul_mm_f16_f32_lossless_tex(
++        constant ggml_metal_kargs_lossless_mm & args,
++        texture2d<uint, access::read>           W_tex [[texture(0)]],
++        device const char                     * src1,
++        device       char                     * dst,
++        uint2 tgpig [[threadgroup_position_in_grid]],
++        uint  tiitg [[thread_index_in_threadgroup]],
++        uint  sgitg [[simdgroup_index_in_threadgroup]]) {
++    const uint n_base = tgpig.x * 64u;
++    const uint m_base = tgpig.y * 16u;
++    if (n_base >= args.N || m_base >= args.M) return;
++
++    const uint r = tiitg >> 2; // 0..31
++    const uint c = tiitg & 3u; // 0..3
++    const uint K8 = args.K8;
++
++    threadgroup half W_sh[64 * 32];
++    threadgroup half X_sh[16 * 32];
++
++    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++
++    const bool has_m1 = (m_base + 8u < args.M);
++
++    for (uint k8 = 0; k8 < K8; k8 += 4u) {
++        const uint4 w0 = W_tex.read(uint2(k8 + c, n_base + r));
++        const uint4 w1 = W_tex.read(uint2(k8 + c, n_base + r + 32u));
++        *(threadgroup uint4 *)(W_sh + r * 32u + c * 8u)         = w0;
++        *(threadgroup uint4 *)(W_sh + (r + 32u) * 32u + c * 8u) = w1;
++
++        if (r < 16u) {
++            const uint m_row = m_base + r;
++            threadgroup half * xd = X_sh + r * 32u + c * 8u;
++            if (m_row < args.M) {
++                device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + (k8 + c) * 8u;
++                const float4 f0 = *(device const float4 *)(xs + 0u);
++                const float4 f1 = *(device const float4 *)(xs + 4u);
++                *(threadgroup half4 *)(xd + 0u) = half4(f0);
++                *(threadgroup half4 *)(xd + 4u) = half4(f1);
++            } else {
++                *(threadgroup half4 *)(xd + 0u) = half4(0.0h);
++                *(threadgroup half4 *)(xd + 4u) = half4(0.0h);
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        const uint n_sg = sgitg * 16u;
++        for (uint kk = 0; kk < 32u; kk += 8u) {
++            simdgroup_half8x8 B0, B1, A0;
++            simdgroup_load(B0, W_sh + (n_sg + 0u) * 32u + kk, 32, ulong2(0, 0), true);
++            simdgroup_load(B1, W_sh + (n_sg + 8u) * 32u + kk, 32, ulong2(0, 0), true);
++            simdgroup_load(A0, X_sh + 0u * 32u + kk,          32, ulong2(0, 0), false);
++            simdgroup_multiply_accumulate(acc00, A0, B0, acc00);
++            simdgroup_multiply_accumulate(acc01, A0, B1, acc01);
++            if (has_m1) {
++                simdgroup_half8x8 A1;
++                simdgroup_load(A1, X_sh + 8u * 32u + kk, 32, ulong2(0, 0), false);
++                simdgroup_multiply_accumulate(acc10, A1, B0, acc10);
++                simdgroup_multiply_accumulate(acc11, A1, B1, acc11);
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    const uint n_sg = n_base + sgitg * 16u;
++    if (m_base + 16u <= args.M && args.nb1 == (ulong) args.N * sizeof(float)) {
++        device float * yd = (device float *)(dst + (ulong) m_base * args.nb1);
++        simdgroup_store(acc00, yd + 0u * args.N + n_sg + 0u, args.N);
++        simdgroup_store(acc01, yd + 0u * args.N + n_sg + 8u, args.N);
++        simdgroup_store(acc10, yd + 8u * args.N + n_sg + 0u, args.N);
++        simdgroup_store(acc11, yd + 8u * args.N + n_sg + 8u, args.N);
++    } else {
++        // Bounds-safe tail store via threadgroup staging (0 out-of-bounds writes!)
++        threadgroup float out_sh[4][16 * 16];
++        simdgroup_store(acc00, out_sh[sgitg] + 0u * 16u + 0u, 16);
++        simdgroup_store(acc01, out_sh[sgitg] + 0u * 16u + 8u, 16);
++        if (has_m1) {
++            simdgroup_store(acc10, out_sh[sgitg] + 8u * 16u + 0u, 16);
++            simdgroup_store(acc11, out_sh[sgitg] + 8u * 16u + 8u, 16);
++        }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        const uint lane = tiitg & 31u;
++        for (uint idx = lane; idx < 256u; idx += 32u) {
++            const uint dm = idx >> 4;
++            const uint dn = idx & 15u;
++            if (m_base + dm < args.M) {
++                device float * yr = (device float *)(dst + (ulong)(m_base + dm) * args.nb1);
++                yr[n_sg + dn] = out_sh[sgitg][idx];
++            }
++        }
++    }
++}
++
++#if defined(GGML_METAL_HAS_BF16)
++kernel void kernel_mul_mm_bf16_f32_lossless_tex(
++        constant ggml_metal_kargs_lossless_mm & args,
++        texture2d<uint, access::read>           W_tex [[texture(0)]],
++        device const char                     * src1,
++        device       char                     * dst,
++        uint2 tgpig [[threadgroup_position_in_grid]],
++        uint  tiitg [[thread_index_in_threadgroup]],
++        uint  sgitg [[simdgroup_index_in_threadgroup]]) {
++    const uint n_base = tgpig.x * 64u;
++    const uint m_base = tgpig.y * 8u;
++    if (n_base >= args.N || m_base >= args.M) return;
++
++    const uint r = tiitg >> 2; // 0..31
++    const uint c = tiitg & 3u; // 0..3
++    const uint K8 = args.K8;
++
++    // 64 rows x 32 K in FP32 would be 8 KiB; use 16 K per step -> 4 KiB W_sh + 512 B X_sh!
++    threadgroup float W_sh[64 * 16];
++    threadgroup float X_sh[8 * 16];
++
++    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++
++    for (uint k8 = 0; k8 < K8; k8 += 2u) {
++        const uint half_c = c & 1u;  // 0..1 (texel offset in k8..k8+1)
++        const uint row_off = (c >> 1) * 32u; // 0 or 32
++        const uint4 w = W_tex.read(uint2(k8 + half_c, n_base + r + row_off));
++        threadgroup float * wd = W_sh + (r + row_off) * 16u + half_c * 8u;
++        const bfloat4 b0 = as_type<bfloat4>(w.xy);
++        const bfloat4 b1 = as_type<bfloat4>(w.zw);
++        *(threadgroup float4 *)(wd + 0u) = float4(b0);
++        *(threadgroup float4 *)(wd + 4u) = float4(b1);
++
++        if (r < 8u && (c < 2u)) {
++            const uint m_row = m_base + r;
++            threadgroup float * xd = X_sh + r * 16u + c * 8u;
++            if (m_row < args.M) {
++                device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + (k8 + c) * 8u;
++                *(threadgroup float4 *)(xd + 0u) = *(device const float4 *)(xs + 0u);
++                *(threadgroup float4 *)(xd + 4u) = *(device const float4 *)(xs + 4u);
++            } else {
++                *(threadgroup float4 *)(xd + 0u) = float4(0.0f);
++                *(threadgroup float4 *)(xd + 4u) = float4(0.0f);
++            }
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        const uint n_sg = sgitg * 16u;
++        for (uint kk = 0; kk < 16u; kk += 8u) {
++            simdgroup_float8x8 B0, B1, A0;
++            simdgroup_load(B0, W_sh + (n_sg + 0u) * 16u + kk, 16, ulong2(0, 0), true);
++            simdgroup_load(B1, W_sh + (n_sg + 8u) * 16u + kk, 16, ulong2(0, 0), true);
++            simdgroup_load(A0, X_sh + kk,                     16, ulong2(0, 0), false);
++            simdgroup_multiply_accumulate(acc0, A0, B0, acc0);
++            simdgroup_multiply_accumulate(acc1, A0, B1, acc1);
++        }
++
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    const uint n_sg = n_base + sgitg * 16u;
++    if (m_base + 8u <= args.M && args.nb1 == (ulong) args.N * sizeof(float)) {
++        device float * yd = (device float *)(dst + (ulong) m_base * args.nb1);
++        simdgroup_store(acc0, yd + n_sg + 0u, args.N);
++        simdgroup_store(acc1, yd + n_sg + 8u, args.N);
++    } else {
++        threadgroup float out_sh[4][8 * 16];
++        simdgroup_store(acc0, out_sh[sgitg] + 0u, 16);
++        simdgroup_store(acc1, out_sh[sgitg] + 8u, 16);
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++        const uint lane = tiitg & 31u;
++        for (uint idx = lane; idx < 128u; idx += 32u) {
++            const uint dm = idx >> 4;
++            const uint dn = idx & 15u;
++            if (m_base + dm < args.M) {
++                device float * yr = (device float *)(dst + (ulong)(m_base + dm) * args.nb1);
++                yr[n_sg + dn] = out_sh[sgitg][idx];
++            }
++        }
++    }
++}
++#endif
 diff --git a/ggml/src/ggml-metal/kernels/mul_mm.metal b/ggml/src/ggml-metal/kernels/mul_mm.metal
 index d55879a3f..3c5ea1c86 100644
 --- a/ggml/src/ggml-metal/kernels/mul_mm.metal
