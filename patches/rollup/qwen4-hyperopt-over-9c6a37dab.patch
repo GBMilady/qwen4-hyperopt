@@ -1187,10 +1187,10 @@ index 000000000..0bfde1a44
 +#endif
 diff --git a/ggml/include/ggml-ane.h b/ggml/include/ggml-ane.h
 new file mode 100644
-index 000000000..5836ca551
+index 000000000..2c46110e4
 --- /dev/null
 +++ b/ggml/include/ggml-ane.h
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,339 @@
 +#pragma once
 +
 +#include "ggml.h"
@@ -1204,10 +1204,23 @@ index 000000000..5836ca551
 +#endif
 +
 +enum ggml_ane_weight_mode {
-+    GGML_ANE_MODE_DENSE      = 0, // FP16 dense weights (exact FP16)
-+    GGML_ANE_MODE_PALETTE256 = 1, // Per-row normalized 8-bit 256-entry LUT
-+    GGML_ANE_MODE_PALETTE16  = 2, // Per-row normalized 4-bit 16-entry LUT
-+    GGML_ANE_MODE_AUTO       = 3, // Dense FP16 when M*K <= 12M (fits 24 MiB SRAM), Palette256 above
++    GGML_ANE_MODE_DENSE            = 0, // FP16 dense weights (exact FP16)
++    GGML_ANE_MODE_PALETTE256       = 1, // Per-row normalized 8-bit 256-entry LUT
++    GGML_ANE_MODE_PALETTE16        = 2, // Per-row normalized 4-bit 16-entry LUT
++    GGML_ANE_MODE_AUTO             = 3, // Dense FP16 when M*K <= 12M (fits 24 MiB SRAM), Palette256 above
++    GGML_ANE_MODE_INT8_W8A16       = 4, // Native ANECIR Int8 weights + Float16 activations -> Float16 (2x wt BW!)
++    GGML_ANE_MODE_INT8_W8A8        = 5, // Native ANECIR Int8 weights + Int8 activations -> Float16 (2x act+wt BW, -35% ANE W!)
++    GGML_ANE_MODE_PALETTE16_SPARSE = 6, // Native ANECIR Palette16Sparse (4-bit LUT + 1-bit zero mask, HW MAC clock-gating!)
++};
++
++// Zero-copy IOSurface backing metadata for hardware Metal <-> ANE SharedEvent bridge (Patch 0099)
++struct ggml_ane_hw_io {
++    void   * in_base;
++    size_t   in_bytes;
++    void   * out_base;
++    size_t   out_bytes;
++    int32_t  row_stride_h;
++    int32_t  w_tile;
 +};
 +
 +#if defined(__APPLE__) && defined(__aarch64__)
@@ -1336,6 +1349,31 @@ index 000000000..5836ca551
 +GGML_API void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port);
 +GGML_API void   ggml_ane_shared_event_release(void * io_ev);
 +GGML_API bool   ggml_ane_shared_event_wait(void * io_ev, uint64_t value, uint64_t timeout_ms);
++
++// Queries zero-copy IOSurface base/size/stride for a prewarmed single-tile SwiGLU FFN bundle.
++GGML_API bool ggml_ane_swiglu_ffn_get_hw_io(
++        const struct ggml_tensor * w_gate,
++        const struct ggml_tensor * w_up,
++        const struct ggml_tensor * w_down,
++        int32_t                    w_tile,
++        enum ggml_ane_weight_mode  mode,
++        struct ggml_ane_hw_io    * out_io);
++
++// Submits a single-tile SwiGLU FFN directly to H15 ANE waiting in hardware on (io_ev, wait_val)
++// and signaling (io_ev, signal_val) directly back to AGX Metal (zero CPU bounce).
++// If H15 faults, on_error(userdata) is called and (io_ev, signal_val) is advanced fail-safe so
++// Metal never deadlocks on encodeWaitForEvent.
++GGML_API bool ggml_ane_swiglu_ffn_submit_hw_event(
++        const struct ggml_tensor * w_gate,
++        const struct ggml_tensor * w_up,
++        const struct ggml_tensor * w_down,
++        int32_t                    w_tile,
++        enum ggml_ane_weight_mode  mode,
++        void                     * io_ev,
++        uint64_t                   wait_val,
++        uint64_t                   signal_val,
++        void                    (* on_error)(void *),
++        void                     * userdata);
 +
 +#else
 +
@@ -1473,6 +1511,18 @@ index 000000000..5836ca551
 +static inline void   ggml_ane_shared_event_release(void * io_ev) { (void) io_ev; }
 +static inline bool   ggml_ane_shared_event_wait(void * io_ev, uint64_t value, uint64_t timeout_ms) {
 +    (void) io_ev; (void) value; (void) timeout_ms; return false;
++}
++static inline bool ggml_ane_swiglu_ffn_get_hw_io(
++        const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * w_down,
++        int32_t w_tile, enum ggml_ane_weight_mode mode, struct ggml_ane_hw_io * out_io) {
++    (void) w_gate; (void) w_up; (void) w_down; (void) w_tile; (void) mode; (void) out_io; return false;
++}
++static inline bool ggml_ane_swiglu_ffn_submit_hw_event(
++        const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * w_down,
++        int32_t w_tile, enum ggml_ane_weight_mode mode, void * io_ev,
++        uint64_t wait_val, uint64_t signal_val, void (* on_error)(void *), void * userdata) {
++    (void) w_gate; (void) w_up; (void) w_down; (void) w_tile; (void) mode;
++    (void) io_ev; (void) wait_val; (void) signal_val; (void) on_error; (void) userdata; return false;
 +}
 +
 +#endif
@@ -3643,10 +3693,10 @@ index 000000000..c913ea2c4
 +#endif // defined(__APPLE__) && defined(__aarch64__)
 diff --git a/ggml/src/ggml-ane.mm b/ggml/src/ggml-ane.mm
 new file mode 100644
-index 000000000..973f0d425
+index 000000000..60de94c90
 --- /dev/null
 +++ b/ggml/src/ggml-ane.mm
-@@ -0,0 +1,2257 @@
+@@ -0,0 +1,2578 @@
 +// ggml-ane.mm — Apple Neural Engine (ANE) multi-procedure linear & fused SwiGLU accelerator
 +// Uses runtime-loaded AppleNeuralEngine.framework with multi-procedure 1x1 Conv bundles,
 +// configurable Q(31-bp).bp fixed-point accumulator scaling (default BinaryPoint=12),
@@ -3727,9 +3777,12 @@ index 000000000..973f0d425
 +    bool  cache_inference = true;
 +    bool  async_pipe      = true;
 +    int   pipe_slots      = 3;
++    float sparse_thresh   = 0.0f;
++    int   linear_mode_ovr = -1; // optional GGML_ANE_LINEAR_MODE override
 +
 +    std::atomic<bool>     load_broken{false};
 +    std::atomic<uint64_t> use_clock{1};
++    std::atomic<int>      hw_inflight{0};
 +
 +    dispatch_queue_t async_q = nullptr;
 +
@@ -3737,6 +3790,7 @@ index 000000000..973f0d425
 +    std::atomic<uint64_t> n_bundles{0};
 +    std::atomic<uint64_t> n_evals{0};
 +    std::atomic<uint64_t> n_async_evals{0};
++    std::atomic<uint64_t> n_hw_ev_evals{0};
 +    std::atomic<uint64_t> n_mapped_reqs{0};
 +    std::atomic<uint64_t> compile_us{0};
 +    std::atomic<uint64_t> eval_us{0};
@@ -3762,6 +3816,18 @@ index 000000000..973f0d425
 +        rt.cache_inference = ane_env_int("GGML_ANE_CACHE_INFERENCE", 1) != 0;
 +        rt.async_pipe      = ane_env_int("GGML_ANE_ASYNC_PIPE", 1) != 0;
 +        rt.pipe_slots      = std::clamp(ane_env_int("GGML_ANE_PIPE_SLOTS", 3), 2, 4);
++        if (const char * st = std::getenv("GGML_ANE_SPARSE_THRESH")) {
++            if (st[0] != '\0') rt.sparse_thresh = std::clamp((float) std::atof(st), 0.0f, 0.99f);
++        }
++        if (const char * lm = std::getenv("GGML_ANE_LINEAR_MODE")) {
++            if (std::strcmp(lm, "dense") == 0)          rt.linear_mode_ovr = (int) GGML_ANE_MODE_DENSE;
++            else if (std::strcmp(lm, "p256") == 0)      rt.linear_mode_ovr = (int) GGML_ANE_MODE_PALETTE256;
++            else if (std::strcmp(lm, "p16") == 0)       rt.linear_mode_ovr = (int) GGML_ANE_MODE_PALETTE16;
++            else if (std::strcmp(lm, "int8") == 0 || std::strcmp(lm, "w8a16") == 0)
++                                                        rt.linear_mode_ovr = (int) GGML_ANE_MODE_INT8_W8A16;
++            else if (std::strcmp(lm, "w8a8") == 0)      rt.linear_mode_ovr = (int) GGML_ANE_MODE_INT8_W8A8;
++            else if (std::strcmp(lm, "p16sparse") == 0) rt.linear_mode_ovr = (int) GGML_ANE_MODE_PALETTE16_SPARSE;
++        }
 +
 +        if (ane_env_int("GGML_ANE_DISABLE", 0) != 0) {
 +            rt.available = false;
@@ -3808,7 +3874,8 @@ index 000000000..973f0d425
 +}
 +
 +static IOSurfaceRef ane_make_surface(size_t bytes) {
-+    bytes = std::max<size_t>(64, (bytes + 63) & ~size_t(63));
++    // 16 KiB page alignment enables zero-copy Metal newBufferWithBytesNoCopy for HW SharedEvent handoff
++    bytes = std::max<size_t>(16384, (bytes + 16383) & ~size_t(16383));
 +    return IOSurfaceCreate((__bridge CFDictionaryRef) @{
 +        (id) kIOSurfaceWidth:           @(bytes),
 +        (id) kIOSurfaceHeight:          @1,
@@ -3874,7 +3941,9 @@ index 000000000..973f0d425
 +    std::vector<uint8_t> bytes;
 +    std::vector<float>   row_scales;
 +    size_t               lut_rel_off    = 0;
++    size_t               mask_rel_off   = 0;
 +    size_t               kernel_rel_off = 0;
++    size_t               nnz            = 0;
 +};
 +
 +static PackedWeightSlice ane_pack_weight_slice(
@@ -3884,6 +3953,40 @@ index 000000000..973f0d425
 +        enum ggml_ane_weight_mode mode) {
 +    PackedWeightSlice out;
 +    const size_t n = (size_t) M * (size_t) K;
++    out.nnz = n;
++
++    if (mode == GGML_ANE_MODE_INT8_W8A16 || mode == GGML_ANE_MODE_INT8_W8A8) {
++        // Native ANECIR v1.0.9 Int8 weights: per-row symmetric quantization to [-127, 127].
++        // Halves weight footprint & fabric bandwidth (2x DRAM BW; +2x act BW & -35% ANE W in W8A8!).
++        out.row_scales.resize((size_t) M);
++        std::vector<float> inv_scales((size_t) M);
++        float * rs_ptr = out.row_scales.data();
++        float * is_ptr = inv_scales.data();
++        dispatch_apply((size_t) M, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
++            const float * row = W_f32 + r * (size_t) K;
++            float32x4_t vmax = vdupq_n_f32(0.0f);
++            int64_t j = 0;
++            for (; j + 4 <= K; j += 4) vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(row + j)));
++            float mx = vmaxvq_f32(vmax);
++            for (; j < K; ++j) { float a = std::fabs(row[j]); if (a > mx) mx = a; }
++            if (mx < 1e-12f) { rs_ptr[r] = 1.0f;         is_ptr[r] = 0.0f; }
++            else             { rs_ptr[r] = mx / 127.0f;  is_ptr[r] = 127.0f / mx; }
++        });
++        const size_t sz = std::max<size_t>(64, (n + 63) & ~size_t(63));
++        out.bytes.assign(sz, 0);
++        int8_t * dst = (int8_t *) out.bytes.data();
++        dispatch_apply((size_t) M, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t r) {
++            const float * row = W_f32 + r * (size_t) K;
++            int8_t * out_r = dst + r * (size_t) K;
++            const float inv = is_ptr[r];
++            for (int64_t j = 0; j < K; ++j) {
++                int q = (int) std::lrintf(row[j] * inv);
++                out_r[j] = (int8_t) std::clamp(q, -127, 127);
++            }
++        });
++        return out;
++    }
++
 +    if (mode == GGML_ANE_MODE_DENSE) {
 +        // Per-row absmax normalize Dense FP16 weights to [-1, 1] so Q(31-bp).bp MAC accumulation
 +        // never underflows on small-magnitude transformer weights (~0.01) while keeping exact FP16 mantissa!
@@ -3918,8 +4021,9 @@ index 000000000..973f0d425
 +        return out;
 +    }
 +
-+    const int n_bins = (mode == GGML_ANE_MODE_PALETTE16) ? 16 : 256;
-+    const int bits   = (mode == GGML_ANE_MODE_PALETTE16) ? 4  : 8;
++    const bool is_p16_sparse = (mode == GGML_ANE_MODE_PALETTE16_SPARSE);
++    const int n_bins = (mode == GGML_ANE_MODE_PALETTE16 || is_p16_sparse) ? 16 : 256;
++    const int bits   = (mode == GGML_ANE_MODE_PALETTE16 || is_p16_sparse) ? 4  : 8;
 +
 +    out.row_scales.resize((size_t) M);
 +    std::vector<float> inv_scales((size_t) M);
@@ -3983,6 +4087,48 @@ index 000000000..973f0d425
 +            while (cur < n_bins - 1 && v > mids[cur]) cur++;
 +            qmap[q] = (uint8_t) cur;
 +        }
++    }
++
++    if (is_p16_sparse) {
++        // Native ANECIR Palette16Sparse (4-bit LUT + 1-bit active mask -> hardware MAC clock-gating!)
++        const float sth = ane_rt().sparse_thresh;
++        const size_t mask_bytes = (n + 7) / 8;
++        std::vector<uint8_t> mask(mask_bytes, 0);
++        std::vector<uint8_t> active_codes;
++        active_codes.reserve(n / 2 + 64);
++        const float half_q = 0.5f * (float) (QMAP_N - 1);
++        for (size_t i = 0; i < n; ++i) {
++            const size_t r = i / (size_t) K;
++            const float wn = W_f32[i] * is_ptr[r];
++            if (std::fabs(wn) <= sth) continue;
++            mask[i >> 3] |= (uint8_t) (1u << (i & 7));
++            int qi = (int) ((wn + 1.0f) * half_q + 0.5f);
++            qi = qi < 0 ? 0 : (qi >= QMAP_N ? QMAP_N - 1 : qi);
++            active_codes.push_back(qmap[qi] & 0x0f);
++        }
++        if (active_codes.empty()) {
++            // ANECCompile requires KernelCoeffCount >= 1
++            mask[0] = 1u;
++            active_codes.push_back(qmap[QMAP_N / 2] & 0x0f);
++        }
++        out.nnz = active_codes.size();
++        const size_t lut_bytes = (size_t) n_bins * 2;
++        out.lut_rel_off    = 0;
++        out.mask_rel_off   = (lut_bytes + 63) & ~size_t(63);
++        out.kernel_rel_off = out.mask_rel_off + ((mask_bytes + 63) & ~size_t(63));
++        const size_t idx_bytes = (active_codes.size() * 4 + 7) / 8;
++        out.bytes.assign(out.kernel_rel_off + ((idx_bytes + 63) & ~size_t(63)), 0);
++        for (int b = 0; b < n_bins; ++b) {
++            uint16_t h = f32_to_f16_bits(cents[b]);
++            std::memcpy(out.bytes.data() + b * 2, &h, 2);
++        }
++        std::memcpy(out.bytes.data() + out.mask_rel_off, mask.data(), mask.size());
++        uint8_t * dst_idx = out.bytes.data() + out.kernel_rel_off;
++        for (size_t i = 0; i < active_codes.size(); ++i) {
++            const size_t bp = i * 4;
++            dst_idx[bp >> 3] |= (uint8_t) ((active_codes[i] & 0x0f) << (bp & 7));
++        }
++        return out;
 +    }
 +
 +    const size_t lut_bytes = (size_t) n_bins * 2;
@@ -4052,6 +4198,7 @@ index 000000000..973f0d425
 +    int32_t w_tile       = 0;
 +    int32_t row_stride_b = 0;
 +    int32_t row_stride_h = 0;
++    int32_t in_row_stride_b = 0;
 +    enum ggml_ane_weight_mode mode = GGML_ANE_MODE_DENSE;
 +
 +    id                model = nil;
@@ -4295,6 +4442,10 @@ index 000000000..973f0d425
 +        bundle->mode         = mode;
 +        bundle->row_stride_b = (w_tile * 2 + 63) & ~63;
 +        bundle->row_stride_h = bundle->row_stride_b / 2;
++        const bool is_in_i8  = (mode == GGML_ANE_MODE_INT8_W8A8);
++        const bool is_k_i8   = (mode == GGML_ANE_MODE_INT8_W8A16 || mode == GGML_ANE_MODE_INT8_W8A8);
++        const bool is_sparse = (mode == GGML_ANE_MODE_PALETTE16_SPARSE);
++        bundle->in_row_stride_b = is_in_i8 ? ((w_tile + 63) & ~63) : bundle->row_stride_b;
 +
 +        // Concatenate all slices into one 64B-aligned weights.bin
 +        size_t total_wbytes = 0;
@@ -4312,12 +4463,15 @@ index 000000000..973f0d425
 +            bundle->row_scales[k] = slices[k].row_scales;
 +        }
 +
-+        NSString * modeStr = @"Dense";
++        NSString * modeStr  = @"Dense";
++        NSString * kTypeStr = is_k_i8  ? @"Int8" : @"Float16";
++        NSString * iTypeStr = is_in_i8 ? @"Int8" : @"Float16";
 +        bool has_lut = false;
-+        if (mode == GGML_ANE_MODE_PALETTE256) { modeStr = @"Palette256"; has_lut = true; }
-+        else if (mode == GGML_ANE_MODE_PALETTE16) { modeStr = @"Palette16"; has_lut = true; }
++        if (mode == GGML_ANE_MODE_PALETTE256)          { modeStr = @"Palette256";      has_lut = true; }
++        else if (mode == GGML_ANE_MODE_PALETTE16)      { modeStr = @"Palette16";       has_lut = true; }
++        else if (mode == GGML_ANE_MODE_PALETTE16_SPARSE) { modeStr = @"Palette16Sparse"; has_lut = true; }
 +
-+        const int64_t in_d  = K * (int64_t) bundle->row_stride_b;
++        const int64_t in_d  = K * (int64_t) bundle->in_row_stride_b;
 +        const int64_t out_d = M * (int64_t) bundle->row_stride_b;
 +
 +        NSMutableArray * netNames = [NSMutableArray arrayWithCapacity:slices.size()];
@@ -4336,29 +4490,33 @@ index 000000000..973f0d425
 +            NSMutableDictionary * params = [@{
 +                @"Type": @"Conv",
 +                @"KernelMode": modeStr,
-+                @"KernelType": @"Float16",
++                @"KernelType": kTypeStr,
 +                @"KernelWidth": @1, @"KernelHeight": @1,
 +                @"Step": @[@1, @1],
 +                @"PadTop": @0, @"PadBot": @0, @"PadLeft": @0, @"PadRight": @0,
 +                @"KernelIndex": @0,
 +                @"KernelOffset": @(base_offs[k] + slices[k].kernel_rel_off),
-+                @"KernelCoeffCount": @((size_t) K * (size_t) M),
++                @"KernelCoeffCount": @(slices[k].nnz ? slices[k].nnz : (size_t) K * (size_t) M),
 +            } mutableCopy];
 +            if (has_lut) {
 +                params[@"KernelPaletteLUTIndex"]  = @0;
 +                params[@"KernelPaletteLUTOffset"] = @(base_offs[k] + slices[k].lut_rel_off);
++            }
++            if (is_sparse) {
++                params[@"KernelMaskIndex"]      = @0;
++                params[@"KernelMaskByteOffset"] = @(base_offs[k] + slices[k].mask_rel_off);
 +            }
 +
 +            NSDictionary * unit0 = @{
 +                @"Name": @"c0",
 +                @"Type": @"Conv",
 +                @"Bottom": @[@"x"],
-+                @"InputType": @"Float16",
++                @"InputType": iTypeStr,
 +                @"OutputType": @"Float16",
 +                @"OutputChannels": @(M),
 +                @"NumGroups": @1,
 +                @"KernelMode": modeStr,
-+                @"KernelType": @"Float16",
++                @"KernelType": kTypeStr,
 +                @"Params": params,
 +            };
 +
@@ -4375,9 +4533,9 @@ index 000000000..973f0d425
 +                @"InputList": @[ @{
 +                    @"OperationName": @"0", @"Name": @"c0", @"InputName": @"x",
 +                    @"InputChannels": @(K), @"InputHeight": @1, @"InputWidth": @(w_tile),
-+                    @"InputDepth": @1, @"BatchSize": @1, @"InputType": @"Float16", @"InputInterleave": @1,
-+                    @"InputRowStride":   @(bundle->row_stride_b),
-+                    @"InputPlaneStride": @(bundle->row_stride_b),
++                    @"InputDepth": @1, @"BatchSize": @1, @"InputType": iTypeStr, @"InputInterleave": @1,
++                    @"InputRowStride":   @(bundle->in_row_stride_b),
++                    @"InputPlaneStride": @(bundle->in_row_stride_b),
 +                    @"InputDepthStride": @(in_d),
 +                    @"InputBatchStride": @(in_d),
 +                } ],
@@ -4654,7 +4812,92 @@ index 000000000..973f0d425
 +        const int64_t nt    = std::min<int64_t>(w_tile, n_tokens - t_off);
 +        const float * x_tile = x_f32 + t_off * K;
 +        const double tp0 = ane_now_us();
-+        out_x_sc = dynamic_x_scale ? ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K) : 1.0f;
++        if (b.mode == GGML_ANE_MODE_INT8_W8A8) {
++            // Native Int8 activation pack: keep sum(i8*i8) safely below FP16 65504 ceiling
++            const float target_q = (K > 2048) ? 15.0f : 31.0f;
++            const float raw_sc = ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K); // mx / 16.0
++            const float mx = raw_sc * 16.0f;
++            out_x_sc = (mx > 1e-12f) ? (mx / target_q) : 1.0f;
++            const float inv_x_sc = 1.0f / out_x_sc;
++            if (IOSurfaceLock(b.in_s[slot], 0, nullptr) != kIOReturnSuccess) return false;
++            int8_t * in_base = (int8_t *) IOSurfaceGetBaseAddress(b.in_s[slot]);
++            if (!in_base) { IOSurfaceUnlock(b.in_s[slot], 0, nullptr); return false; }
++            const int32_t rs_b = b.in_row_stride_b;
++            const int64_t n_tiles_c = (K + 3) / 4;
++            auto pack_i8_blk = [&](size_t c_blk) {
++                const int64_t c0 = (int64_t) c_blk * 4;
++                const int64_t c_rem = std::min<int64_t>(4, K - c0);
++                if (c_rem == 4) {
++                    int8_t * d0 = in_base + (c0 + 0) * rs_b;
++                    int8_t * d1 = in_base + (c0 + 1) * rs_b;
++                    int8_t * d2 = in_base + (c0 + 2) * rs_b;
++                    int8_t * d3 = in_base + (c0 + 3) * rs_b;
++                    const float32x4_t vsc = vdupq_n_f32(inv_x_sc);
++                    const int32x4_t   vlo = vdupq_n_s32(-127);
++                    const int32x4_t   vhi = vdupq_n_s32( 127);
++                    int64_t t = 0;
++                    for (; t + 4 <= nt; t += 4) {
++                        float32x4_t r0 = vmulq_f32(vld1q_f32(x_tile + (t + 0) * K + c0), vsc);
++                        float32x4_t r1 = vmulq_f32(vld1q_f32(x_tile + (t + 1) * K + c0), vsc);
++                        float32x4_t r2 = vmulq_f32(vld1q_f32(x_tile + (t + 2) * K + c0), vsc);
++                        float32x4_t r3 = vmulq_f32(vld1q_f32(x_tile + (t + 3) * K + c0), vsc);
++                        float32x4_t t0 = vtrn1q_f32(r0, r1);
++                        float32x4_t t1 = vtrn2q_f32(r0, r1);
++                        float32x4_t t2 = vtrn1q_f32(r2, r3);
++                        float32x4_t t3 = vtrn2q_f32(r2, r3);
++                        auto store4 = [&](int8_t * dst_p, float32x4_t vf) {
++                            int32x4_t vi = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vf), vlo), vhi);
++                            dst_p[0] = (int8_t) vgetq_lane_s32(vi, 0);
++                            dst_p[1] = (int8_t) vgetq_lane_s32(vi, 1);
++                            dst_p[2] = (int8_t) vgetq_lane_s32(vi, 2);
++                            dst_p[3] = (int8_t) vgetq_lane_s32(vi, 3);
++                        };
++                        store4(d0 + t, vcombine_f32(vget_low_f32(t0),  vget_low_f32(t2)));
++                        store4(d1 + t, vcombine_f32(vget_low_f32(t1),  vget_low_f32(t3)));
++                        store4(d2 + t, vcombine_f32(vget_high_f32(t0), vget_high_f32(t2)));
++                        store4(d3 + t, vcombine_f32(vget_high_f32(t1), vget_high_f32(t3)));
++                    }
++                    for (; t < nt; ++t) {
++                        const float * sp = x_tile + t * K + c0;
++                        d0[t] = (int8_t) std::clamp((int) std::lrintf(sp[0] * inv_x_sc), -127, 127);
++                        d1[t] = (int8_t) std::clamp((int) std::lrintf(sp[1] * inv_x_sc), -127, 127);
++                        d2[t] = (int8_t) std::clamp((int) std::lrintf(sp[2] * inv_x_sc), -127, 127);
++                        d3[t] = (int8_t) std::clamp((int) std::lrintf(sp[3] * inv_x_sc), -127, 127);
++                    }
++                    if (nt < w_tile) {
++                        const size_t pad = (size_t) (w_tile - nt);
++                        std::memset(d0 + nt, 0, pad);
++                        std::memset(d1 + nt, 0, pad);
++                        std::memset(d2 + nt, 0, pad);
++                        std::memset(d3 + nt, 0, pad);
++                    }
++                } else {
++                    for (int64_t dc = 0; dc < c_rem; ++dc) {
++                        int8_t * dst_c = in_base + (c0 + dc) * rs_b;
++                        for (int64_t t = 0; t < nt; ++t) {
++                            dst_c[t] = (int8_t) std::clamp((int) std::lrintf(x_tile[t * K + c0 + dc] * inv_x_sc), -127, 127);
++                        }
++                        if (nt < w_tile) std::memset(dst_c + nt, 0, (size_t) (w_tile - nt));
++                    }
++                }
++            };
++            if (nt * K >= 262144) {
++                dispatch_apply((size_t) n_tiles_c, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), pack_i8_blk);
++            } else {
++                for (size_t cb = 0; cb < (size_t) n_tiles_c; ++cb) pack_i8_blk(cb);
++            }
++            IOSurfaceUnlock(b.in_s[slot], 0, nullptr);
++            rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp0), std::memory_order_relaxed);
++            return true;
++        }
++        if (b.mode == GGML_ANE_MODE_INT8_W8A16) {
++            // Scale |x_f16| <= 1.0 so Int8 weight * FP16 activation never overflows FP16 output
++            const float raw_sc = ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K); // mx / 16.0
++            out_x_sc = raw_sc * 16.0f;
++            if (out_x_sc <= 1e-12f) out_x_sc = 1.0f;
++        } else {
++            out_x_sc = dynamic_x_scale ? ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K) : 1.0f;
++        }
 +        const float inv_x_sc = 1.0f / out_x_sc;
 +        if (IOSurfaceLock(b.in_s[slot], 0, nullptr) != kIOReturnSuccess) return false;
 +        void * in_base = IOSurfaceGetBaseAddress(b.in_s[slot]);
@@ -4868,6 +5111,10 @@ index 000000000..973f0d425
 +}
 +
 +static enum ggml_ane_weight_mode ane_resolve_mode(int64_t K, int64_t M, enum ggml_ane_weight_mode mode) {
++    const int ovr = ane_rt().linear_mode_ovr;
++    if (ovr >= 0 && mode == GGML_ANE_MODE_AUTO) {
++        mode = (enum ggml_ane_weight_mode) ovr;
++    }
 +    if (mode == GGML_ANE_MODE_AUTO) {
 +        // Fit <= 24 MiB SRAM in exact Dense FP16; compress > 12M weights (e.g. 4608x4608) with Palette256
 +        mode = (K * M > 12000000LL) ? GGML_ANE_MODE_PALETTE256 : GGML_ANE_MODE_DENSE;
@@ -5802,6 +6049,9 @@ index 000000000..973f0d425
 +    if (rt.async_q && dispatch_get_specific(&g_ane_async_q_key) == nullptr) {
 +        dispatch_sync(rt.async_q, ^{});
 +    }
++    for (int sp = 0; sp < 400000 && rt.hw_inflight.load(std::memory_order_acquire) > 0; ++sp) {
++        usleep(5);
++    }
 +}
 +
 +void ggml_ane_shutdown(void) {
@@ -5860,15 +6110,16 @@ index 000000000..973f0d425
 +    const uint64_t nb = rt.n_bundles.load(std::memory_order_relaxed);
 +    const uint64_t ne = rt.n_evals.load(std::memory_order_relaxed);
 +    const uint64_t na = rt.n_async_evals.load(std::memory_order_relaxed);
++    const uint64_t nh = rt.n_hw_ev_evals.load(std::memory_order_relaxed);
 +    const uint64_t nm = rt.n_mapped_reqs.load(std::memory_order_relaxed);
 +    if (nc == 0 && ne == 0) return;
 +    const double c_ms = rt.compile_us.load(std::memory_order_relaxed) / 1000.0;
 +    const double e_ms = rt.eval_us.load(std::memory_order_relaxed) / 1000.0;
 +    const double p_ms = rt.pack_us.load(std::memory_order_relaxed) / 1000.0;
 +    std::fprintf(stderr,
-+        "[ggml-ane] BP=%d | bundles=%llu procs=%llu cached_reqs=%llu (%.1f ms) | evals=%llu (async=%llu, %.1f ms, %.1f us/eval) | pack/unpack=%.1f ms\n",
++        "[ggml-ane] BP=%d | bundles=%llu procs=%llu cached_reqs=%llu (%.1f ms) | evals=%llu (async=%llu, hw_ev=%llu, %.1f ms, %.1f us/eval) | pack/unpack=%.1f ms\n",
 +        rt.bp, (unsigned long long) nb, (unsigned long long) nc, (unsigned long long) nm, c_ms,
-+        (unsigned long long) ne, (unsigned long long) na, e_ms, ne ? (e_ms * 1000.0 / (double) ne) : 0.0, p_ms);
++        (unsigned long long) ne, (unsigned long long) na, (unsigned long long) nh, e_ms, ne ? (e_ms * 1000.0 / (double) ne) : 0.0, p_ms);
 +}
 +
 +void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port) {
@@ -5898,6 +6149,126 @@ index 000000000..973f0d425
 +        id obj = (__bridge id) io_ev;
 +        return ((BOOL(*)(id, SEL, uint64_t, uint64_t)) objc_msgSend)(
 +            obj, @selector(waitUntilSignaledValue:timeoutMS:), value, timeout_ms) == YES;
++    }
++}
++
++bool ggml_ane_swiglu_ffn_get_hw_io(
++        const struct ggml_tensor * w_gate,
++        const struct ggml_tensor * w_up,
++        const struct ggml_tensor * w_down,
++        int32_t                    w_tile,
++        enum ggml_ane_weight_mode  mode,
++        struct ggml_ane_hw_io    * out_io) {
++    ane_init_once();
++    if (!ggml_ane_available() || !out_io || w_tile <= 0) return false;
++    auto pair = ane_get_or_compile_swiglu(w_gate, w_up, w_down, w_tile, mode);
++    if (!pair || !pair->fused.bundle) return false;
++    auto & b = *pair->fused.bundle;
++    if (!b.in_s[0] || !b.out_s[0]) return false;
++    void * in_p  = IOSurfaceGetBaseAddress(b.in_s[0]);
++    void * out_p = IOSurfaceGetBaseAddress(b.out_s[0]);
++    size_t in_b  = IOSurfaceGetAllocSize(b.in_s[0]);
++    size_t out_b = IOSurfaceGetAllocSize(b.out_s[0]);
++    if (!in_p || !out_p || (in_b & 16383u) != 0 || (out_b & 16383u) != 0) return false;
++    out_io->in_base      = in_p;
++    out_io->in_bytes     = in_b;
++    out_io->out_base     = out_p;
++    out_io->out_bytes    = out_b;
++    out_io->row_stride_h = b.row_stride_h;
++    out_io->w_tile       = b.w_tile;
++    return true;
++}
++
++bool ggml_ane_swiglu_ffn_submit_hw_event(
++        const struct ggml_tensor * w_gate,
++        const struct ggml_tensor * w_up,
++        const struct ggml_tensor * w_down,
++        int32_t                    w_tile,
++        enum ggml_ane_weight_mode  mode,
++        void                     * io_ev,
++        uint64_t                   wait_val,
++        uint64_t                   signal_val,
++        void                    (* on_error)(void *),
++        void                     * userdata) {
++    ane_init_once();
++    auto & rt = ane_rt();
++    if (!ggml_ane_available() || !io_ev || w_tile <= 0 ||
++        rt.cls_ane_evs == Nil || rt.cls_ane_sig == Nil || rt.cls_ane_wait == Nil ||
++        rt.key_disable_fences == nil) {
++        return false;
++    }
++    auto pair = ane_get_or_compile_swiglu(w_gate, w_up, w_down, w_tile, mode);
++    if (!pair || !pair->fused.bundle) return false;
++    auto & bundle = pair->fused.bundle;
++    const int proc_idx = pair->fused.proc_idx;
++    if (!bundle->io_in[0] || !bundle->io_out[0] || proc_idx < 0 || (size_t) proc_idx >= bundle->reqs.size()) {
++        return false;
++    }
++    if (!ane_ensure_loaded(bundle)) return false;
++
++    @autoreleasepool {
++        std::lock_guard<std::mutex> elk(bundle->eval_mtx);
++        if (!bundle->req_mapped.empty() && bundle->req_mapped[0]) {
++            bundle->unmap_reqs_locked();
++        }
++        id evObj = (__bridge id) io_ev;
++        id wEv = ((id(*)(id, SEL, uint64_t, id)) objc_msgSend)(
++            (id) rt.cls_ane_wait, @selector(waitEventWithValue:sharedEvent:), wait_val, evObj);
++        id sEv = ((id(*)(id, SEL, uint64_t, uint32_t, int64_t, id)) objc_msgSend)(
++            (id) rt.cls_ane_sig, @selector(signalEventWithValue:symbolIndex:eventType:sharedEvent:),
++            signal_val, 0u, 0LL, evObj);
++        if (!wEv || !sEv) return false;
++        id evs = ((id(*)(id, SEL, id, id)) objc_msgSend)(
++            (id) rt.cls_ane_evs, @selector(sharedEventsWithSignalEvents:waitEvents:), @[sEv], @[wEv]);
++        id rq = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
++            (id) rt.cls_req,
++            @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
++            @[bundle->io_in[0]], @[@0], @[bundle->io_out[0]], @[@0], nil, nil, @(proc_idx));
++        if (!evs || !rq) return false;
++
++        struct HwInflight {
++            std::shared_ptr<AneBundle> keep_bundle;
++            id                         keep_req = nil;
++            id                         keep_ev  = nil;
++        };
++        auto st = std::make_shared<HwInflight>();
++        st->keep_bundle = bundle;
++        st->keep_req    = rq;
++        st->keep_ev     = evObj;
++
++        rt.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
++        void (^cb)(BOOL, NSError *) = ^(BOOL ok, NSError *) {
++            if (!ok) {
++                ane_rt().load_broken.store(true, std::memory_order_release);
++                if (st->keep_ev != nil && [st->keep_ev respondsToSelector:@selector(setSignaledValue:)]) {
++                    ((void(*)(id, SEL, uint64_t)) objc_msgSend)(st->keep_ev, @selector(setSignaledValue:), signal_val);
++                }
++                if (on_error) on_error(userdata);
++            }
++            ane_rt().hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
++            (void) st;
++        };
++        ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setSharedEvents:), evs);
++        ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setTransactionHandle:), @(signal_val));
++        ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setCompletionHandler:), cb);
++
++        NSDictionary * opts = rt.key_fw_to_fw
++            ? @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES }
++            : @{ rt.key_disable_fences: @YES };
++        NSError * err = nil;
++        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **)) objc_msgSend)(
++            bundle->model, @selector(evaluateWithQoS:options:request:error:), 21u, opts, rq, &err);
++        if (!ok) {
++            rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
++            if (rt.stats) {
++                GGML_LOG_WARN("[ggml-ane] hw_event eval proc=%d failed: %s\n",
++                              proc_idx, err ? err.localizedDescription.UTF8String : "nil");
++            }
++            return false;
++        }
++        rt.n_evals.fetch_add(1, std::memory_order_relaxed);
++        rt.n_hw_ev_evals.fetch_add(1, std::memory_order_relaxed);
++        return true;
 +    }
 +}
 +
@@ -20332,7 +20703,7 @@ index 6c6237a77..d6371cd67 100644
          case GGML_TYPE_Q2_0:
          case GGML_TYPE_Q4_K:
 diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
-index b35067724..537946222 100644
+index b35067724..516fa1c42 100644
 --- a/ggml/src/ggml-metal/ggml-metal-context.m
 +++ b/ggml/src/ggml-metal/ggml-metal-context.m
 @@ -1,6 +1,8 @@
@@ -20344,10 +20715,14 @@ index b35067724..537946222 100644
  #import "ggml-backend-impl.h"
  
  #import "ggml-metal-impl.h"
-@@ -12,6 +14,94 @@
+@@ -9,8 +11,96 @@
+ #import "ggml-metal-fusion.h"
  
+ #import <Foundation/Foundation.h>
+-
  #import <Metal/Metal.h>
- 
++#import <objc/message.h>
++
 +#include <pthread.h>
 +#include <stdatomic.h>
 +#include <time.h>
@@ -20435,10 +20810,9 @@ index b35067724..537946222 100644
 +    }
 +    [cb waitUntilCompleted];
 +}
-+
+ 
  #undef MIN
  #undef MAX
- #define MIN(a, b) ((a) < (b) ? (a) : (b))
 @@ -40,6 +130,9 @@ struct ggml_metal {
  
      bool use_concurrency;
@@ -20449,13 +20823,15 @@ index b35067724..537946222 100644
  
      int debug_graph;
  
-@@ -82,6 +175,23 @@ struct ggml_metal {
+@@ -82,6 +175,25 @@ struct ggml_metal {
      // error state - set when a command buffer fails during synchronize
      // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
      bool has_error;
 +
 +    // ANE async co-execution state (lazy-initialized only when GGML_ANE_SHEXP=1)
 +    id<MTLSharedEvent>       ane_event;
++    MTLSharedEventHandle   * ane_event_handle;
++    void                   * ane_io_ev;
 +    MTLSharedEventListener * ane_listener;
 +    dispatch_queue_t         ane_listen_q;
 +    uint64_t                 ane_event_seq;
@@ -20473,7 +20849,7 @@ index b35067724..537946222 100644
  };
  
  ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
-@@ -137,7 +247,9 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+@@ -137,7 +249,9 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
  
          snprintf(res->name, sizeof(res->name), "%s", props_dev->name);
  
@@ -20484,7 +20860,7 @@ index b35067724..537946222 100644
  
          res->use_concurrency = getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil;
  
-@@ -152,6 +264,12 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+@@ -152,6 +266,12 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
              res->use_graph_optimize = false;
          }
  
@@ -20497,7 +20873,7 @@ index b35067724..537946222 100644
          res->finfo = ggml_metal_device_get_fusion_info(dev);
          if (ggml_metal_fusion_info_stats(res->finfo)) {
              ggml_metal_fusion_info_labels_init(res->finfo);
-@@ -161,6 +279,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+@@ -161,6 +281,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
          GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
          GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
          GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
@@ -20505,11 +20881,13 @@ index b35067724..537946222 100644
  
          res->capture_compute = 0;
          res->capture_started = false;
-@@ -186,6 +305,13 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+@@ -186,6 +307,15 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
  
          res->cmd_buf_last = nil;
  
 +        res->ane_event         = nil;
++        res->ane_event_handle  = nil;
++        res->ane_io_ev         = NULL;
 +        res->ane_listener      = nil;
 +        res->ane_listen_q      = nil;
 +        res->ane_event_seq     = 0;
@@ -20519,7 +20897,7 @@ index b35067724..537946222 100644
          res->pipelines_ext = ggml_metal_pipelines_init();
  
          return res;
-@@ -220,6 +346,34 @@ void ggml_metal_free(ggml_metal_t ctx) {
+@@ -220,6 +350,42 @@ void ggml_metal_free(ggml_metal_t ctx) {
          ctx->pipelines_ext = nil;
      }
  
@@ -20532,6 +20910,14 @@ index b35067724..537946222 100644
 +    }
 +    if (ctx->ane_listen_q) {
 +        dispatch_sync(ctx->ane_listen_q, ^{});
++    }
++    if (ctx->ane_io_ev) {
++        ggml_ane_shared_event_release(ctx->ane_io_ev);
++        ctx->ane_io_ev = NULL;
++    }
++    if (ctx->ane_event_handle) {
++        [ctx->ane_event_handle release];
++        ctx->ane_event_handle = nil;
 +    }
 +    if (ctx->ane_event) {
 +        [ctx->ane_event release];
@@ -20554,7 +20940,7 @@ index b35067724..537946222 100644
      if (ggml_metal_fusion_info_debug(ctx->finfo) > 0) {
          GGML_LOG_DEBUG("%s: fusion stats:\n", __func__);
  
-@@ -239,6 +393,11 @@ void ggml_metal_free(ggml_metal_t ctx) {
+@@ -239,6 +405,11 @@ void ggml_metal_free(ggml_metal_t ctx) {
  
      //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
  
@@ -20566,7 +20952,7 @@ index b35067724..537946222 100644
      dispatch_release(ctx->d_queue);
  
      ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
-@@ -254,10 +413,18 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
+@@ -254,10 +425,18 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
  void ggml_metal_synchronize(ggml_metal_t ctx) {
      // wait for any backend operations to finish
      if (ctx->cmd_buf_last) {
@@ -20586,7 +20972,7 @@ index b35067724..537946222 100644
      // check status of all command buffers
      {
          const int n_cb = ctx->n_cb;
-@@ -311,6 +478,11 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
+@@ -311,6 +490,11 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
      @autoreleasepool {
          [ctx->buf_refs removeAllObjects];
      }
@@ -20598,7 +20984,7 @@ index b35067724..537946222 100644
  }
  
  static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_tensor * t) {
-@@ -324,6 +496,27 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
+@@ -324,6 +508,27 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
  }
  
  void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -20626,7 +21012,7 @@ index b35067724..537946222 100644
      @autoreleasepool {
          // wrap the source data into a Metal buffer
          id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
-@@ -333,11 +526,6 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor,
+@@ -333,11 +538,6 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor,
  
          GGML_ASSERT(buf_src);
  
@@ -20638,7 +21024,7 @@ index b35067724..537946222 100644
          bid_dst.offs += offset;
  
          // queue the copy operation into the queue of the Metal context
-@@ -370,6 +558,32 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor,
+@@ -370,6 +570,32 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor,
  }
  
  void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -20671,7 +21057,7 @@ index b35067724..537946222 100644
      @autoreleasepool {
          id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
          id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
-@@ -379,11 +593,6 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
+@@ -379,11 +605,6 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
  
          GGML_ASSERT(buf_dst);
  
@@ -20683,7 +21069,7 @@ index b35067724..537946222 100644
          bid_src.offs += offset;
  
          // queue the copy operation into the queue of the Metal context
-@@ -471,24 +680,597 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
+@@ -471,24 +692,738 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
      }
  }
  
@@ -20800,13 +21186,24 @@ index b35067724..537946222 100644
 +    return true;
 +}
 +
++static void ggml_metal_ane_hw_on_error(void * userdata) {
++    ggml_metal_t ctx = (ggml_metal_t) userdata;
++    g_ane_shexp_latched_off = true;
++    if (ctx) {
++        __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
++    }
++}
++
 +// Target #3: Async ANE shared-expert (ffn_shexp) co-execution overlapped behind Metal routed MoE experts.
 +static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
 +    static int env_shexp = -1;
++    static int env_hw_ev = -1;
 +    static enum ggml_ane_weight_mode shexp_mode = GGML_ANE_MODE_DENSE;
 +    if (env_shexp < 0) {
 +        const char * ev = getenv("GGML_ANE_SHEXP");
 +        env_shexp = (ev && atoi(ev) > 0) ? 1 : 0;
++        const char * hv = getenv("GGML_ANE_SHEXP_HW_EVENT");
++        env_hw_ev = (hv && atoi(hv) == 0) ? 0 : 1;
 +        const char * mv = getenv("GGML_ANE_SHEXP_MODE");
 +        if (mv && strcmp(mv, "p256") == 0) {
 +            shexp_mode = GGML_ANE_MODE_PALETTE256;
@@ -20909,6 +21306,22 @@ index b35067724..537946222 100644
 +            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
 +        ctx->ane_listen_q = dispatch_queue_create("com.ggml.metal.ane.listen", qa);
 +        ctx->ane_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ctx->ane_listen_q];
++        // Patch 0099: Bridge MTLSharedEvent Mach port -> IOSurfaceSharedEvent for zero-CPU-bounce HW handoff
++        if (ctx->ane_event && [ctx->ane_event respondsToSelector:@selector(newSharedEventHandle)]) {
++            MTLSharedEventHandle * h = [ctx->ane_event newSharedEventHandle];
++            if (h && [h respondsToSelector:@selector(eventPort)]) {
++                uint32_t port = ((uint32_t(*)(id, SEL)) objc_msgSend)(h, @selector(eventPort));
++                void * io_ev = ggml_ane_shared_event_from_mtl_port(port);
++                if (io_ev) {
++                    ctx->ane_event_handle = h;
++                    ctx->ane_io_ev = io_ev;
++                } else {
++                    [h release];
++                }
++            } else if (h) {
++                [h release];
++            }
++        }
 +    }
 +
 +    // Map trigger (after cur_idx), copy-commit (after d_idx's prior GPU ops, right before wait_idx)
@@ -21009,6 +21422,29 @@ index b35067724..537946222 100644
 +        job_states[k] = st;
 +    }
 +
++    // Patch 0099: Zero-CPU-bounce Hardware SharedEvent GPU <-> ANE bridge (single-tile n_tokens <= 512)
++    bool use_hw_ev = (env_hw_ev != 0 && ctx->ane_io_ev != NULL);
++    struct ggml_ane_hw_io hw_ios[128];
++    struct ggml_metal_pipeline_with_params pipe_ane_pack   = { 0 };
++    struct ggml_metal_pipeline_with_params pipe_ane_unpack = { 0 };
++    if (use_hw_ev) {
++        for (int k = 0; k < n_jobs; ++k) {
++            if (jobs[k].cur->ne[1] > 512 ||
++                !ggml_ane_swiglu_ffn_get_hw_io(jobs[k].w_gate, jobs[k].w_up, jobs[k].w_down, 512, shexp_mode, &hw_ios[k])) {
++                use_hw_ev = false;
++                break;
++            }
++        }
++        if (use_hw_ev) {
++            pipe_ane_pack   = ggml_metal_library_get_pipeline_ane_io(ctx->lib, false);
++            pipe_ane_unpack = ggml_metal_library_get_pipeline_ane_io(ctx->lib, true);
++            if (!pipe_ane_pack.pipeline || !pipe_ane_unpack.pipeline) {
++                use_hw_ev = false;
++            }
++        }
++    }
++    id<MTLDevice> dev_obj = ggml_metal_device_get_obj(ctx->dev);
++
 +    id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
 +    [cmd_buf retain];
 +    [cmd_buf enqueue];
@@ -21021,31 +21457,72 @@ index b35067724..537946222 100644
 +        }
 +        if (wait_job[i] >= 0) {
 +            const int k = wait_job[i];
-+            ggml_metal_ane_done_t * st = job_states[k];
-+            const uint64_t v_copy = sig_copy[k];
-+            [ctx->ane_event notifyListener:ctx->ane_listener atValue:v_copy block:^(id<MTLSharedEvent> _Nonnull e, uint64_t value) {
-+                (void) e; (void) value;
-+                long wait_rc = dispatch_semaphore_wait(st->sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
-+                if (wait_rc == 0 && __c11_atomic_load(&st->ok, __ATOMIC_ACQUIRE)) {
-+                    memcpy(st->dst_out, st->staging, st->n_bytes);
-+                } else {
-+                    GGML_LOG_WARN("[ggml-ane] shexp async %s; latching GGML_ANE_SHEXP off (non-sticky metal recovery)\n",
-+                                  wait_rc != 0 ? "timed out" : "failed");
-+                    g_ane_shexp_latched_off = true;
-+                    __c11_atomic_store(&st->ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
-+                }
-+                st->ev.signaledValue = st->done_val;
-+                ggml_metal_ane_done_release(st);
-+            }];
-+            [cmd_buf encodeSignalEvent:ctx->ane_event value:v_copy];
-+            [cmd_buf commit];
-+            [ctx->cmd_bufs_ext addObject:cmd_buf];
-+            ctx->cmd_buf_last = cmd_buf;
++            if (use_hw_ev) {
++                const shexp_job_t job = jobs[k];
++                [cmd_buf commit];
++                [ctx->cmd_bufs_ext addObject:cmd_buf];
++                ctx->cmd_buf_last = cmd_buf;
 +
-+            cmd_buf = [queue commandBufferWithUnretainedReferences];
-+            [cmd_buf retain];
-+            [cmd_buf enqueue];
-+            [cmd_buf encodeWaitForEvent:ctx->ane_event value:sig_out[k]];
++                cmd_buf = [queue commandBufferWithUnretainedReferences];
++                [cmd_buf retain];
++                [cmd_buf enqueue];
++                [cmd_buf encodeWaitForEvent:ctx->ane_event value:sig_out[k]];
++
++                // Zero-copy Metal unpack directly from H15 ANE output IOSurface -> job.out!
++                id<MTLBuffer> mtl_out = [dev_obj newBufferWithBytesNoCopy:hw_ios[k].out_base
++                                                                   length:hw_ios[k].out_bytes
++                                                                  options:MTLResourceStorageModeShared
++                                                              deallocator:nil];
++                struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(job.out);
++                if (mtl_out && bid_dst.metal) {
++                    struct { int32_t K; int32_t n_tok; int32_t w_tile; int32_t row_stride_h; } kargs = {
++                        (int32_t) job.out->ne[0], (int32_t) job.out->ne[1],
++                        hw_ios[k].w_tile, hw_ios[k].row_stride_h
++                    };
++                    struct ggml_metal_buffer_id bid_ane = { mtl_out, 0 };
++                    ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd_buf, false);
++                    ggml_metal_encoder_set_pipeline(enc, pipe_ane_unpack);
++                    ggml_metal_encoder_set_bytes(enc, &kargs, sizeof(kargs), 0);
++                    ggml_metal_encoder_set_buffer(enc, bid_ane, 1);
++                    ggml_metal_encoder_set_buffer(enc, bid_dst, 2);
++                    ggml_metal_encoder_dispatch_threadgroups(enc,
++                        (kargs.n_tok + 15) / 16, (kargs.K + 15) / 16, 1, 16, 16, 1);
++                    ggml_metal_encoder_end_encoding(enc);
++                    ggml_metal_encoder_free(enc);
++                    [ctx->buf_refs addObject:mtl_out];
++                    [mtl_out release];
++                } else {
++                    if (mtl_out) [mtl_out release];
++                    g_ane_shexp_latched_off = true;
++                    __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
++                }
++            } else {
++                ggml_metal_ane_done_t * st = job_states[k];
++                const uint64_t v_copy = sig_copy[k];
++                [ctx->ane_event notifyListener:ctx->ane_listener atValue:v_copy block:^(id<MTLSharedEvent> _Nonnull e, uint64_t value) {
++                    (void) e; (void) value;
++                    long wait_rc = dispatch_semaphore_wait(st->sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
++                    if (wait_rc == 0 && __c11_atomic_load(&st->ok, __ATOMIC_ACQUIRE)) {
++                        memcpy(st->dst_out, st->staging, st->n_bytes);
++                    } else {
++                        GGML_LOG_WARN("[ggml-ane] shexp async %s; latching GGML_ANE_SHEXP off (non-sticky metal recovery)\n",
++                                      wait_rc != 0 ? "timed out" : "failed");
++                        g_ane_shexp_latched_off = true;
++                        __c11_atomic_store(&st->ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
++                    }
++                    st->ev.signaledValue = st->done_val;
++                    ggml_metal_ane_done_release(st);
++                }];
++                [cmd_buf encodeSignalEvent:ctx->ane_event value:v_copy];
++                [cmd_buf commit];
++                [ctx->cmd_bufs_ext addObject:cmd_buf];
++                ctx->cmd_buf_last = cmd_buf;
++
++                cmd_buf = [queue commandBufferWithUnretainedReferences];
++                [cmd_buf retain];
++                [cmd_buf enqueue];
++                [cmd_buf encodeWaitForEvent:ctx->ane_event value:sig_out[k]];
++            }
 +        }
 +        int seg_end = i + 1;
 +        while (seg_end < gf->n_nodes && !skip[seg_end] && wait_job[seg_end] < 0 && trig_job[seg_end - 1] < 0) {
@@ -21063,24 +21540,74 @@ index b35067724..537946222 100644
 +        if (trig_job[seg_end - 1] >= 0) {
 +            const int k = trig_job[seg_end - 1];
 +            const shexp_job_t job = jobs[k];
-+            ggml_metal_ane_done_t * st = job_states[k];
 +            const uint64_t v_in = sig_in[k];
-+            [ctx->ane_event notifyListener:ctx->ane_listener atValue:v_in block:^(id<MTLSharedEvent> _Nonnull e, uint64_t value) {
-+                (void) e; (void) value;
-+                if (!ggml_ane_swiglu_ffn_submit_async(job.w_gate, job.w_up, job.w_down,
-+                        (const float *) job.cur->data, st->staging,
-+                        job.cur->ne[1], 512, shexp_mode, ggml_metal_ane_signal_done, st)) {
-+                    ggml_metal_ane_signal_done(st, false);
++            if (use_hw_ev) {
++                // Zero-copy Metal pack directly from job.cur -> H15 ANE input IOSurface, then HW signal!
++                id<MTLBuffer> mtl_in = [dev_obj newBufferWithBytesNoCopy:hw_ios[k].in_base
++                                                                  length:hw_ios[k].in_bytes
++                                                                 options:MTLResourceStorageModeShared
++                                                             deallocator:nil];
++                struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id((struct ggml_tensor *) (uintptr_t) job.cur);
++                bool sub_ok = false;
++                if (mtl_in && bid_src.metal) {
++                    struct { int32_t K; int32_t n_tok; int32_t w_tile; int32_t row_stride_h; } kargs = {
++                        (int32_t) job.cur->ne[0], (int32_t) job.cur->ne[1],
++                        hw_ios[k].w_tile, hw_ios[k].row_stride_h
++                    };
++                    struct ggml_metal_buffer_id bid_ane = { mtl_in, 0 };
++                    ggml_metal_encoder_t enc = ggml_metal_encoder_init(cmd_buf, false);
++                    ggml_metal_encoder_set_pipeline(enc, pipe_ane_pack);
++                    ggml_metal_encoder_set_bytes(enc, &kargs, sizeof(kargs), 0);
++                    ggml_metal_encoder_set_buffer(enc, bid_src, 1);
++                    ggml_metal_encoder_set_buffer(enc, bid_ane, 2);
++                    ggml_metal_encoder_dispatch_threadgroups(enc,
++                        (kargs.w_tile + 15) / 16, (kargs.K + 15) / 16, 1, 16, 16, 1);
++                    ggml_metal_encoder_end_encoding(enc);
++                    ggml_metal_encoder_free(enc);
++                    [ctx->buf_refs addObject:mtl_in];
++                    [mtl_in release];
++                    [cmd_buf encodeSignalEvent:ctx->ane_event value:v_in];
++                    [cmd_buf commit];
++                    sub_ok = ggml_ane_swiglu_ffn_submit_hw_event(
++                        job.w_gate, job.w_up, job.w_down, 512, shexp_mode,
++                        ctx->ane_io_ev, v_in, sig_out[k], ggml_metal_ane_hw_on_error, ctx);
++                } else {
++                    if (mtl_in) [mtl_in release];
++                    [cmd_buf commit];
 +                }
-+            }];
-+            [cmd_buf encodeSignalEvent:ctx->ane_event value:v_in];
-+            [cmd_buf commit];
-+            [ctx->cmd_bufs_ext addObject:cmd_buf];
-+            ctx->cmd_buf_last = cmd_buf;
++                if (!sub_ok) {
++                    ctx->ane_event.signaledValue = sig_out[k];
++                    g_ane_shexp_latched_off = true;
++                    __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
++                }
++                // Release unused listener job_state for this job (never scheduled on listener)
++                ggml_metal_ane_done_release(job_states[k]);
++                ggml_metal_ane_done_release(job_states[k]);
++                [ctx->cmd_bufs_ext addObject:cmd_buf];
++                ctx->cmd_buf_last = cmd_buf;
 +
-+            cmd_buf = [queue commandBufferWithUnretainedReferences];
-+            [cmd_buf retain];
-+            [cmd_buf enqueue];
++                cmd_buf = [queue commandBufferWithUnretainedReferences];
++                [cmd_buf retain];
++                [cmd_buf enqueue];
++            } else {
++                ggml_metal_ane_done_t * st = job_states[k];
++                [ctx->ane_event notifyListener:ctx->ane_listener atValue:v_in block:^(id<MTLSharedEvent> _Nonnull e, uint64_t value) {
++                    (void) e; (void) value;
++                    if (!ggml_ane_swiglu_ffn_submit_async(job.w_gate, job.w_up, job.w_down,
++                            (const float *) job.cur->data, st->staging,
++                            job.cur->ne[1], 512, shexp_mode, ggml_metal_ane_signal_done, st)) {
++                        ggml_metal_ane_signal_done(st, false);
++                    }
++                }];
++                [cmd_buf encodeSignalEvent:ctx->ane_event value:v_in];
++                [cmd_buf commit];
++                [ctx->cmd_bufs_ext addObject:cmd_buf];
++                ctx->cmd_buf_last = cmd_buf;
++
++                cmd_buf = [queue commandBufferWithUnretainedReferences];
++                [cmd_buf retain];
++                [cmd_buf enqueue];
++            }
 +        }
 +        i = seg_end;
 +    }
@@ -21286,7 +21813,7 @@ index b35067724..537946222 100644
  
      // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
      // the first n_main nodes are encoded and submitted for processing directly by the calling thread
-@@ -504,18 +1286,28 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -504,18 +1439,28 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
          // into and the encoders fuse the same nodes as with a single command buffer
          {
@@ -21305,7 +21832,8 @@ index b35067724..537946222 100644
 +                        [ctx->cmd_bufs[cb_idx].obj release];
 +                        ctx->cmd_bufs[cb_idx].obj = nil;
 +                    }
-+                }
+                 }
+-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
 +            } else {
 +                const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
 +                const int n_per_cb = (n_rest + n_cb_active - 1) / n_cb_active;
@@ -21317,15 +21845,14 @@ index b35067724..537946222 100644
 +                        i += ggml_metal_fusion_max(gf, i);
 +                    }
 +                    ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
-                 }
--                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
++                }
 +                ctx->cb_start[n_cb_active] = gf->n_nodes;
              }
 -            ctx->cb_start[n_cb] = gf->n_nodes;
          }
  
          if (ctx->capture_compute >= 0) {
-@@ -563,6 +1355,258 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -563,6 +1508,258 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          // short-hand
          id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
  
@@ -21584,7 +22111,7 @@ index b35067724..537946222 100644
          // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
          // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
          // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
-@@ -628,28 +1672,30 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+@@ -628,28 +1825,30 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
          ctx->cmd_buf_last = ctx->cmd_bufs[n_cb].obj;
  
          // prepare the rest of the command buffers asynchronously (optional)
@@ -21632,7 +22159,7 @@ index b35067724..537946222 100644
  
          // for debugging: block until graph is computed
          //[ctx->cmd_buf_last waitUntilCompleted];
-@@ -753,6 +1799,11 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
+@@ -753,6 +1952,11 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
  }
  
  void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
@@ -21645,10 +22172,10 @@ index b35067724..537946222 100644
          id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
          id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
-index bc078489a..2cc69ce44 100644
+index bc078489a..7dffd5d3e 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
-@@ -124,6 +124,15 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(gg
+@@ -124,6 +124,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale(gg
      return res;
  }
  
@@ -21661,10 +22188,19 @@ index bc078489a..2cc69ce44 100644
 +    return res;
 +}
 +
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ane_io(ggml_metal_library_t lib, bool is_unpack) {
++    const char * name = is_unpack ? "kernel_ane_unpack_f16_T_to_f32" : "kernel_ane_pack_f32_to_f16_T";
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++    return res;
++}
++
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d(ggml_metal_library_t lib, const ggml_tensor * op, ggml_op_pool op_pool) {
      GGML_ASSERT(ggml_is_contiguous(op->src[0]));
      GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32 && op->src[0]->type == op->type);
-@@ -537,6 +546,67 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
+@@ -537,6 +555,67 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
      return res;
  }
  
@@ -21732,7 +22268,7 @@ index bc078489a..2cc69ce44 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
          ggml_metal_library_t lib,
          const ggml_tensor * op,
-@@ -578,6 +648,93 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
+@@ -578,6 +657,93 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask(
      return res;
  }
  
@@ -21826,7 +22362,7 @@ index bc078489a..2cc69ce44 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_metal_library_t lib, const ggml_tensor * op) {
      char name[256];
      const char * base = nullptr;
-@@ -593,7 +750,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+@@ -593,7 +759,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
              break;
          case GGML_OP_DSV4_HC_POST:
              base = op->src[3] ? "kernel_dsv4_hc_post_f32" : "kernel_dsv4_hc_post_nocomb_f32";
@@ -21835,7 +22371,7 @@ index bc078489a..2cc69ce44 100644
              break;
          default:
              GGML_ABORT("fatal error");
-@@ -606,6 +763,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+@@ -606,6 +772,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
          if (op->op == GGML_OP_DSV4_HC_PRE) {
              cv = ggml_metal_cv_init();
              ggml_metal_cv_set_int32(cv, (int32_t) op->src[0]->ne[1], FC_DSV4_HC + 0);
@@ -21845,7 +22381,7 @@ index bc078489a..2cc69ce44 100644
          }
  
          res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
-@@ -618,6 +778,141 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
+@@ -618,6 +787,141 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
      return res;
  }
  
@@ -21987,7 +22523,7 @@ index bc078489a..2cc69ce44 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
          ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
      GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
-@@ -813,6 +1108,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
+@@ -813,6 +1117,29 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(
      return res;
  }
  
@@ -22017,7 +22553,7 @@ index bc078489a..2cc69ce44 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_solve_tri(ggml_metal_library_t lib, const ggml_tensor * op) {
      char base[256];
      char name[256];
-@@ -885,12 +1203,13 @@ static constexpr int     GGML_METAL_MMA_TILE          = 8;
+@@ -885,12 +1212,13 @@ static constexpr int     GGML_METAL_MMA_TILE          = 8;
  static constexpr int     GGML_METAL_MMA_NT_MAX        = 4;
  static constexpr int     GGML_METAL_MMA_SMEM_MAX      = 16384;
  
@@ -22036,7 +22572,7 @@ index bc078489a..2cc69ce44 100644
  
  struct ggml_metal_mma_tiling {
      int nsg; // simdgroups per threadgroup, each over a slice of K
-@@ -907,9 +1226,9 @@ static int ggml_metal_halve_to_limit(int n, int64_t limit) {
+@@ -907,9 +1235,9 @@ static int ggml_metal_halve_to_limit(int n, int64_t limit) {
  }
  
  static size_t ggml_metal_mul_mv_mma_smem(int nsg, int nt, int rt, bool lut256) {
@@ -22048,7 +22584,7 @@ index bc078489a..2cc69ce44 100644
  }
  
  // fewer src0 rows need more simdgroups per threadgroup (a finer K split) to fill the GPU.
-@@ -932,10 +1251,60 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
+@@ -932,10 +1260,60 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor
      }
      res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
  
@@ -22110,7 +22646,7 @@ index bc078489a..2cc69ce44 100644
      return res;
  }
  
-@@ -952,6 +1321,131 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(
+@@ -952,6 +1330,131 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto(
      return pipeline;
  }
  
@@ -22242,7 +22778,7 @@ index bc078489a..2cc69ce44 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma(ggml_metal_library_t lib, const ggml_tensor * op, int nsg, int nt, int rt, bool add) {
      char base[256];
      char name[256];
-@@ -1180,9 +1674,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1180,9 +1683,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
              } break;
          case GGML_TYPE_Q8_0:
              {
@@ -22256,7 +22792,7 @@ index bc078489a..2cc69ce44 100644
              } break;
          case GGML_TYPE_MXFP4:
              {
-@@ -1214,6 +1709,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
+@@ -1214,6 +1718,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
              {
                  nsg = N_SG_Q4_K;
                  nr0 = N_R0_Q4_K;
@@ -22267,7 +22803,7 @@ index bc078489a..2cc69ce44 100644
              } break;
          case GGML_TYPE_Q5_K:
              {
-@@ -1505,9 +2004,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+@@ -1505,9 +2013,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
              } break;
          case GGML_TYPE_Q8_0:
              {
@@ -22281,7 +22817,7 @@ index bc078489a..2cc69ce44 100644
              } break;
          case GGML_TYPE_MXFP4:
              {
-@@ -1539,7 +2039,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+@@ -1539,7 +2048,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
              {
                  nsg = N_SG_Q4_K;
                  nr0 = N_R0_Q4_K;
@@ -22300,7 +22836,7 @@ index bc078489a..2cc69ce44 100644
                      suffix = "_r4";
                      nr0 = N_R0_ID_Q4_K;
                  }
-@@ -1700,6 +2210,44 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
+@@ -1700,6 +2219,44 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
      return res;
  }
  
@@ -22345,7 +22881,7 @@ index bc078489a..2cc69ce44 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax(ggml_metal_library_t lib, const ggml_tensor * op) {
      GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
      GGML_ASSERT(ggml_is_contiguous_1(op->src[0]));
-@@ -1855,6 +2403,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml
+@@ -1855,6 +2412,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix(ggml
      return res;
  }
  
@@ -22382,7 +22918,7 @@ index bc078489a..2cc69ce44 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge(ggml_metal_library_t lib, const ggml_tensor * op) {
      assert(op->op == GGML_OP_TOP_K);
  
-@@ -2287,6 +2865,39 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
+@@ -2287,6 +2874,39 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_v
      GGML_UNUSED(op);
  }
  
@@ -22422,7 +22958,7 @@ index bc078489a..2cc69ce44 100644
  ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin(ggml_metal_library_t lib, const ggml_tensor * op, int32_t n_fuse) {
      char base[256];
      char name[256];
-@@ -2463,9 +3074,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
+@@ -2463,9 +3083,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
                  break;
              }
              switch (n_fuse) {
@@ -22437,18 +22973,19 @@ index bc078489a..2cc69ce44 100644
              } break;
          default: GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index f48867d0f..48e7c95c2 100644
+index f48867d0f..41b4f069d 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
-@@ -109,6 +109,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
+@@ -109,6 +109,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
  
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_base              (ggml_metal_library_t lib, enum ggml_op op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy               (ggml_metal_library_t lib, enum ggml_type tsrc, enum ggml_type tdst);
 +struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_f32_2d_trans  (ggml_metal_library_t lib);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ane_io            (ggml_metal_library_t lib, bool is_unpack);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cpy_transpose     (ggml_metal_library_t lib, enum ggml_type tsrc, enum ggml_type tdst);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mat_scale     (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d           (ggml_metal_library_t lib, const struct ggml_tensor * op, enum ggml_op_pool op_pool);
-@@ -128,24 +129,60 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_ad
+@@ -128,24 +130,60 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_ad
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri               (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -22509,7 +23046,7 @@ index f48867d0f..48e7c95c2 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);
-@@ -155,6 +192,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fwht
+@@ -155,6 +193,9 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fwht
  
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k             (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_radix       (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -22519,7 +23056,7 @@ index f48867d0f..48e7c95c2 100644
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_merge       (ggml_metal_library_t lib, const struct ggml_tensor * op);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_topk_moe          (ggml_metal_library_t lib, int32_t n_expert, int32_t top_k, bool with_norm, int32_t gating, bool pbias);
  struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_reduce        (ggml_metal_library_t lib, int32_t n_expert_used);
-@@ -258,6 +298,13 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
+@@ -258,6 +299,13 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
          int32_t dv,
          int32_t nwg);
  
@@ -22533,7 +23070,7 @@ index f48867d0f..48e7c95c2 100644
  // MTLResidencySet wrapper
  
  typedef void * ggml_metal_rset_t;
-@@ -328,6 +375,7 @@ typedef struct ggml_metal_event * ggml_metal_event_t;
+@@ -328,6 +376,7 @@ typedef struct ggml_metal_event * ggml_metal_event_t;
  
  void ggml_metal_event_encode_signal(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
  void ggml_metal_event_encode_wait  (ggml_metal_event_t ev, ggml_metal_cmd_buf_t cmd_buf);
@@ -22541,7 +23078,7 @@ index f48867d0f..48e7c95c2 100644
  
  ggml_metal_device_t ggml_metal_device_init(int device, int n_devices);
  void ggml_metal_device_free(ggml_metal_device_t dev);
-@@ -343,6 +391,8 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
+@@ -343,6 +392,8 @@ void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset
  void ggml_metal_device_rsets_rm (ggml_metal_device_t dev, ggml_metal_rset_t rset);
  
  void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev);
@@ -22550,7 +23087,7 @@ index f48867d0f..48e7c95c2 100644
  
  ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev);
  void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev);
-@@ -358,6 +408,53 @@ struct ggml_metal_fusion_info;
+@@ -358,6 +409,53 @@ struct ggml_metal_fusion_info;
  // the device-owned fusion debugging context (NULL unless fusion debugging is enabled)
  struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev);
  
@@ -33292,7 +33829,7 @@ index 8e8e04963..71838b5a2 100644
  // a simplified version of the above
  // no performance improvement, so keep the above version for now
 diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
-index 8687a2261..557df782d 100644
+index 8687a2261..19f04ec1a 100644
 --- a/ggml/src/ggml-metal/kernels/misc.metal
 +++ b/ggml/src/ggml-metal/kernels/misc.metal
 @@ -83,16 +83,47 @@ kernel void kernel_argmax_part_f32(
@@ -33601,7 +34138,7 @@ index 8687a2261..557df782d 100644
      if (i0 >= args.n_embd) {
          return;
      }
-@@ -1008,3 +1184,1885 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
+@@ -1008,3 +1184,1916 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
  
  template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
  template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
@@ -35486,6 +36023,37 @@ index 8687a2261..557df782d 100644
 +            dn[i4] = (dp[i4] * inv_rms) * wp[i4];
 +        }
 +    }
++}
++
++// Patch 0099: Zero-CPU-Bounce Metal <-> H15 ANE SharedEvent IOSurface Pack / Unpack Kernels
++struct ggml_metal_kargs_ane_io {
++    int32_t K;
++    int32_t n_tok;
++    int32_t w_tile;
++    int32_t row_stride_h;
++};
++
++kernel void kernel_ane_pack_f32_to_f16_T(
++        constant ggml_metal_kargs_ane_io & args,
++        device const float               * src,
++        device half                      * dst,
++        uint2 gid [[thread_position_in_grid]]) {
++    const int32_t t = (int32_t) gid.x;
++    const int32_t c = (int32_t) gid.y;
++    if (t >= args.w_tile || c >= args.K) return;
++    const float v = (t < args.n_tok) ? clamp(src[(int64_t) t * args.K + c], -65504.0f, 65504.0f) : 0.0f;
++    dst[(int64_t) c * args.row_stride_h + t] = half(v);
++}
++
++kernel void kernel_ane_unpack_f16_T_to_f32(
++        constant ggml_metal_kargs_ane_io & args,
++        device const half                * src,
++        device float                     * dst,
++        uint2 gid [[thread_position_in_grid]]) {
++    const int32_t t = (int32_t) gid.x;
++    const int32_t c = (int32_t) gid.y;
++    if (t >= args.n_tok || c >= args.K) return;
++    dst[(int64_t) t * args.K + c] = float(src[(int64_t) c * args.row_stride_h + t]);
 +}
 diff --git a/ggml/src/ggml-metal/kernels/mul_mm.metal b/ggml/src/ggml-metal/kernels/mul_mm.metal
 index d55879a3f..3c5ea1c86 100644

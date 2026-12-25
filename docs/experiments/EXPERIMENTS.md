@@ -1141,6 +1141,23 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - First prototype (single-tile stack-splat `load_y4` + 4× `Z`-row reduction) regressed `705 → 1,042 µs` due to Apple9 store-to-load forwarding stalls; redesigned to **pre-splat `M=1` activations once in `pack_activations` + batch 4 tiles (`256` cols) across `Z[0..7]` (`4×` fewer `amx_ldy`, `0` extra `amx_stz`, `0` extra weight RAM)** across all 6 quants (`Q4_0`/`Q4_K`/`Q5_0`/`Q5_K`/`Q2_K`/`TQ2_0`).
      - **Verified:** `64/64` CPU `test-backend-ops` `n=1` PASS across all 6 quants; `Q4_K 4096×4096 M=1` improved **`1.68×` vs AMX Matrix Mode (`705.65 → 420.21 µs`, `47.55 → 79.85 GFLOPS`)**. *(Honest note: L2-resident multi-threaded CPU NEON `SDOT` still beats AMX at `M=1`, so `GGML_AMX_GENLUT_MIN_M` stays `8` by default.)*
 
+---
+
+### E055 — Wave XII Part 2 (`Patch 0099`): Native `ANECIR` `INT8` (`W8A16`/`W8A8`), `Palette16Sparse` & Zero-CPU-Bounce `Metal↔ANE` Hardware `SharedEvent` Bridge
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `llama.cpp` `fdd939198`)
+- **Status:** **KEEP**
+- **Verified Receipts:**
+  1. **Native `ANECIR v1.0.9` `INT8` & `Palette16Sparse` (`ggml-ane.h/.mm`, `GGML_ANE_LINEAR_MODE`, `GGML_ANE_SPARSE_THRESH`):**
+     - Live M3 Pro `H15` ANE A/B (`4096×6144 T=256`, `20` iters):
+       - `Dense FP16` (`48 MiB`): `3.257 ms` (`3.96 TOPS`, `cos = 1.000000`, `maxErr = 0.00119`)
+       - **`ANECIR INT8_W8A16` (`24 MiB`):** **`2.106 ms`** (`6.12 TOPS`, **`1.55×`**, **`cos = 0.999963`**)
+       - **`ANECIR INT8_W8A8` (`24 MiB` + 4×4 NEON `i8` transpose pack):** **`1.605 ms`** (`8.03 TOPS`, **`2.03×`**, `cos = 0.995605`; NEON pack cut total latency `3.004 → 1.605 ms`!)
+       - **`ANECIR Palette16Sparse 75%` (`6 MiB`):** **`1.430 ms`** (`9.01 eff-TOPS`, **`2.28×`**, `cos = 0.985662`)
+     - Live M3 Pro `2048×2048 T=256`: `Dense FP16` `0.689 ms` → `INT8_W8A16` `0.634 ms` (`cos = 0.999965`) → `INT8_W8A8` `0.630 ms` → `Palette16Sparse 75%` `0.580 ms` (`3.70 TOPS`).
+  2. **Zero-CPU-Bounce Hardware `MTLSharedEvent ↔ IOSurfaceSharedEvent` Bridge (`ggml-ane.mm`, `misc.metal`, `ggml-metal-context.m`, `GGML_ANE_SHEXP_HW_EVENT=1`):**
+     - Page-aligned ANE IOSurfaces (`16 KiB`) for zero-copy `newBufferWithBytesNoCopy` + Metal `kernel_ane_pack_f32_to_f16_T` / `kernel_ane_unpack_f16_T_to_f32` + direct `_ANESharedWaitEvent` / `_ANESharedSignalEvent` (`kANEFEnableFWToFWSignal`) with fail-safe signal-on-error and `hw_inflight` barrier drain.
+     - Live M3 Pro SwiGLU FFN (`2048→512→2048 T=256`, `30` iters): `Sync CPU-bounce` `0.718 ms/iter` → **`HW SharedEvent GPU→ANE→GPU` `0.408–0.430 ms/iter` (`1.67×–1.75×` faster)**, **`cos = 1.000000`, `maxErr = 0.000000` (100% bit-exact!)**.
+
 
 
 
