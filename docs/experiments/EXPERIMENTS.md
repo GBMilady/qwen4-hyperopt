@@ -1252,3 +1252,15 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 - **Verification & Live Prod `:18440` Receipts:**
   - `test-backend-ops`: **`37/37` BLAS `MUL_MAT` PASS**, **`136/136` CPU `Q8_0` `MUL_MAT` PASS**, **`578/578` `MTL0` `F16` `MUL_MAT` PASS** (with `GGML_METAL_AVD_GUARD=1` confirmed `27648.00 -> 18432.00 MiB`).
   - Live prod `:18440` (`p0103-e58253dcc`, fixed `deploy/macos/qwen4-ctl` to copy `default.metallib` automatically on `cmd_deploy`): **`2.94 s` cold wake**, **`78.16 t/s`** greedy code decode (`sha=3a67540b8b1acdc5`), `4` cached `.state` files (`2,970.9 MiB`) preserved cleanly.
+
+---
+
+### E061 — `exp/apple9-multiengine` Follow-Up: `M4` CB-Coalescing, `w_tile` Auto-Bucketing & Single-Encoder Falsification Suite (Clean ABBA Calibration)
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `exp/apple9-multiengine @ 83130a7ba`, `Qwen4-35B-A3B-Cyber-Q4_K_M` 30.62 GiB)
+- **Status:** **FALSIFIED & REVERTED** (`exp/apple9-multiengine` stays at clean bit-exact `83130a7ba`; `M4` stays opt-in)
+- **Honest A/B & ABBA Receipts:**
+  1. **Clean-GPU `M4 @ 83130a7ba` (No Concurrent Probes):** `pp256 = 538.09 ± 12.40 t/s`, `pp512 = 536.70 ± 36.96 t/s`, **`312/312` live `ANE_ProgramSendUnCachedRequest_gated`**, **`kickFirmware = 165`** (lower than Pure Metal's `194` — proving the earlier `574` spike came from a concurrent background GPU probe!).
+  2. **Falsification #1 (`wait_job` CB Coalescing `79 → 40` CBs/pass):** `submitCLChannel` stayed `17,799 == 17,799` (on `AGXG15S`, `encodeWaitForEvent` still splits `MTLComputeCommandEncoder`s) while deferring `Layer k MoE` commit until `Layer k+1 trig_job` reduced GPU‖ANE overlap (`pp512`: `536.70 → 449.68 t/s`, `-16.2%`).
+  3. **Falsification #2 (`w_tile` Auto-Bucketing `256` vs `512`):** Compiling 2 bundles doubled ANE compile time (`1,898 → 3,553 ms`) and RAM (`+160 MiB`) with zero `pp256` speedup (`538.09 → 527.79 t/s`) because `H15` ANE already finishes inside the Metal MoE shadow.
+  4. **Falsification #3 (Ignoring `skip[]` Boundaries Inside `ggml_metal_op_init`):** Although benchmark speed jumped to `586–596 t/s` (`780/780` HW evals), our mandatory 48-token greedy parity test immediately caught broken `finfo` fusion/dependency alignment (garbled output) — reverted cleanly!
+  5. **Warm ABBA Calibration (`Pure Metal` vs `M4`):** Once GPU DVFS warmed to `17+ W`, Pure Metal (`p0103`) hit `616.22 ± 2.08 t/s` (`pp512`), showing why offloading Qwen4's tiny `[2048, 512]` shared experts (`~3%` of prefill FLOPs) cannot outrun `78×` pack/unpack + event transitions on an already-saturated `G15S` GPU. `M4` `S=4` HW SharedEvent co-execution is therefore best targeted at large dense FFN/projection layers (`>= 2048×4096`).

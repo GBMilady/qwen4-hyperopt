@@ -44,7 +44,13 @@ Systematic single-die concurrency profiling established **5 winning harmony path
   - **`312 / 312` live hardware `MTLSharedEvent ↔ IOSurfaceSharedEvent` evals PASS** (`0` errors, `0` timeouts, `0.0 ms` CPU pack/unpack, single `cmd 0x2d` wake across all 312 evals!).
   - Warm single-shape prefill: **`512.92 t/s` (`pp384`)**, **`459.43–475.10 t/s` (`pp256`)**, **`404.87–428.51 t/s` (`pp512`)**.
   - **100% bit-exact greedy parity** across all 48 generated tokens vs `p0102` baseline (`39/39` live HW-event layers).
-  - **Honest Bottleneck Found via Live Tracing:** Splitting each of the 39 layers into 2 separate `MTLCommandBuffer`s increases Metal `submitCLChannel` dispatches from `12,663 → 20,457` (`+61.5%`) and firmware kicks from `185 → 574` (`3.1×`), which makes `M4` faster at larger batches (`pp384`/`pp512`) but incurs command-buffer transition overhead at smaller batches (`pp256`). Keep `GGML_ANE_SHEXP=0` default until multi-layer command-buffer coalescing is added.
+  - **Honest Bottleneck & Follow-Up Falsification Suite (`E061`):**
+    - On a clean GPU (zero concurrent probes), `M4 @ 83130a7ba` hits **`538.09 ± 12.40 t/s` (`pp256`)** and **`536.70 ± 36.96 t/s` (`pp512`)** with **`kickFirmware = 165`** (lower than Pure Metal's `194`!) and **`312/312` live HW SharedEvent evals**, trailing warm Pure Metal (`616.22 ± 2.08 t/s` `pp512`) by only `~3–13%`.
+    - Three follow-up micro-experiments were tested and **honestly falsified/reverted**:
+      1. **Eliminating `wait_job` CB commit (`79 → 40` CBs/pass):** `submitCLChannel` stayed identical (`17,799 == 17,799` because `encodeWaitForEvent` still splits `MTLComputeCommandEncoder`s on `AGXG15S`) and holding `Layer k MoE` uncommitted until `Layer k+1 trig_job` delayed GPU MoE overlap (`pp512`: `536.70 → 449.68 t/s`, `-16.2%`).
+      2. **Auto-bucketing `w_tile` (`256` vs `512`):** Doubled ANE compile time (`1,898 → 3,553 ms`) and ANE weight RAM (`+160 MiB`) for zero `pp256` gain (`538.09 → 527.79 t/s`) since `H15` ANE already finishes inside the Metal MoE shadow.
+      3. **Coalescing `ggml_metal_op_init` across `skip[]` nodes:** Broke `finfo` fusion/dependency alignment and failed greedy parity (immediately caught & reverted).
+    - **Architectural Takeaway:** In `Qwen4-35B-A3B`, the shared expert (`[2048, 512]`) is only `~3%` of total prefill FLOPs — too small to outpace `78×` pack/unpack + event-sync transitions against a `616 t/s` Apple9 GPU. `M4` `S=4` HW SharedEvent co-execution stays opt-in on `exp/apple9-multiengine` and is best aimed at larger dense FFN/projection blocks (`>= 2048×4096`) where ANE offload covers `>= 25–50%` of layer compute.
 
 ### Exp Patch B (`M5`) — Same-Core `P-Everest` `AMX_MAC16` + `NEON SMMLA` 4:1 Shadow Co-Issue (`Q8_0`)
 - **Files:** `ggml/src/ggml-amx-genlut.cpp`
