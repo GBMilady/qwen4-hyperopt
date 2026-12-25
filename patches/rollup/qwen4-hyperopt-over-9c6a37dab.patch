@@ -1547,10 +1547,10 @@ index 2c8434b8c..602d618c2 100644
      GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
  
 diff --git a/ggml/include/ggml-metal.h b/ggml/include/ggml-metal.h
-index 433838f0d..d419c8940 100644
+index 433838f0d..cc0963100 100644
 --- a/ggml/include/ggml-metal.h
 +++ b/ggml/include/ggml-metal.h
-@@ -56,6 +56,15 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
+@@ -56,6 +56,25 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
  
  GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
  
@@ -1562,6 +1562,16 @@ index 433838f0d..d419c8940 100644
 +GGML_BACKEND_API void ggml_metal_midcb_register(const struct ggml_tensor * tensor, ggml_metal_midcb_cb_t cb, void * userdata, void * owner_tag);
 +GGML_BACKEND_API void ggml_metal_midcb_clear   (void * owner_tag);
 +GGML_BACKEND_API void ggml_metal_midcb_wait_all(void);
++
++// Patch 0101: Uncached Metal 3 MTLIO cold file read directly into page-aligned shared GPU memory
++// (uses MTLIOAccelDevice::newUncachedIOFileHandleWithURL:error: when available, zero page-cache bloat).
++GGML_BACKEND_API bool ggml_backend_metal_read_file_uncached(
++        ggml_backend_t backend,
++        const char   * path,
++        uint64_t       file_offset,
++        size_t         n_bytes,
++        void         * dst_ptr,
++        size_t         dst_size);
 +
  #ifdef __cplusplus
  }
@@ -1599,10 +1609,10 @@ index 522a5abff..10503b06e 100644
      SOVERSION ${GGML_VERSION_MAJOR}
 diff --git a/ggml/src/ggml-amx-genlut.cpp b/ggml/src/ggml-amx-genlut.cpp
 new file mode 100644
-index 000000000..c913ea2c4
+index 000000000..0398b63d0
 --- /dev/null
 +++ b/ggml/src/ggml-amx-genlut.cpp
-@@ -0,0 +1,2088 @@
+@@ -0,0 +1,2315 @@
 +// ggml-amx-genlut.cpp — Apple Silicon bare-metal AMX GENLUT Zoo:
 +//   - Mode 12 (u4->f16) + FMA16: exact Q4_0 / Q4_K
 +//   - Mode 14 (u5->f16) + FMA16: exact Q5_0 / Q5_K (zero-padding 320B / 8 K-steps)
@@ -1641,6 +1651,7 @@ index 000000000..c913ea2c4
 +    bool    enabled    = true;
 +    bool    force_f32  = false;
 +    bool    vec_m1     = true;
++    bool    enable_q8  = true;
 +    size_t  max_bytes  = 512ULL * 1024ULL * 1024ULL;
 +    int64_t min_m      = 8;
 +    int64_t blas_max_m = 1024;
@@ -1658,6 +1669,9 @@ index 000000000..c913ea2c4
 +        }
 +        if (const char * v = std::getenv("GGML_AMX_GENLUT_VEC_M1")) {
 +            if (v[0] != '\0') c.vec_m1 = (std::atoi(v) != 0);
++        }
++        if (const char * v = std::getenv("GGML_AMX_GENLUT_Q8")) {
++            if (v[0] != '\0') c.enable_q8 = (std::atoi(v) != 0);
 +        }
 +        if (const char * v = std::getenv("GGML_AMX_GENLUT_CACHE_MB")) {
 +            if (v[0] != '\0') {
@@ -1743,6 +1757,16 @@ index 000000000..c913ea2c4
 +    register uint64_t r0 __asm__("x0") = op;
 +    __asm__ volatile(".word 0x002011e0" : : "r"(r0) : "memory");
 +}
++// Patch 0101: AMX_MAC16 (op=14, bit62=1 -> INT16xINT16->INT32, 32x32=2,048 ops/inst)
++//             & AMX_MATINT (op=20, bit50=1 -> UINT8xUINT8->UINT16, 32x64=4,096 ops/inst)
++static inline void amx_mac16(uint64_t op) {
++    register uint64_t r0 __asm__("x0") = op;
++    __asm__ volatile(".word 0x002011c0" : : "r"(r0) : "memory");
++}
++static inline void amx_matint(uint64_t op) {
++    register uint64_t r0 __asm__("x0") = op;
++    __asm__ volatile(".word 0x00201280" : : "r"(r0) : "memory");
++}
 +static inline void amx_genlut(uint64_t op) {
 +    register uint64_t r0 __asm__("x0") = op;
 +    __asm__ volatile(".word 0x002012c0" : : "r"(r0) : "memory");
@@ -1788,6 +1812,14 @@ index 000000000..c913ea2c4
 +    v |= (y_off & 511ULL);
 +    v |= (x_off & 511ULL) << 10;
 +    v |= (z_row & 63ULL) << 20;
++    if (skip_z) v |= (1ULL << 27);
++    return v;
++}
++// AMX_MAC16 i16 x i16 -> i32 (bit 62 = 1): Z[2*m + (col & 1)][col >> 1] += Y[m] * X[col]
++static inline uint64_t op_mac16_i32(uint64_t y_off, uint64_t x_off, int skip_z) {
++    uint64_t v = (1ULL << 62);
++    v |= (y_off & 511ULL);
++    v |= (x_off & 511ULL) << 10;
 +    if (skip_z) v |= (1ULL << 27);
 +    return v;
 +}
@@ -1842,6 +1874,8 @@ index 000000000..c913ea2c4
 +        case GGML_TYPE_Q2_K:
 +        case GGML_TYPE_TQ2_0:
 +            return true;
++        case GGML_TYPE_Q8_0:
++            return get_cfg().enable_q8;
 +        default:
 +            return false;
 +    }
@@ -1890,10 +1924,11 @@ index 000000000..c913ea2c4
 +//     [w_bytes+scale_bytes ..]:  per-row m_sub[64] (if has_min)
 +// ---------------------------------------------------------------------------
 +enum AmxMode : uint8_t {
-+    AMX_MODE_U4_F16 = 0, // Mode 12 + FMA16 (Q4_0, Q4_K)
-+    AMX_MODE_U5_F16 = 1, // Mode 14 + FMA16 (Q5_0, Q5_K)
-+    AMX_MODE_U2_F16 = 2, // Mode  8 + FMA16 (Q2_K, TQ2_0)
-+    AMX_MODE_U4_F32 = 3, // Mode 11 + FMA32 (Q4_0, Q4_K exact FP32 / extreme scale)
++    AMX_MODE_U4_F16  = 0, // Mode 12 + FMA16 (Q4_0, Q4_K)
++    AMX_MODE_U5_F16  = 1, // Mode 14 + FMA16 (Q5_0, Q5_K)
++    AMX_MODE_U2_F16  = 2, // Mode  8 + FMA16 (Q2_K, TQ2_0)
++    AMX_MODE_U4_F32  = 3, // Mode 11 + FMA32 (Q4_0, Q4_K exact FP32 / extreme scale)
++    AMX_MODE_I8_MAC16 = 4, // Patch 0101: AMX_MAC16 (op=14, bit62=1, i16x i16->i32) exact Q8_0
 +};
 +
 +struct RepackedSlab {
@@ -2307,6 +2342,51 @@ index 000000000..c913ea2c4
 +    return r;
 +}
 +
++// Repack Q8_0 -> [nb_n(32-col)][nb_k(32-K)] { int16_t w[32_K][32_N] (2048 B) + float d[32] (128 B) }
++static std::shared_ptr<RepackedSlab> repack_q8_0(
++    const void * src, size_t src_nb1, int N, int K
++) {
++    auto r = std::make_shared<RepackedSlab>();
++    r->type        = GGML_TYPE_Q8_0;
++    r->mode        = AMX_MODE_I8_MAC16;
++    r->N           = N;
++    r->K           = K;
++    r->nb_n        = (N + 31) / 32;
++    r->k_sub       = 32;
++    r->nb_k        = K / 32;
++    r->has_min     = false;
++    r->f32_scales  = true;
++    r->w_bytes     = 2048; // 32 K * 32 N * 2 B (int16_t)
++    r->slab_bytes  = 2176; // 2048 + 128 B float d[32] (64 B aligned)
++    r->alloc_bytes = (size_t) r->nb_n * (size_t) r->nb_k * r->slab_bytes;
++    r->raw_base    = (uintptr_t) src;
++    r->raw_bytes   = (size_t) N * src_nb1;
++    r->data        = (uint8_t *) aligned_alloc_zero(128, r->alloc_bytes);
++    if (!r->data) return nullptr;
++
++    const uint8_t * base = (const uint8_t *) src;
++    for (int nt = 0; nt < r->nb_n; nt++) {
++        for (int kb = 0; kb < r->nb_k; kb++) {
++            uint8_t * s = r->data + ((size_t) nt * (size_t) r->nb_k + (size_t) kb) * r->slab_bytes;
++            int16_t * wd = (int16_t *) s;
++            float   * dd = (float *) (s + 2048);
++            for (int c = 0; c < 32; c++) {
++                const int row = nt * 32 + c;
++                if (row >= N) continue;
++                const block_q8_0 * row_blks = (const block_q8_0 *) (base + (size_t) row * src_nb1);
++                const block_q8_0 & blk = row_blks[kb];
++                const float d = fp16_bits_to_f32(blk.d);
++                if (!std::isfinite(d)) return nullptr;
++                dd[c] = d;
++                for (int k = 0; k < 32; k++) {
++                    wd[k * 32 + c] = (int16_t) blk.qs[k];
++                }
++            }
++        }
++    }
++    return r;
++}
++
 +static std::shared_ptr<const RepackedSlab> repack_dispatch(
 +    enum ggml_type type, const void * raw, size_t nb1, int N, int K
 +) {
@@ -2318,6 +2398,7 @@ index 000000000..c913ea2c4
 +        case GGML_TYPE_Q5_K:  return repack_q5_K (raw, nb1, N, K);
 +        case GGML_TYPE_Q2_K:  return repack_q2_K (raw, nb1, N, K);
 +        case GGML_TYPE_TQ2_0: return repack_tq2_0(raw, nb1, N, K);
++        case GGML_TYPE_Q8_0:  return repack_q8_0 (raw, nb1, N, K);
 +        default: return nullptr;
 +    }
 +}
@@ -2440,11 +2521,13 @@ index 000000000..c913ea2c4
 +    int        nb_k      = 0;
 +    int        k_sub     = 32;
 +    bool       is_f32    = false;
++    bool       is_i16    = false;
 +
-+    bool ensure(int M, int K, int ks, bool f32_mode) {
++    bool ensure(int M, int K, int ks, bool f32_mode, bool i16_mode = false) {
 +        k_sub  = ks;
 +        nb_k   = K / ks;
 +        is_f32 = f32_mode;
++        is_i16 = i16_mode;
 +        n_mt   = f32_mode ? ((M + 15) / 16) : ((M + 31) / 32);
 +
 +        const size_t n_tiles = (size_t) n_mt * (size_t) nb_k;
@@ -2498,6 +2581,50 @@ index 000000000..c913ea2c4
 +) {
 +    const int nb_k = act.nb_k;
 +    const int ks   = act.k_sub;
++
++    if (act.is_i16) {
++        // Patch 0101: Symmetric 12-bit int16 activation quantization ([-4095, 4095]) for AMX_MAC16 (i16x i16->i32)
++        // Max block sum = 32 * 4095 * 128 = 16.77M << 2.14B int32 max (0 overflow, 32x finer than Q8_K!)
++        for (size_t idx = idx_start; idx < idx_end; idx++) {
++            const int mt = (int) (idx / (size_t) nb_k);
++            const int kb = (int) (idx % (size_t) nb_k);
++            const int m0 = mt * 32;
++            const int mc = (M - m0 > 32) ? 32 : (M - m0);
++
++            int16_t * xt = (int16_t *) (act.X_T_f16 + idx * (size_t) ks * 32);
++            float   * sc = act.X_sc + idx * 32;
++            if (mc < 32) {
++                std::memset(xt, 0, (size_t) ks * 32 * sizeof(int16_t));
++            }
++            for (int m = 0; m < mc; m++) {
++                const float * xr = X + (size_t) (m0 + m) * (size_t) src1_stride + (size_t) kb * (size_t) ks;
++                float32x4_t vmax = vdupq_n_f32(0.0f);
++                for (int l = 0; l < ks; l += 4) {
++                    vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xr + l)));
++                }
++                const float amax = vmaxvq_f32(vmax);
++                if (!std::isfinite(amax)) return false;
++                if (amax == 0.0f) {
++                    sc[m] = 0.0f;
++                    for (int l = 0; l < ks; l++) xt[l * 32 + m] = 0;
++                } else {
++                    const float inv = 4095.0f / amax;
++                    sc[m] = amax / 4095.0f;
++                    const float32x4_t vinv = vdupq_n_f32(inv);
++                    const int32x4_t   vlo  = vdupq_n_s32(-4095);
++                    const int32x4_t   vhi  = vdupq_n_s32( 4095);
++                    for (int l = 0; l < ks; l += 4) {
++                        int32x4_t vi = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xr + l), vinv)), vlo), vhi);
++                        xt[(l + 0) * 32 + m] = (int16_t) vgetq_lane_s32(vi, 0);
++                        xt[(l + 1) * 32 + m] = (int16_t) vgetq_lane_s32(vi, 1);
++                        xt[(l + 2) * 32 + m] = (int16_t) vgetq_lane_s32(vi, 2);
++                        xt[(l + 3) * 32 + m] = (int16_t) vgetq_lane_s32(vi, 3);
++                    }
++                }
++            }
++        }
++        return true;
++    }
 +
 +    if (act.is_f32) {
 +        for (size_t idx = idx_start; idx < idx_end; idx++) {
@@ -3284,11 +3411,112 @@ index 000000000..c913ea2c4
 +    amx_clr();
 +}
 +
++// ---------------------------------------------------------------------------
++// Worker C (Patch 0101): AMX_MAC16 (op=14, bit62=1, INT16xINT16 -> INT32)
++// Exact Q8_0 integer outer product (32x32 = 2,048 ops/inst, 0% GPU, exact int32 acc!)
++// ---------------------------------------------------------------------------
++static void amx_mac16_i8_worker(
++    const RepackedSlab & W,
++    const PackedAct    & act,
++    int M, int nt_start, int nt_end,
++    float * Y, int64_t ldY
++) {
++    const int    nb_k     = W.nb_k;
++    const size_t sb_bytes = W.slab_bytes;
++    alignas(64) float   acc[32][32];
++    alignas(64) int32_t ztmp[2][64][16];
++
++    amx_set();
++    for (int nt = nt_start; nt < nt_end; nt++) {
++        const uint8_t * w_nt  = W.data + (size_t) nt * (size_t) nb_k * sb_bytes;
++        const int       col0  = nt * 32;
++        const int       ncols = (col0 + 32 <= W.N) ? 32 : (W.N - col0);
++
++        for (int mt = 0; mt < act.n_mt; mt++) {
++            const int m0 = mt * 32;
++            const int mc = (M - m0 > 32) ? 32 : (M - m0);
++            std::memset(acc, 0, sizeof(float) * (size_t) mc * 32);
++
++            auto drain_prev = [&](int kb_prev) {
++                const uint8_t * slab_p = w_nt + (size_t) kb_prev * sb_bytes;
++                const float   * df     = (const float *) (slab_p + 2048);
++                const size_t    ab_p   = (size_t) mt * (size_t) nb_k + (size_t) kb_prev;
++                const float   * xsc    = act.X_sc + ab_p * 32;
++
++                float32x4_t d_v[8];
++                for (int i = 0; i < 8; i++) d_v[i] = vld1q_f32(df + i * 4);
++
++                for (int m = 0; m < mc; m++) {
++                    const float sc_m = xsc[m];
++                    if (sc_m == 0.0f) continue;
++                    const float32x4_t vsc = vdupq_n_f32(sc_m);
++                    const int32_t * ze = ztmp[kb_prev & 1][2 * m + 0]; // even cols 0,2,...,30
++                    const int32_t * zo = ztmp[kb_prev & 1][2 * m + 1]; // odd  cols 1,3,...,31
++                    float * am = acc[m];
++                    for (int g = 0; g < 4; g++) {
++                        int32x4_t ev = vld1q_s32(ze + g * 4);
++                        int32x4_t od = vld1q_s32(zo + g * 4);
++                        int32x4_t c0 = vzip1q_s32(ev, od); // cols 8*g + 0..3
++                        int32x4_t c1 = vzip2q_s32(ev, od); // cols 8*g + 4..7
++                        float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(c0), vsc);
++                        float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(c1), vsc);
++                        vst1q_f32(am + g * 8 + 0, vfmaq_f32(vld1q_f32(am + g * 8 + 0), f0, d_v[g * 2 + 0]));
++                        vst1q_f32(am + g * 8 + 4, vfmaq_f32(vld1q_f32(am + g * 8 + 4), f1, d_v[g * 2 + 1]));
++                    }
++                }
++            };
++
++            for (int kb = 0; kb < nb_k; kb++) {
++                const uint8_t * slab = w_nt + (size_t) kb * sb_bytes;
++                const uint8_t * wp   = slab;
++                const size_t    ab   = (size_t) mt * (size_t) nb_k + (size_t) kb;
++                const uint16_t * xp  = act.X_T_f16 + ab * 32ULL * 32ULL;
++
++                if (kb + 1 < nb_k) {
++                    __builtin_prefetch(slab + sb_bytes, 0, 1);
++                    __builtin_prefetch(slab + sb_bytes + 1024, 0, 1);
++                }
++
++                for (int kk = 0; kk < 32; kk += 4) {
++                    const int first = (kk == 0);
++                    amx_ldx(op_ldst_xy(wp,       0, 1));
++                    amx_ldx(op_ldst_xy(wp + 128, 2, 1));
++                    wp += 256;
++                    amx_ldy(op_ldst_xy(xp,       0, 1));
++                    amx_ldy(op_ldst_xy(xp + 64,  2, 1));
++                    xp += 128;
++                    amx_mac16(op_mac16_i32(0 * 64, 0 * 64, first));
++                    amx_mac16(op_mac16_i32(1 * 64, 1 * 64, 0));
++                    amx_mac16(op_mac16_i32(2 * 64, 2 * 64, 0));
++                    amx_mac16(op_mac16_i32(3 * 64, 3 * 64, 0));
++                }
++
++                if (kb > 0) drain_prev(kb - 1);
++
++                for (int m = 0; m < mc; m++) {
++                    amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 0], (uint64_t) (2 * m + 0)));
++                    amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 1], (uint64_t) (2 * m + 1)));
++                }
++            }
++
++            if (nb_k > 0) drain_prev(nb_k - 1);
++
++            for (int m = 0; m < mc; m++) {
++                std::memcpy(Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0,
++                            acc[m], (size_t) ncols * sizeof(float));
++            }
++        }
++    }
++    amx_clr();
++}
++
 +static inline void amx_genlut_worker_dispatch(
 +    const RepackedSlab & W, const PackedAct & act,
 +    int M, int nt0, int nt1, float * Y, int64_t ldY
 +) {
-+    if (W.mode == AMX_MODE_U4_F32) {
++    if (W.mode == AMX_MODE_I8_MAC16) {
++        amx_mac16_i8_worker(W, act, M, nt0, nt1, Y, ldY);
++    } else if (W.mode == AMX_MODE_U4_F32) {
 +        amx_genlut_f32_worker(W, act, M, nt0, nt1, Y, ldY);
 +    } else if (M == 1 && get_cfg().vec_m1) {
 +        amx_genlut_f16_m1_vec_worker(W, act, nt0, nt1, Y);
@@ -3300,7 +3528,7 @@ index 000000000..c913ea2c4
 +static bool shape_supported(enum ggml_type type, int64_t K, int64_t N, int64_t M) {
 +    if (!type_supported(type)) return false;
 +    if (N < 64 || M < 1) return false;
-+    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0) {
++    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) {
 +        if (K < 64 || (K % 32) != 0) return false;
 +    } else {
 +        if (K < QK_K || (K % QK_K) != 0) return false;
@@ -3321,6 +3549,7 @@ index 000000000..c913ea2c4
 +    std::shared_ptr<const RepackedSlab>   repacked;
 +    PackedAct                             act;
 +    std::atomic<bool>                     finite_ok{true};
++    std::atomic<int>                      next_nt{0};
 +    bool                                  ready    = false;
 +};
 +
@@ -3388,7 +3617,7 @@ index 000000000..c913ea2c4
 +    }
 +
 +    PackedAct act;
-+    if (!act.ensure((int) M, (int) K, W->k_sub, W->mode == AMX_MODE_U4_F32)) {
++    if (!act.ensure((int) M, (int) K, W->k_sub, W->mode == AMX_MODE_U4_F32, W->mode == AMX_MODE_I8_MAC16)) {
 +        get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
 +        return false;
 +    }
@@ -3520,10 +3749,13 @@ index 000000000..c913ea2c4
 +    const int64_t K = src0->ne[0];
 +    const int64_t N = src0->ne[1];
 +    const int64_t M = src1->ne[1];
-+    // Q5_K/Q5_0 already beat NEON at M>=4; Q4_0/Q4_K/Q2_K/TQ2_0 beat NEON at M>=8 (default min_m).
-+    const int64_t eff_min_m = (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q5_0)
-+        ? std::min<int64_t>(get_cfg().min_m, 4)
-+        : get_cfg().min_m;
++    // Q5_K/Q5_0 beat NEON at M>=4; Q4_0/Q4_K/Q2_K/TQ2_0 at M>=8; Q8_0 AMX_MAC16 beats NEON I8MM at M>=16.
++    int64_t eff_min_m = get_cfg().min_m;
++    if (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q5_0) {
++        eff_min_m = std::min<int64_t>(eff_min_m, 4);
++    } else if (src0->type == GGML_TYPE_Q8_0) {
++        eff_min_m = std::max<int64_t>(eff_min_m, 16);
++    }
 +    if (M < eff_min_m) return false;
 +    if (!shape_supported(src0->type, K, N, M)) return false;
 +    if (src0->nb[1] < ggml_row_size(src0->type, K)) return false;
@@ -3566,10 +3798,12 @@ index 000000000..c913ea2c4
 +    slot->in_use   = true;
 +    slot->last_use = ++tbl.tick;
 +    slot->finite_ok.store(true, std::memory_order_relaxed);
++    slot->next_nt.store(0, std::memory_order_relaxed);
 +    slot->repacked = std::move(W);
 +    slot->ready    = (slot->repacked != nullptr) &&
 +                     slot->act.ensure((int) M, (int) K, slot->repacked->k_sub,
-+                                      slot->repacked->mode == AMX_MODE_U4_F32);
++                                      slot->repacked->mode == AMX_MODE_U4_F32,
++                                      slot->repacked->mode == AMX_MODE_I8_MAC16);
 +    if (!slot->ready) {
 +        slot->repacked.reset();
 +        get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -3607,9 +3841,12 @@ index 000000000..c913ea2c4
 +    const int M = (int) dst->src[1]->ne[1];
 +    const int64_t dst_stride = (int64_t) (dst->nb[1] / sizeof(float));
 +
-+    const int nt0 = (ith * W.nb_n) / nth;
-+    const int nt1 = ((ith + 1) * W.nb_n) / nth;
-+    if (nt0 < nt1) {
++    // Dynamic lock-free work-stealing across heterogeneous P+E clusters (prevents P-cores stalling on E-cores!)
++    const int chunk = (W.nb_n >= nth * 4) ? 4 : 1;
++    while (true) {
++        const int nt0 = slot->next_nt.fetch_add(chunk, std::memory_order_relaxed);
++        if (nt0 >= W.nb_n) break;
++        const int nt1 = std::min(nt0 + chunk, W.nb_n);
 +        amx_genlut_worker_dispatch(W, slot->act, M, nt0, nt1, (float *) dst->data, dst_stride);
 +    }
 +    if (ith == 0) {
@@ -6617,7 +6854,7 @@ index 854050caa..fb81153a3 100644
          struct ggml_tensor * node = cgraph->nodes[i];
  
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index a645f2ba8..8c58ccfa0 100644
+index a645f2ba8..0ffc231d9 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -3,6 +3,7 @@
@@ -6628,7 +6865,29 @@ index a645f2ba8..8c58ccfa0 100644
  #include "traits.h"
  #include "ggml-cpu-impl.h"
  #include "ggml-impl.h"
-@@ -1378,6 +1379,38 @@ void ggml_compute_forward_mul_mat(
+@@ -612,6 +613,13 @@ void ggml_barrier(struct ggml_threadpool * tp) {
+     }
+ 
+     // wait for other threads
++#if defined(__APPLE__) && defined(__aarch64__) && !defined(GGML_TSAN_ENABLED)
++    // Patch 0101: ARMv8.1-A LSE acquire exit (ldar paired with last thread's ldaddal) avoids
++    // the redundant trailing `dmb ish` full store-buffer drain on Apple Silicon P/E clusters.
++    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == n_passed) {
++        ggml_thread_cpu_relax();
++    }
++#else
+     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
+         ggml_thread_cpu_relax();
+     }
+@@ -624,6 +632,7 @@ void ggml_barrier(struct ggml_threadpool * tp) {
+     atomic_thread_fence(memory_order_seq_cst);
+     #endif
+ #endif
++#endif
+ }
+ 
+ void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
+@@ -1378,6 +1387,38 @@ void ggml_compute_forward_mul_mat(
          return;
      }
  
@@ -22984,7 +23243,7 @@ index bc078489a..bbd8dac95 100644
              } break;
          default: GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index f48867d0f..ad863d8fe 100644
+index f48867d0f..42e615baa 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
 @@ -82,6 +82,7 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
@@ -23161,7 +23420,7 @@ index f48867d0f..ad863d8fe 100644
  //
  // device buffers
  //
-@@ -386,6 +486,15 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
+@@ -386,6 +486,24 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
  //
  struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
  
@@ -23174,15 +23433,29 @@ index f48867d0f..ad863d8fe 100644
 +        enum ggml_type type,
 +        uint64_t content_hash);
 +
++// Patch 0101: Uncached Metal 3 MTLIO cold file read directly into a page-aligned host/shared GPU buffer
++bool ggml_metal_device_read_file_uncached(
++        ggml_metal_device_t dev,
++        const char        * path,
++        uint64_t            file_offset,
++        size_t              n_bytes,
++        void              * dst_ptr,
++        size_t              dst_size);
++
  #ifdef __cplusplus
  }
  #endif
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index b2fc841f5..fec572684 100644
+index b2fc841f5..88d664ff1 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
-@@ -11,6 +11,11 @@
+@@ -7,10 +7,15 @@
+ #import "ggml-metal-common.h"
+ 
+ #include <Foundation/Foundation.h>
+-
  #include <Metal/Metal.h>
++#include <objc/message.h>
  
  #include <stdatomic.h>
 +#include <sys/sysctl.h>
@@ -23710,15 +23983,15 @@ index b2fc841f5..fec572684 100644
 -              while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
 -                  if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
 -                      [res->lock lock];
--
--                      for (int i = 0; i < (int) res->data.count; ++i) {
--                          [res->data[i] requestResidency];
--                      }
 +        uint64_t last_ka_ns = ggml_metal_uptime_ns();
 +        const uint64_t ka_interval_ns = res->keepalive_ms > 0 ? (uint64_t) res->keepalive_ms * 1000000ULL : 0ULL;
 +        const uint64_t ka_idle_min_ns = MAX(ka_interval_ns, 1000000000ULL);
 +        const uint64_t ka_window_ns   = (uint64_t) res->keep_alive_s * 1000000000ULL;
  
+-                      for (int i = 0; i < (int) res->data.count; ++i) {
+-                          [res->data[i] requestResidency];
+-                      }
+-
 -                      atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 +        while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
 +            const bool vm_pressure = ggml_metal_vm_under_pressure();
@@ -23976,7 +24249,7 @@ index b2fc841f5..fec572684 100644
          ggml_metal_fusion_info_free(dev->finfo);
  
          ggml_metal_rsets_free(dev->rsets);
-@@ -1424,6 +2001,312 @@ ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
+@@ -1424,6 +2001,373 @@ ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
      return dev->library;
  }
  
@@ -24124,6 +24397,67 @@ index b2fc841f5..fec572684 100644
 +        [c->lock unlock];
 +        return res;
 +    }
++}
++
++// Patch 0101: Uncached Metal 3 MTLIO cold file read directly into page-aligned shared GPU memory.
++// Uses MTLIOAccelDevice::newUncachedIOFileHandleWithURL:error: via respondsToSelector: (zero OS page-cache
++// bloat, zero CPU memcpy), falling back cleanly to standard newIOFileHandleWithURL:error: or false.
++bool ggml_metal_device_read_file_uncached(
++        ggml_metal_device_t dev,
++        const char        * path,
++        uint64_t            file_offset,
++        size_t              n_bytes,
++        void              * dst_ptr,
++        size_t              dst_size) {
++    if (!dev || !dev->mtl_device || !path || !dst_ptr || n_bytes == 0 || n_bytes > dst_size) {
++        return false;
++    }
++    if (((uintptr_t) dst_ptr & 16383u) != 0 || (dst_size & 16383u) != 0) {
++        return false;
++    }
++    if (@available(macOS 13.0, iOS 16.0, *)) {
++        @autoreleasepool {
++            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
++            if (!url) return false;
++            NSError * err = nil;
++            id<MTLIOFileHandle> fh = nil;
++            SEL sel_uncached = NSSelectorFromString(@"newUncachedIOFileHandleWithURL:error:");
++            if ([dev->mtl_device respondsToSelector:sel_uncached]) {
++                fh = ((id<MTLIOFileHandle> (*)(id, SEL, NSURL *, NSError **)) objc_msgSend)(
++                    dev->mtl_device, sel_uncached, url, &err);
++            }
++            if (!fh) {
++                err = nil;
++                fh = [dev->mtl_device newIOFileHandleWithURL:url error:&err];
++            }
++            if (!fh) return false;
++
++            MTLIOCommandQueueDescriptor * qd = [[MTLIOCommandQueueDescriptor alloc] init];
++            qd.type     = MTLIOCommandQueueTypeConcurrent;
++            qd.priority = MTLIOPriorityHigh;
++            id<MTLIOCommandQueue> ioq = [dev->mtl_device newIOCommandQueueWithDescriptor:qd error:&err];
++            [qd release];
++            if (!ioq) { [fh release]; return false; }
++
++            id<MTLBuffer> buf = [dev->mtl_device newBufferWithBytesNoCopy:dst_ptr
++                                                                   length:dst_size
++                                                                  options:MTLResourceStorageModeShared
++                                                              deallocator:nil];
++            if (!buf) { [ioq release]; [fh release]; return false; }
++
++            id<MTLIOCommandBuffer> iocb = [ioq commandBuffer];
++            [iocb loadBuffer:buf offset:0 size:n_bytes sourceHandle:fh sourceHandleOffset:file_offset];
++            [iocb commit];
++            [iocb waitUntilCompleted];
++            const bool ok = (iocb.status == MTLIOStatusComplete);
++
++            [buf release];
++            [ioq release];
++            [fh  release];
++            return ok;
++        }
++    }
++    return false;
 +}
 +
 +bool ggml_metal_device_bp_q8_0_acquire(
@@ -24289,7 +24623,7 @@ index b2fc841f5..fec572684 100644
  void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {
      if (rset == nil) {
          return;
-@@ -1457,11 +2340,79 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
+@@ -1457,11 +2401,79 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
          return;
      }
  
@@ -24369,7 +24703,7 @@ index b2fc841f5..fec572684 100644
  
      atomic_int value;
  };
-@@ -1482,12 +2433,17 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
+@@ -1482,12 +2494,17 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
      [cmd_buf encodeWaitForEvent:event value:atomic_load_explicit(&ev->value, memory_order_relaxed)];
  }
  
@@ -24387,7 +24721,7 @@ index b2fc841f5..fec572684 100644
      ev->value = 0;
  
      return ev;
-@@ -1506,7 +2462,33 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
+@@ -1506,7 +2523,33 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
  
  void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
      id<MTLSharedEvent> event = ev->obj;
@@ -24422,7 +24756,7 @@ index b2fc841f5..fec572684 100644
      if (!res) {
          GGML_ABORT("%s: failed to wait for event\n", __func__);
      }
-@@ -1979,7 +2961,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -1979,7 +3022,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
              if (!has_simdgroup_mm ||
                  op->src[0]->type != GGML_TYPE_F32 ||
                  op->src[2]->type != GGML_TYPE_F32 ||
@@ -24431,7 +24765,7 @@ index b2fc841f5..fec572684 100644
                  op->type         != GGML_TYPE_F32 ||
                  !ggml_is_contiguous_rows(op->src[0]) ||
                  !ggml_is_contiguous_rows(op->src[1]) ||
-@@ -2155,6 +3137,46 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
+@@ -2155,6 +3198,46 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                  }
                  return has_simdgroup_reduction;
              }
@@ -24478,7 +24812,7 @@ index b2fc841f5..fec572684 100644
          default:
              return false;
      }
-@@ -2317,7 +3339,35 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
+@@ -2317,7 +3400,35 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
  
      // allocate shared buffer if the device supports it and it is required by the buffer type
      if (shared) {
@@ -24515,7 +24849,7 @@ index b2fc841f5..fec572684 100644
          res->is_shared = true;
      } else {
          // use virtual address
-@@ -2350,6 +3400,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
+@@ -2350,6 +3461,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
  
      if (size_aligned > 0 && (res->all_data == NULL || res->buffers[0].metal == nil)) {
          GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
@@ -24525,7 +24859,7 @@ index b2fc841f5..fec572684 100644
          free(res);
          return NULL;
      }
-@@ -2363,6 +3416,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
+@@ -2363,6 +3477,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
      }
  
      ggml_metal_device_rsets_add(dev, res->rset);
@@ -24535,7 +24869,7 @@ index b2fc841f5..fec572684 100644
  
      //ggml_metal_log_allocated_size(device, size_aligned);
  
-@@ -2460,6 +3516,9 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
+@@ -2460,6 +3577,9 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
      }
  
      ggml_metal_device_rsets_add(dev, res->rset);
@@ -24545,7 +24879,7 @@ index b2fc841f5..fec572684 100644
  
      return res;
  }
-@@ -2469,6 +3528,9 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+@@ -2469,6 +3589,9 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
          ggml_metal_device_rsets_rm(buf->dev, buf->rset);
  
          for (int i = 0; i < buf->n_buffers; i++) {
@@ -29156,7 +29490,7 @@ index 2330bff1e..5fee5eed9 100644
  int ggml_metal_op_moe_reduce        (ggml_metal_op_t ctx, int idx);
  int ggml_metal_op_tri               (ggml_metal_op_t ctx, int idx);
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index bcd70c797..027d7dc7b 100644
+index bcd70c797..63b56843a 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -319,6 +319,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
@@ -29170,6 +29504,27 @@ index bcd70c797..027d7dc7b 100644
          default:
              break;
      }
+@@ -737,6 +741,20 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
+     ggml_metal_capture_next_compute(ctx);
+ }
+ 
++bool ggml_backend_metal_read_file_uncached(
++        ggml_backend_t backend,
++        const char   * path,
++        uint64_t       file_offset,
++        size_t         n_bytes,
++        void         * dst_ptr,
++        size_t         dst_size) {
++    if (!ggml_backend_is_metal(backend) || !backend->device) {
++        return false;
++    }
++    ggml_metal_device_t ctx_dev = (ggml_metal_device_t) backend->device->context;
++    return ggml_metal_device_read_file_uncached(ctx_dev, path, file_offset, n_bytes, dst_ptr, dst_size);
++}
++
+ // backend device
+ 
+ static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {
 diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
 index 6c6fcb534..5df283c07 100644
 --- a/ggml/src/ggml-metal/kernels/argsort.metal

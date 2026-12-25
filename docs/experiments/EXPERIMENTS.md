@@ -1174,6 +1174,25 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
     - `BF16 BlkSp 75% M=16`: `2.372 → 1.927 ms` (`1.81 → 2.23 TFLOPS`, **`1.23×`**, `L2 = 230.587321 vs 230.587322`)
     - *(Honest note: Dense `0%` `M=8/16` is slightly slower via texture fetch `2.30→2.59 ms` / `2.48→2.70 ms`, so keeping `GGML_METAL_LOSSLESS_TEX=1` opt-in protects dense low-batch shapes while giving `1.20–1.86×` on sparse/structured F16/BF16 weights.)*
 
+---
+
+### E057 — Wave XII Part 4 (`Patch 0101`): `AMX_MAC16` Exact `Q8_0` + P+E Work-Stealing, Uncached `MTLIO` Cold Loader & `ARMv8.1/8.3` `LSE+LRCPC` Barrier
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `llama.cpp` `e9f8e445c`)
+- **Status:** **KEEP**
+- **Verified Receipts:**
+  1. **`AMX_MAC16` (`op=14, bit62=1, INT16×INT16→INT32`) Exact `Q8_0` Engine + Dynamic P+E Work-Stealing (`ggml-amx-genlut.cpp`, `GGML_AMX_GENLUT_Q8=1`, `eff_min_m=16`):**
+     - Extends pure-userland AMX Zoo to **7 quants** (`Q4_0`, `Q4_K`, `Q5_0`, `Q5_K`, `Q2_K`, `TQ2_0`, **`Q8_0`**), accumulating exact `INT32` across all 32 `K`-steps with `12-bit` (`[-4095, 4095]`) activations (`32×` finer than `Q8_K`, zero `uint16` overflow). Lock-free `std::atomic<int> next_nt` replaces static tile splits across heterogeneous P+E clusters.
+     - **Parity:** **`128/128` CPU `Q8_0` `MUL_MAT` PASS** + **`6/6` BLAS `Q8_0` `MUL_MAT` PASS** (`0` fallbacks, `0.0 MiB` leaked).
+     - **Live `4096×4096` `Q8_0` (`0.00 W` GPU):**
+       - `6P` CPU (`ab_q8`): `M=8` stays on NEON (`0.509 ms`); `M=16` `0.843 → 0.761 ms` (`1.11×`); `M=32` **`1.591 → 0.867 ms` (`1.84×`, `1,239.0 GFLOPS`)**; `M=64` **`3.096 → 2.083 ms` (`1.49×`)**; `M=128` **`6.348 → 2.968 ms` (`2.14×`, `1,447.1 GFLOPS`)**.
+       - `12C` work-stealing CPU (`ab_q8`): `M=8` `0.525 ms` (NEON); `M=64` `2.540 → 1.849 ms` (`1.37×`, `1,161.1 GFLOPS`); `M=128` **`4.830 → 3.151 ms` (`1.53×`, `1,363.1 GFLOPS`; down from `6.538 ms` static-split P+E stall!)**.
+       - `12C` GCD (`ggml_amx_genlut_mul_mat_f32` / BLAS): `M=32` `0.973 ms` (`1,103.7 GF/s`), `M=64` `1.581 ms` (`1,358.4 GF/s`), `M=128` **`2.796 ms` (`1,536.2 GFLOPS`)**.
+  2. **Uncached Metal 3 `MTLIO` Cold File Loader (`ggml-metal.h`, `ggml-metal-device.{h,m}`, `ggml-metal.cpp`):**
+     - `ggml_backend_metal_read_file_uncached` / `ggml_metal_device_read_file_uncached` via `MTLIOAccelDevice::newUncachedIOFileHandleWithURL:error:` (`respondsToSelector:` + fallback to public `newIOFileHandleWithURL:error:`).
+     - Live `64 MiB` cold file on internal `AppleANS3` NVMe → `2 MiB`-aligned `MTLBuffer`: **`11.00 ms` (`6.10 GB/s`), `diffs = 0 / 67,108,864 B` (100% bit-exact, zero page-cache bloat)**.
+  3. **Apple Silicon `ARMv8.1-A LSE` + `ARMv8.3-A LRCPC` `_ggml_barrier` (`ggml-cpu.c`):**
+     - Disassembly of `build/bin/libggml-cpu.1.3.0.dylib` confirms `ldaddal` + **`ldapr`** (weak-RCpc acquire exit), eliminating the redundant trailing `dmb ish` store-buffer drain.
+
 
 
 
