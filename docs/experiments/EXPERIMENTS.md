@@ -1193,6 +1193,23 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
   3. **Apple Silicon `ARMv8.1-A LSE` + `ARMv8.3-A LRCPC` `_ggml_barrier` (`ggml-cpu.c`):**
      - Disassembly of `build/bin/libggml-cpu.1.3.0.dylib` confirms `ldaddal` + **`ldapr`** (weak-RCpc acquire exit), eliminating the redundant trailing `dmb ish` store-buffer drain.
 
+---
+
+### E058 — Wave XII Wiring (`Patch 0102`): Live `ANECIR INT8_W8A16` `mmproj` Linears & Batched Uncached `MTLIO` Model Loader
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `llama.cpp` `2520db0ac`)
+- **Status:** **KEEP** (per-row `INT8_W8A16` linears default-ON; per-tensor `GeLU_INT8` opt-in; batched `MTLIO` auto-ON for `--no-mmap` & opt-in `LLAMA_METAL_MTLIO=1`)
+- **Verified Receipts:**
+  1. **`mmproj-Qwen4-35B-A3B-BF16` 4-Arm Real Image A/B (`768×432`, `336` vision tokens, `n_embd=2048`, vs CPU/BLAS FP32 ref):**
+     - `BLAS/AMX FP32 Ref (ANE=0)`: `warm = 3,120.1 ms` (`L2 = 35.621990`)
+     - `FP16 ANE (mode=dense, gelu_int8=0)`: `cold = 6,654.2 ms`, `warm = 1,788.7 ms`, **`cos = 0.999259`**, `relL2 = 0.03851`, `maxAbs = 0.0436`
+     - **`INT8_W8A16` Linears + `MIL FP16` GeLU (NEW DEFAULT: `mode=int8, gelu_int8=0`):** `cold = 6,146.7 ms` (**`-7.6%` / `-507 ms` cold compile**), `warm = 1,786–1,865 ms`, **`cos = 0.999243`**, `relL2 = 0.03900`, **`maxAbs = 0.0277` (tighter than FP16!)**, `2×` smaller weight blobs across all 54 attention matrices.
+     - `Full ANECIR INT8 (opt-in gelu_int8=1, 3-unit K+1-bias)`: `cold = 5,493.8 ms` (`-18.2%`), ANE hardware evals `-26.8%` (`454.7 → 337.0 µs/eval`), **honestly kept opt-in** because real `mmproj-BF16` outlier layers (`v.blk.26.ffn_up` `max/p99.9 = 9×`) drop embedding cosine to `0.958165` (`relL2 = 0.28624`) and trigger 1 layer's FP16 finite-check fallback.
+  2. **Batched Metal 3 `MTLIO` Model Loader 4-Way A/B (`30.2 GiB` `Qwen4-35B-A3B-Cyber-Q4_K_M`, `19.39 GiB` eager Metal + `10.99 GiB` lazy PLE on `mmap`, `100%` bit-exact tokens):**
+     - Stock `--no-mmap` (`MTLIO=0`): `6.942 s` (`2.79 GiB/s`, CPU staging + `memcpy`)
+     - `MTLIO cached` (`UNCACHED=0`): `6.019 s` (`5.726 s` IO = `3.39 GiB/s`)
+     - **`MTLIO uncached` (`UNCACHED=1`, default for `--no-mmap` & `LLAMA_METAL_MTLIO=1`):** **`5.632 s`** (`5.043 s` IO = **`3.84 GiB/s` / `4.13 GB/s`**, **`1.23×` / `-1.31 s` vs stock `--no-mmap`**, `880` tensors → `659` coalesced spans, zero CPU staging RAM & zero OS page-cache bloat).
+     - `mmap + PREFAULT=6` (`Patch 0081`): **`4.258 s`** (`3.839 s` = `5.18 GiB/s`, zero-copy file-backed pages; honestly kept as default on prod `:18440` since it avoids zero-faulting `19.39 GiB` of anonymous RAM!).
+
 
 
 

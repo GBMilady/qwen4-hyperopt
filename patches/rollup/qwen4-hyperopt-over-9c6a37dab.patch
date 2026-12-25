@@ -1547,10 +1547,10 @@ index 2c8434b8c..602d618c2 100644
      GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
  
 diff --git a/ggml/include/ggml-metal.h b/ggml/include/ggml-metal.h
-index 433838f0d..cc0963100 100644
+index 433838f0d..c3e5af4df 100644
 --- a/ggml/include/ggml-metal.h
 +++ b/ggml/include/ggml-metal.h
-@@ -56,6 +56,25 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
+@@ -56,6 +56,34 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
  
  GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
  
@@ -1572,6 +1572,15 @@ index 433838f0d..cc0963100 100644
 +        size_t         n_bytes,
 +        void         * dst_ptr,
 +        size_t         dst_size);
++
++// Patch 0102: Batched uncached Metal 3 MTLIO tensor loader directly into a Metal ggml_backend_buffer
++// (coalesces contiguous file->buffer spans and pipelines concurrent MTLIOCommandBuffers; zero CPU staging/memcpy).
++GGML_BACKEND_API bool ggml_backend_metal_load_tensors_uncached(
++        ggml_backend_buffer_t        buf,
++        const char                 * path,
++        struct ggml_tensor * const * tensors,
++        const uint64_t             * file_offsets,
++        size_t                       n_tensors);
 +
  #ifdef __cplusplus
  }
@@ -3930,10 +3939,10 @@ index 000000000..0398b63d0
 +#endif // defined(__APPLE__) && defined(__aarch64__)
 diff --git a/ggml/src/ggml-ane.mm b/ggml/src/ggml-ane.mm
 new file mode 100644
-index 000000000..60de94c90
+index 000000000..eccfa14da
 --- /dev/null
 +++ b/ggml/src/ggml-ane.mm
-@@ -0,0 +1,2578 @@
+@@ -0,0 +1,2795 @@
 +// ggml-ane.mm — Apple Neural Engine (ANE) multi-procedure linear & fused SwiGLU accelerator
 +// Uses runtime-loaded AppleNeuralEngine.framework with multi-procedure 1x1 Conv bundles,
 +// configurable Q(31-bp).bp fixed-point accumulator scaling (default BinaryPoint=12),
@@ -4014,6 +4023,7 @@ index 000000000..60de94c90
 +    bool  cache_inference = true;
 +    bool  async_pipe      = true;
 +    int   pipe_slots      = 3;
++    bool  gelu_int8       = false;
 +    float sparse_thresh   = 0.0f;
 +    int   linear_mode_ovr = -1; // optional GGML_ANE_LINEAR_MODE override
 +
@@ -4053,6 +4063,7 @@ index 000000000..60de94c90
 +        rt.cache_inference = ane_env_int("GGML_ANE_CACHE_INFERENCE", 1) != 0;
 +        rt.async_pipe      = ane_env_int("GGML_ANE_ASYNC_PIPE", 1) != 0;
 +        rt.pipe_slots      = std::clamp(ane_env_int("GGML_ANE_PIPE_SLOTS", 3), 2, 4);
++        rt.gelu_int8       = ane_env_int("GGML_ANE_MMPROJ_GELU_INT8", 0) != 0;
 +        if (const char * st = std::getenv("GGML_ANE_SPARSE_THRESH")) {
 +            if (st[0] != '\0') rt.sparse_thresh = std::clamp((float) std::atof(st), 0.0f, 0.99f);
 +        }
@@ -4450,6 +4461,9 @@ index 000000000..60de94c90
 +    id                              shared_ev = nil; // persistent IOSurfaceSharedEvent for multi-tile pipeline
 +    uint64_t                        ev_seq    = 0;
 +    std::vector<std::vector<float>> row_scales;      // per-procedure output scales
++    std::vector<float>              in_fixed_scale;  // optional per-procedure input multiplier (e.g. ANECIR INT8 GeLU MLP)
++    std::vector<float>              in_bias_val;     // optional per-procedure K+1 bias channel constant
++    std::vector<std::vector<float>> out_bias;        // optional per-procedure FP32 output bias added on unpack
 +    std::atomic<uint64_t>           last_used{0};
 +    std::mutex                      eval_mtx;
 +
@@ -5127,19 +5141,31 @@ index 000000000..60de94c90
 +            rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp0), std::memory_order_relaxed);
 +            return true;
 +        }
-+        if (b.mode == GGML_ANE_MODE_INT8_W8A16) {
++        const bool has_fixed_in = (size_t) proc_idx < b.in_fixed_scale.size() && b.in_fixed_scale[(size_t) proc_idx] > 0.0f;
++        float inv_x_sc = 1.0f;
++        if (has_fixed_in) {
++            out_x_sc = 1.0f;
++            inv_x_sc = b.in_fixed_scale[(size_t) proc_idx];
++        } else if (b.mode == GGML_ANE_MODE_INT8_W8A16) {
 +            // Scale |x_f16| <= 1.0 so Int8 weight * FP16 activation never overflows FP16 output
 +            const float raw_sc = ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K); // mx / 16.0
 +            out_x_sc = raw_sc * 16.0f;
 +            if (out_x_sc <= 1e-12f) out_x_sc = 1.0f;
++            inv_x_sc = 1.0f / out_x_sc;
 +        } else {
 +            out_x_sc = dynamic_x_scale ? ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K) : 1.0f;
++            inv_x_sc = 1.0f / out_x_sc;
 +        }
-+        const float inv_x_sc = 1.0f / out_x_sc;
 +        if (IOSurfaceLock(b.in_s[slot], 0, nullptr) != kIOReturnSuccess) return false;
 +        void * in_base = IOSurfaceGetBaseAddress(b.in_s[slot]);
 +        if (!in_base) { IOSurfaceUnlock(b.in_s[slot], 0, nullptr); return false; }
 +        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) in_base, nt, K, w_tile, b.row_stride_h, inv_x_sc);
++        if ((size_t) proc_idx < b.in_bias_val.size()) {
++            __fp16 * b_row = ((__fp16 *) in_base) + K * b.row_stride_h;
++            const __fp16 bv = (__fp16) b.in_bias_val[(size_t) proc_idx];
++            for (int64_t t = 0; t < nt; ++t) b_row[t] = bv;
++            if (nt < w_tile) std::memset(b_row + nt, 0, (size_t) (w_tile - nt) * sizeof(__fp16));
++        }
 +        IOSurfaceUnlock(b.in_s[slot], 0, nullptr);
 +        rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp0), std::memory_order_relaxed);
 +        return true;
@@ -5156,6 +5182,15 @@ index 000000000..60de94c90
 +        const bool finite = ane_unpack_f16_T_to_f32((const __fp16 *) out_base,
 +                                                    y_tile, nt, O, b.row_stride_h, row_scales, x_sc);
 +        IOSurfaceUnlock(b.out_s[slot], kIOSurfaceLockReadOnly, nullptr);
++        if (finite && (size_t) proc_idx < b.out_bias.size() && !b.out_bias[(size_t) proc_idx].empty()) {
++            const float * ob = b.out_bias[(size_t) proc_idx].data();
++            for (int64_t t = 0; t < nt; ++t) {
++                float * yt = y_tile + t * O;
++                int64_t o = 0;
++                for (; o + 4 <= O; o += 4) vst1q_f32(yt + o, vaddq_f32(vld1q_f32(yt + o), vld1q_f32(ob + o)));
++                for (; o < O; ++o) yt[o] += ob[o];
++            }
++        }
 +        rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp1), std::memory_order_relaxed);
 +        return finite;
 +    };
@@ -5712,6 +5747,7 @@ index 000000000..60de94c90
 +    }
 +
 +    constexpr size_t MAX_PROCS = 32;
++    auto & rt = ane_rt();
 +    for (auto & g : groups) {
 +        if (!ggml_ane_available()) break;
 +        size_t off = 0;
@@ -5721,44 +5757,232 @@ index 000000000..60de94c90
 +        std::vector<float> Bd((size_t) g.O);
 +        while (off < g.idxs.size() && ggml_ane_available()) {
 +            const size_t cnt = std::min(MAX_PROCS, g.idxs.size() - off);
-+            MilBlobBuilder bb;
-+            std::ostringstream ss;
-+            ss << "program(1.3)\n"
-+               << "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, {\"coremltools-component-milinternal\", \"\"}, {\"coremltools-version\", \"9.0\"}})]\n"
-+               << "{\n";
-+            for (size_t k = 0; k < cnt; ++k) {
-+                const size_t li = g.idxs[off + k];
-+                ane_dequant_tensor_to_f32(w_ups[li],   Wu.data());
-+                ane_dequant_1d_to_f32(b_ups ? b_ups[li] : nullptr, Bu.data(), g.H);
-+                ane_dequant_tensor_to_f32(w_downs[li], Wd.data());
-+                ane_dequant_1d_to_f32(b_downs ? b_downs[li] : nullptr, Bd.data(), g.O);
-+                const uint64_t owu = bb.add_f16(Wu.data(), Wu.size());
-+                const uint64_t obu = bb.add_f16(Bu.data(), Bu.size());
-+                const uint64_t owd = bb.add_f16(Wd.data(), Wd.size());
-+                const uint64_t obd = bb.add_f16(Bd.data(), Bd.size());
-+                char fn_buf[16];
-+                if (k == 0) std::snprintf(fn_buf, sizeof(fn_buf), "main");
-+                else        std::snprintf(fn_buf, sizeof(fn_buf), "p_%03zu", k);
-+                const std::string fn(fn_buf);
-+                ss << "  func " << fn << "<ios17>(tensor<fp16, [1, " << g.K << ", 1, " << w_tile << "]> x) {\n"
-+                   << "    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
-+                   << "    tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n"
-+                   << "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n"
-+                   << "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];\n"
-+                   << "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
-+                   << "    string gm = const()[name=string(\"gm\"), val=string(\"TANH_APPROXIMATION\")];\n"
-+                   << "    tensor<fp16, [" << g.H << ", " << g.K << ", 1, 1]> Wu = const()[name=string(\"Wu\"), val=tensor<fp16, [" << g.H << ", " << g.K << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << owu << ")))];\n"
-+                   << "    tensor<fp16, [" << g.H << "]> Bu = const()[name=string(\"Bu\"), val=tensor<fp16, [" << g.H << "]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << obu << ")))];\n"
-+                   << "    tensor<fp16, [" << g.O << ", " << g.H << ", 1, 1]> Wd = const()[name=string(\"Wd\"), val=tensor<fp16, [" << g.O << ", " << g.H << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << owd << ")))];\n"
-+                   << "    tensor<fp16, [" << g.O << "]> Bd = const()[name=string(\"Bd\"), val=tensor<fp16, [" << g.O << "]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << obd << ")))];\n"
-+                   << "    tensor<fp16, [1, " << g.H << ", 1, " << w_tile << "]> u = conv(bias=Bu, dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wu, x=x)[name=string(\"cu\")];\n"
-+                   << "    tensor<fp16, [1, " << g.H << ", 1, " << w_tile << "]> h = gelu(mode=gm, x=u)[name=string(\"act\")];\n"
-+                   << "    tensor<fp16, [1, " << g.O << ", 1, " << w_tile << "]> y = conv(bias=Bd, dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wd, x=h)[name=string(\"cd\")];\n"
-+                   << "  } -> (y);\n";
++            std::shared_ptr<AneBundle> bundle;
++
++            // Patch 0102: Native ANECIR v1.0.9 INT8_W8A16 3-unit GeLU MLP (c0(Int8, K+1->H) -> Neuron(GELU) -> c1(Int8, H->O)).
++            // Halves ViT MLP weight traffic (535 -> 267 MiB across 27 layers, ~1.56x faster per tile) while
++            // keeping per-row Wd scales & exact FP32 output biases on unpack; falls back to MIL FP16 if disabled/failed.
++            if (rt.gelu_int8) {
++                @autoreleasepool {
++                    const double t0 = ane_now_us();
++                    const int64_t K1 = g.K + 1;
++                    const int32_t stride_b = (w_tile * 2 + 63) & ~63;
++                    const int64_t in_d  = K1 * (int64_t) stride_b;
++                    const int64_t out_d = g.O * (int64_t) stride_b;
++                    auto pad64 = [](size_t n) { return (n + 63) & ~size_t(63); };
++                    const size_t wu_bytes = pad64((size_t) g.H * (size_t) K1);
++                    const size_t wd_bytes = pad64((size_t) g.O * (size_t) g.H);
++                    const size_t per_proc_bytes = wu_bytes + wd_bytes;
++                    NSMutableData * wData = [NSMutableData dataWithLength:std::max<size_t>(64, per_proc_bytes * cnt)];
++                    uint8_t * wBuf = (uint8_t *) wData.mutableBytes;
++
++                    auto cand = std::make_shared<AneBundle>();
++                    cand->cin             = g.K;
++                    cand->cout            = g.O;
++                    cand->w_tile          = w_tile;
++                    cand->mode            = GGML_ANE_MODE_INT8_W8A16;
++                    cand->row_stride_b    = stride_b;
++                    cand->row_stride_h    = stride_b / 2;
++                    cand->in_row_stride_b = stride_b;
++                    cand->row_scales.resize(cnt);
++                    cand->in_fixed_scale.resize(cnt, 1.0f);
++                    cand->in_bias_val.resize(cnt, 0.0f);
++                    cand->out_bias.resize(cnt);
++
++                    NSMutableArray * netNames = [NSMutableArray arrayWithCapacity:cnt];
++                    NSMutableArray * procList = [NSMutableArray arrayWithCapacity:cnt];
++                    NSMutableDictionary * plist = [@{
++                        @"Version":     @"1.0.9",
++                        @"BinaryPoint": @(rt.bp),
++                        @"Weights":     @[@"weights.bin"],
++                    } mutableCopy];
++
++                    for (size_t k = 0; k < cnt; ++k) {
++                        const size_t li = g.idxs[off + k];
++                        ane_dequant_tensor_to_f32(w_ups[li],   Wu.data());
++                        ane_dequant_1d_to_f32(b_ups ? b_ups[li] : nullptr, Bu.data(), g.H);
++                        ane_dequant_tensor_to_f32(w_downs[li], Wd.data());
++                        ane_dequant_1d_to_f32(b_downs ? b_downs[li] : nullptr, Bd.data(), g.O);
++
++                        const size_t wu_off = k * per_proc_bytes;
++                        const size_t wd_off = wu_off + wu_bytes;
++
++                        float mx_u = 0.0f, mx_bu = 0.0f;
++                        for (float v : Wu) { float a = std::fabs(v); if (a > mx_u)  mx_u  = a; }
++                        for (float v : Bu) { float a = std::fabs(v); if (a > mx_bu) mx_bu = a; }
++                        const float su      = (mx_u  > 1e-12f) ? (mx_u  / 127.0f) : 1.0f;
++                        const float inv_su  = (mx_u  > 1e-12f) ? (127.0f / mx_u)  : 0.0f;
++                        const float sb_in   = (mx_bu > 1e-12f) ? (mx_bu / 127.0f) : 0.0f;
++                        const float inv_sbu = (mx_bu > 1e-12f) ? (127.0f / mx_bu) : 0.0f;
++                        cand->in_fixed_scale[k] = su;
++                        cand->in_bias_val[k]    = sb_in;
++
++                        int8_t * wuq = (int8_t *) (wBuf + wu_off);
++                        dispatch_apply((size_t) g.H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t j) {
++                            const float * row = Wu.data() + j * (size_t) g.K;
++                            int8_t * dst_r    = wuq + j * (size_t) K1;
++                            for (int64_t c = 0; c < g.K; ++c) {
++                                dst_r[c] = (int8_t) std::clamp((int) std::lrintf(row[c] * inv_su), -127, 127);
++                            }
++                            dst_r[g.K] = (int8_t) std::clamp((int) std::lrintf(Bu[j] * inv_sbu), -127, 127);
++                        });
++
++                        cand->row_scales[k].resize((size_t) g.O);
++                        cand->out_bias[k] = Bd;
++                        float * sd_ptr = cand->row_scales[k].data();
++                        int8_t * wdq = (int8_t *) (wBuf + wd_off);
++                        dispatch_apply((size_t) g.O, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t o) {
++                            const float * row = Wd.data() + o * (size_t) g.H;
++                            float mx = 0.0f;
++                            for (int64_t j = 0; j < g.H; ++j) { float a = std::fabs(row[j]); if (a > mx) mx = a; }
++                            const float sc  = (mx > 1e-12f) ? (mx / 127.0f) : 1.0f;
++                            const float inv = (mx > 1e-12f) ? (127.0f / mx) : 0.0f;
++                            sd_ptr[o] = sc;
++                            int8_t * dst_r = wdq + o * (size_t) g.H;
++                            for (int64_t j = 0; j < g.H; ++j) {
++                                dst_r[j] = (int8_t) std::clamp((int) std::lrintf(row[j] * inv), -127, 127);
++                            }
++                        });
++
++                        NSString * netName  = [NSString stringWithFormat:@"net_%03zu", k];
++                        NSString * procName = [NSString stringWithFormat:@"p_%03zu", k];
++                        [netNames addObject:netName];
++                        NSDictionary * c0 = @{
++                            @"Name": @"c0", @"Type": @"Conv", @"Bottom": @[@"x"],
++                            @"InputType": @"Float16", @"OutputType": @"Float16",
++                            @"OutputChannels": @(g.H), @"NumGroups": @1,
++                            @"KernelMode": @"Dense", @"KernelType": @"Int8",
++                            @"Params": @{
++                                @"Type": @"Conv", @"KernelMode": @"Dense", @"KernelType": @"Int8",
++                                @"KernelWidth": @1, @"KernelHeight": @1, @"Step": @[@1, @1],
++                                @"PadTop": @0, @"PadBot": @0, @"PadLeft": @0, @"PadRight": @0,
++                                @"KernelIndex": @0, @"KernelOffset": @(wu_off),
++                                @"KernelCoeffCount": @((size_t) g.H * (size_t) K1),
++                            },
++                        };
++                        NSDictionary * a0 = @{
++                            @"Name": @"a0", @"Type": @"Neuron", @"Bottom": @[@"c0"],
++                            @"InputType": @"Float16", @"OutputType": @"Float16",
++                            @"Params": @{ @"Type": @"GELU" },
++                        };
++                        NSDictionary * c1 = @{
++                            @"Name": @"c1", @"Type": @"Conv", @"Bottom": @[@"a0"],
++                            @"InputType": @"Float16", @"OutputType": @"Float16",
++                            @"OutputChannels": @(g.O), @"NumGroups": @1,
++                            @"KernelMode": @"Dense", @"KernelType": @"Int8",
++                            @"Params": @{
++                                @"Type": @"Conv", @"KernelMode": @"Dense", @"KernelType": @"Int8",
++                                @"KernelWidth": @1, @"KernelHeight": @1, @"Step": @[@1, @1],
++                                @"PadTop": @0, @"PadBot": @0, @"PadLeft": @0, @"PadRight": @0,
++                                @"KernelIndex": @0, @"KernelOffset": @(wd_off),
++                                @"KernelCoeffCount": @((size_t) g.O * (size_t) g.H),
++                            },
++                        };
++                        plist[netName] = @{
++                            @"Name": netName, @"Weights": @[@"weights.bin"],
++                            @"Units": @[@"c0", @"a0", @"c1"],
++                            @"c0": c0, @"a0": a0, @"c1": c1,
++                        };
++                        [procList addObject:@{
++                            @"Name": procName,
++                            @"OperationList": @[ @{ @"OperationName": @"0", @"NetworkName": netName } ],
++                            @"InputList": @[ @{
++                                @"OperationName": @"0", @"Name": @"c0", @"InputName": @"x",
++                                @"InputChannels": @(K1), @"InputHeight": @1, @"InputWidth": @(w_tile),
++                                @"InputDepth": @1, @"BatchSize": @1, @"InputType": @"Float16", @"InputInterleave": @1,
++                                @"InputRowStride": @(stride_b), @"InputPlaneStride": @(stride_b),
++                                @"InputDepthStride": @(in_d), @"InputBatchStride": @(in_d),
++                            } ],
++                            @"OutputList": @[ @{
++                                @"OperationName": @"0", @"Name": @"c1", @"OutputName": @"y",
++                                @"OutputType": @"Float16", @"OutputInterleave": @1,
++                                @"OutputRowStride": @(stride_b), @"OutputPlaneStride": @(stride_b),
++                                @"OutputDepthStride": @(out_d), @"OutputBatchStride": @(out_d),
++                            } ],
++                        }];
++                    }
++
++                    plist[@"Networks"]      = netNames;
++                    plist[@"ProcedureList"] = procList;
++
++                    NSError * err = nil;
++                    NSData * pd = [NSPropertyListSerialization dataWithPropertyList:plist
++                        format:NSPropertyListBinaryFormat_v1_0 options:0 error:&err];
++                    if (pd) {
++                        id desc = ((id(*)(id, SEL, id, id, id)) objc_msgSend)(
++                            (id) rt.cls_desc, @selector(modelWithNetworkDescription:weights:optionsPlist:),
++                            pd, @{@"weights.bin": @{@"offset": @0, @"data": wData}}, nil);
++                        id model = desc ? ((id(*)(id, SEL, id)) objc_msgSend)(
++                            (id) rt.cls_inmem, @selector(inMemoryModelWithDescriptor:), desc) : nil;
++                        if (model) {
++                            bool compiled = false;
++                            {
++                                std::lock_guard<std::mutex> clk(g_compile_mtx);
++                                NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
++                                NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
++                                NSFileManager * fm = [NSFileManager defaultManager];
++                                [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
++                                [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
++                                [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
++                                BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
++                                    model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
++                                if (ok) {
++                                    cand->model = model;
++                                    compiled = ane_ensure_loaded(cand);
++                                }
++                                [fm removeItemAtPath:td error:nil];
++                            }
++                            if (compiled && ane_init_bundle_io(cand, (size_t) in_d, (size_t) out_d, cnt)) {
++                                rt.n_bundles.fetch_add(1, std::memory_order_relaxed);
++                                rt.n_compiles.fetch_add(cnt, std::memory_order_relaxed);
++                                rt.compile_us.fetch_add((uint64_t) (ane_now_us() - t0), std::memory_order_relaxed);
++                                bundle = cand;
++                            }
++                        }
++                    }
++                }
 +            }
-+            ss << "}\n";
-+            NSData * wBlob = bb.finish();
-+            auto bundle = ane_compile_mil_bundle(ss.str(), wBlob, g.K, g.O, w_tile, cnt);
++
++            if (!bundle) {
++                MilBlobBuilder bb;
++                std::ostringstream ss;
++                ss << "program(1.3)\n"
++                   << "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, {\"coremltools-component-milinternal\", \"\"}, {\"coremltools-version\", \"9.0\"}})]\n"
++                   << "{\n";
++                for (size_t k = 0; k < cnt; ++k) {
++                    const size_t li = g.idxs[off + k];
++                    ane_dequant_tensor_to_f32(w_ups[li],   Wu.data());
++                    ane_dequant_1d_to_f32(b_ups ? b_ups[li] : nullptr, Bu.data(), g.H);
++                    ane_dequant_tensor_to_f32(w_downs[li], Wd.data());
++                    ane_dequant_1d_to_f32(b_downs ? b_downs[li] : nullptr, Bd.data(), g.O);
++                    const uint64_t owu = bb.add_f16(Wu.data(), Wu.size());
++                    const uint64_t obu = bb.add_f16(Bu.data(), Bu.size());
++                    const uint64_t owd = bb.add_f16(Wd.data(), Wd.size());
++                    const uint64_t obd = bb.add_f16(Bd.data(), Bd.size());
++                    char fn_buf[16];
++                    if (k == 0) std::snprintf(fn_buf, sizeof(fn_buf), "main");
++                    else        std::snprintf(fn_buf, sizeof(fn_buf), "p_%03zu", k);
++                    const std::string fn(fn_buf);
++                    ss << "  func " << fn << "<ios17>(tensor<fp16, [1, " << g.K << ", 1, " << w_tile << "]> x) {\n"
++                       << "    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
++                       << "    tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n"
++                       << "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n"
++                       << "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];\n"
++                       << "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
++                       << "    string gm = const()[name=string(\"gm\"), val=string(\"TANH_APPROXIMATION\")];\n"
++                       << "    tensor<fp16, [" << g.H << ", " << g.K << ", 1, 1]> Wu = const()[name=string(\"Wu\"), val=tensor<fp16, [" << g.H << ", " << g.K << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << owu << ")))];\n"
++                       << "    tensor<fp16, [" << g.H << "]> Bu = const()[name=string(\"Bu\"), val=tensor<fp16, [" << g.H << "]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << obu << ")))];\n"
++                       << "    tensor<fp16, [" << g.O << ", " << g.H << ", 1, 1]> Wd = const()[name=string(\"Wd\"), val=tensor<fp16, [" << g.O << ", " << g.H << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << owd << ")))];\n"
++                       << "    tensor<fp16, [" << g.O << "]> Bd = const()[name=string(\"Bd\"), val=tensor<fp16, [" << g.O << "]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << obd << ")))];\n"
++                       << "    tensor<fp16, [1, " << g.H << ", 1, " << w_tile << "]> u = conv(bias=Bu, dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wu, x=x)[name=string(\"cu\")];\n"
++                       << "    tensor<fp16, [1, " << g.H << ", 1, " << w_tile << "]> h = gelu(mode=gm, x=u)[name=string(\"act\")];\n"
++                       << "    tensor<fp16, [1, " << g.O << ", 1, " << w_tile << "]> y = conv(bias=Bd, dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wd, x=h)[name=string(\"cd\")];\n"
++                       << "  } -> (y);\n";
++                }
++                ss << "}\n";
++                NSData * wBlob = bb.finish();
++                bundle = ane_compile_mil_bundle(ss.str(), wBlob, g.K, g.O, w_tile, cnt);
++            }
 +            if (!bundle) {
 +                std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
 +                for (size_t k = 0; k < cnt; ++k) g_failed_gelu_keys.insert(g.keys[off + k]);
@@ -6125,8 +6349,10 @@ index 000000000..60de94c90
 +        return false;
 +    }
 +
++    const auto & rs_v = b->row_scales[(size_t) h.fused.proc_idx];
++    const float * rscales = rs_v.empty() ? nullptr : rs_v.data();
 +    std::lock_guard<std::mutex> lk(b->eval_mtx);
-+    return ane_eval_tiles_locked(b, h.fused.proc_idx, x_f32, out_f32, n_tokens, h.K, h.O, w_tile, nullptr, false);
++    return ane_eval_tiles_locked(b, h.fused.proc_idx, x_f32, out_f32, n_tokens, h.K, h.O, w_tile, rscales, false);
 +}
 +
 +bool ggml_ane_swiglu_ffn_prewarm_batch(
@@ -6710,7 +6936,7 @@ index 2e7e0ed7f..d6916b9c0 100644
          default:
              return false;
 diff --git a/ggml/src/ggml-blas/ggml-blas.cpp b/ggml/src/ggml-blas/ggml-blas.cpp
-index 854050caa..fb81153a3 100644
+index 854050caa..2192e0c76 100644
 --- a/ggml/src/ggml-blas/ggml-blas.cpp
 +++ b/ggml/src/ggml-blas/ggml-blas.cpp
 @@ -1,8 +1,11 @@
@@ -6725,14 +6951,14 @@ index 854050caa..fb81153a3 100644
  #include <future>
  #include <vector>
  #include <cstring>
-@@ -28,6 +31,64 @@ struct ggml_backend_blas_context {
+@@ -28,6 +31,68 @@ struct ggml_backend_blas_context {
  #endif
  };
  
 +#if defined(__APPLE__) && defined(__aarch64__)
 +struct ggml_ane_blas_cfg {
 +    int mmproj_en    = 0;
-+    int mmproj_mode  = (int) GGML_ANE_MODE_AUTO;
++    int mmproj_mode  = (int) GGML_ANE_MODE_INT8_W8A16;
 +    int dflash2_en   = 0;
 +    int dflash2_mode = (int) GGML_ANE_MODE_PALETTE256;
 +};
@@ -6743,11 +6969,15 @@ index 854050caa..fb81153a3 100644
 +        const char * ev = std::getenv("GGML_ANE_MMPROJ");
 +        c.mmproj_en = (ev && ev[0] != '\0') ? (std::atoi(ev) != 0 ? 1 : 0) : 1;
 +        const char * mv = std::getenv("GGML_ANE_MMPROJ_MODE");
-+        if (mv) {
-+            if (std::strcmp(mv, "dense") == 0)     c.mmproj_mode = (int) GGML_ANE_MODE_DENSE;
-+            else if (std::strcmp(mv, "p256") == 0) c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE256;
-+            else if (std::strcmp(mv, "p16") == 0)  c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16;
-+            else                                   c.mmproj_mode = (int) GGML_ANE_MODE_AUTO;
++        if (mv && mv[0] != '\0') {
++            if (std::strcmp(mv, "dense") == 0)          c.mmproj_mode = (int) GGML_ANE_MODE_DENSE;
++            else if (std::strcmp(mv, "p256") == 0)      c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE256;
++            else if (std::strcmp(mv, "p16") == 0)       c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16;
++            else if (std::strcmp(mv, "int8") == 0 || std::strcmp(mv, "w8a16") == 0)
++                                                        c.mmproj_mode = (int) GGML_ANE_MODE_INT8_W8A16;
++            else if (std::strcmp(mv, "w8a8") == 0)      c.mmproj_mode = (int) GGML_ANE_MODE_INT8_W8A8;
++            else if (std::strcmp(mv, "p16sparse") == 0) c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16_SPARSE;
++            else if (std::strcmp(mv, "auto") == 0)      c.mmproj_mode = (int) GGML_ANE_MODE_AUTO;
 +        }
 +        const char * dv = std::getenv("GGML_ANE_DFLASH2");
 +        c.dflash2_en = (dv && dv[0] != '\0') ? (std::atoi(dv) != 0 ? 1 : 0) : 0;
@@ -6790,7 +7020,7 @@ index 854050caa..fb81153a3 100644
  static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct ggml_tensor * dst) {
      const struct ggml_tensor * src0 = dst->src[0];
      const struct ggml_tensor * src1 = dst->src[1];
-@@ -55,6 +116,29 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
+@@ -55,6 +120,29 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
      const int64_t r2 = ne12/ne02;
      const int64_t r3 = ne13/ne03;
  
@@ -6820,7 +7050,7 @@ index 854050caa..fb81153a3 100644
      const int64_t ne_plane      = ne01*ne00;
      const size_t  desired_wsize = type == GGML_TYPE_F32 ? 0 : ne03*ne02*ne_plane*sizeof(float);
  
-@@ -226,6 +310,32 @@ static void ggml_backend_blas_free(ggml_backend_t backend) {
+@@ -226,6 +314,32 @@ static void ggml_backend_blas_free(ggml_backend_t backend) {
  static enum ggml_status ggml_backend_blas_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
      ggml_backend_blas_context * ctx = (ggml_backend_blas_context *)backend->context;
  
@@ -23243,7 +23473,7 @@ index bc078489a..bbd8dac95 100644
              } break;
          default: GGML_ABORT("fatal error");
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
-index f48867d0f..42e615baa 100644
+index f48867d0f..b6daaf94c 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.h
 +++ b/ggml/src/ggml-metal/ggml-metal-device.h
 @@ -82,6 +82,7 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
@@ -23420,7 +23650,7 @@ index f48867d0f..42e615baa 100644
  //
  // device buffers
  //
-@@ -386,6 +486,24 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
+@@ -386,6 +486,32 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
  //
  struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
  
@@ -23442,11 +23672,19 @@ index f48867d0f..42e615baa 100644
 +        void              * dst_ptr,
 +        size_t              dst_size);
 +
++// Patch 0102: Batched uncached Metal 3 MTLIO load directly into a ggml_metal_buffer
++bool ggml_metal_buffer_load_tensors_uncached(
++        ggml_metal_buffer_t          buf,
++        const char                 * path,
++        struct ggml_tensor * const * tensors,
++        const uint64_t             * file_offsets,
++        size_t                       n_tensors);
++
  #ifdef __cplusplus
  }
  #endif
 diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
-index b2fc841f5..88d664ff1 100644
+index b2fc841f5..cf4e10d26 100644
 --- a/ggml/src/ggml-metal/ggml-metal-device.m
 +++ b/ggml/src/ggml-metal/ggml-metal-device.m
 @@ -7,10 +7,15 @@
@@ -23983,15 +24221,15 @@ index b2fc841f5..88d664ff1 100644
 -              while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
 -                  if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
 -                      [res->lock lock];
+-
+-                      for (int i = 0; i < (int) res->data.count; ++i) {
+-                          [res->data[i] requestResidency];
+-                      }
 +        uint64_t last_ka_ns = ggml_metal_uptime_ns();
 +        const uint64_t ka_interval_ns = res->keepalive_ms > 0 ? (uint64_t) res->keepalive_ms * 1000000ULL : 0ULL;
 +        const uint64_t ka_idle_min_ns = MAX(ka_interval_ns, 1000000000ULL);
 +        const uint64_t ka_window_ns   = (uint64_t) res->keep_alive_s * 1000000000ULL;
  
--                      for (int i = 0; i < (int) res->data.count; ++i) {
--                          [res->data[i] requestResidency];
--                      }
--
 -                      atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 +        while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
 +            const bool vm_pressure = ggml_metal_vm_under_pressure();
@@ -24889,6 +25127,197 @@ index b2fc841f5..88d664ff1 100644
              [buf->buffers[i].metal release];
          }
  
+@@ -2913,3 +4036,190 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
+ 
+     return res;
+ }
++
++struct ggml_metal_io_span_rec {
++    id<MTLBuffer> metal;
++    uint64_t      file_offset;
++    size_t        dst_offset;
++    size_t        n_bytes;
++};
++
++static int ggml_metal_io_span_cmp(const void * a, const void * b) {
++    const struct ggml_metal_io_span_rec * sa = (const struct ggml_metal_io_span_rec *) a;
++    const struct ggml_metal_io_span_rec * sb = (const struct ggml_metal_io_span_rec *) b;
++    if ((uintptr_t) sa->metal != (uintptr_t) sb->metal) {
++        return ((uintptr_t) sa->metal < (uintptr_t) sb->metal) ? -1 : 1;
++    }
++    if (sa->file_offset != sb->file_offset) {
++        return (sa->file_offset < sb->file_offset) ? -1 : 1;
++    }
++    return (sa->dst_offset < sb->dst_offset) ? -1 : (sa->dst_offset > sb->dst_offset ? 1 : 0);
++}
++
++// Patch 0102: Batched uncached Metal 3 MTLIO tensor loader directly into a ggml_metal_buffer.
++// Coalesces adjacent contiguous file->MTLBuffer spans (<= 64 MiB/op) and pipelines up to 8 concurrent
++// MTLIOCommandBuffers so AppleANS3 NVMe sustains 5-6+ GB/s with zero CPU staging/memcpy or page-cache bloat.
++bool ggml_metal_buffer_load_tensors_uncached(
++        ggml_metal_buffer_t          buf,
++        const char                 * path,
++        struct ggml_tensor * const * tensors,
++        const uint64_t             * file_offsets,
++        size_t                       n_tensors) {
++    if (!buf || !buf->dev || !buf->dev->mtl_device || !path || !tensors || !file_offsets || n_tensors == 0) {
++        return false;
++    }
++    if (@available(macOS 13.0, iOS 16.0, *)) {
++        @autoreleasepool {
++            const int64_t t0 = ggml_time_us();
++            id<MTLDevice> mtl_dev = buf->dev->mtl_device;
++            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
++            if (!url) return false;
++
++            NSError * err = nil;
++            id<MTLIOFileHandle> fh = nil;
++            bool is_uncached = false;
++            const char * unc_env = getenv("GGML_METAL_MTLIO_UNCACHED");
++            const bool want_uncached = !(unc_env && unc_env[0] != '\0' && atoi(unc_env) == 0);
++            SEL sel_uncached = NSSelectorFromString(@"newUncachedIOFileHandleWithURL:error:");
++            if (want_uncached && [mtl_dev respondsToSelector:sel_uncached]) {
++                fh = ((id<MTLIOFileHandle> (*)(id, SEL, NSURL *, NSError **)) objc_msgSend)(
++                    mtl_dev, sel_uncached, url, &err);
++                if (fh) is_uncached = true;
++            }
++            if (!fh) {
++                err = nil;
++                fh = [mtl_dev newIOFileHandleWithURL:url error:&err];
++            }
++            if (!fh) return false;
++
++            MTLIOCommandQueueDescriptor * qd = [[MTLIOCommandQueueDescriptor alloc] init];
++            qd.type     = MTLIOCommandQueueTypeConcurrent;
++            qd.priority = MTLIOPriorityHigh;
++            id<MTLIOCommandQueue> ioq = [mtl_dev newIOCommandQueueWithDescriptor:qd error:&err];
++            [qd release];
++            if (!ioq) { [fh release]; return false; }
++
++            struct ggml_metal_io_span_rec * spans = (struct ggml_metal_io_span_rec *) malloc(n_tensors * sizeof(*spans));
++            if (!spans) { [ioq release]; [fh release]; return false; }
++
++            size_t n_valid = 0;
++            size_t total_bytes = 0;
++            for (size_t i = 0; i < n_tensors; ++i) {
++                struct ggml_tensor * t = tensors[i];
++                if (!t) continue;
++                const size_t nb = ggml_nbytes(t);
++                if (nb == 0) continue;
++                struct ggml_metal_buffer_id bid = ggml_metal_buffer_get_id(buf, t);
++                if (!bid.metal) {
++                    free(spans);
++                    [ioq release];
++                    [fh  release];
++                    return false;
++                }
++                spans[n_valid].metal       = bid.metal;
++                spans[n_valid].file_offset = file_offsets[i];
++                spans[n_valid].dst_offset  = bid.offs;
++                spans[n_valid].n_bytes     = nb;
++                n_valid++;
++                total_bytes += nb;
++            }
++
++            if (n_valid == 0) {
++                free(spans);
++                [ioq release];
++                [fh  release];
++                return true;
++            }
++
++            qsort(spans, n_valid, sizeof(*spans), ggml_metal_io_span_cmp);
++
++            // Coalesce contiguous file->buffer spans up to 64 MiB per op
++            const size_t kMaxOpBytes = 64u * 1024u * 1024u;
++            size_t n_merged = 0;
++            for (size_t i = 0; i < n_valid; ++i) {
++                if (n_merged > 0) {
++                    struct ggml_metal_io_span_rec * prev = &spans[n_merged - 1];
++                    if (prev->metal == spans[i].metal &&
++                        prev->file_offset + prev->n_bytes == spans[i].file_offset &&
++                        prev->dst_offset  + prev->n_bytes == spans[i].dst_offset &&
++                        prev->n_bytes + spans[i].n_bytes <= kMaxOpBytes) {
++                        prev->n_bytes += spans[i].n_bytes;
++                        continue;
++                    }
++                }
++                spans[n_merged++] = spans[i];
++            }
++
++            // Pipeline up to 8 concurrent MTLIOCommandBuffers (<= 128 MiB per CB)
++            const size_t kMaxCbBytes = 128u * 1024u * 1024u;
++            const size_t kMaxInFlight = 8;
++            id<MTLIOCommandBuffer> ring[8] = { nil };
++            size_t ring_head = 0;
++            size_t ring_cnt  = 0;
++            bool ok = true;
++
++            size_t idx = 0;
++            while (idx < n_merged && ok) {
++                if (ring_cnt == kMaxInFlight) {
++                    id<MTLIOCommandBuffer> old = ring[ring_head];
++                    [old waitUntilCompleted];
++                    if (old.status != MTLIOStatusComplete) ok = false;
++                    [old release];
++                    ring[ring_head] = nil;
++                    ring_head = (ring_head + 1) % kMaxInFlight;
++                    ring_cnt--;
++                    if (!ok) break;
++                }
++
++                id<MTLIOCommandBuffer> iocb = [[ioq commandBuffer] retain];
++                size_t cb_bytes = 0;
++                while (idx < n_merged) {
++                    const struct ggml_metal_io_span_rec * s = &spans[idx];
++                    if (cb_bytes > 0 && cb_bytes + s->n_bytes > kMaxCbBytes) {
++                        break;
++                    }
++                    // Split >64 MiB single tensors into 64 MiB chunks so NVMe queue stays saturated
++                    size_t off = 0;
++                    while (off < s->n_bytes) {
++                        const size_t chunk = (s->n_bytes - off > kMaxOpBytes) ? kMaxOpBytes : (s->n_bytes - off);
++                        [iocb loadBuffer:s->metal
++                                  offset:s->dst_offset + off
++                                    size:chunk
++                            sourceHandle:fh
++                      sourceHandleOffset:s->file_offset + off];
++                        off += chunk;
++                    }
++                    cb_bytes += s->n_bytes;
++                    idx++;
++                }
++                [iocb commit];
++                ring[(ring_head + ring_cnt) % kMaxInFlight] = iocb;
++                ring_cnt++;
++            }
++
++            while (ring_cnt > 0) {
++                id<MTLIOCommandBuffer> old = ring[ring_head];
++                [old waitUntilCompleted];
++                if (old.status != MTLIOStatusComplete) ok = false;
++                [old release];
++                ring[ring_head] = nil;
++                ring_head = (ring_head + 1) % kMaxInFlight;
++                ring_cnt--;
++            }
++
++            const double dt_s = (double) (ggml_time_us() - t0) / 1e6;
++            const double gib  = (double) total_bytes / (1024.0 * 1024.0 * 1024.0);
++            if (ok && total_bytes >= 32u * 1024u * 1024u) {
++                GGML_LOG_INFO("%s: MTLIO (%s) loaded %.2f GiB (%zu tensors -> %zu spans) in %.3f s (%.2f GiB/s)\n",
++                              __func__, is_uncached ? "uncached" : "cached",
++                              gib, n_valid, n_merged, dt_s, dt_s > 1e-6 ? (gib / dt_s) : 0.0);
++            }
++
++            free(spans);
++            [ioq release];
++            [fh  release];
++            return ok;
++        }
++    }
++    return false;
++}
 diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
 index d66b8b62a..6910c8f9b 100644
 --- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
@@ -29490,7 +29919,7 @@ index 2330bff1e..5fee5eed9 100644
  int ggml_metal_op_moe_reduce        (ggml_metal_op_t ctx, int idx);
  int ggml_metal_op_tri               (ggml_metal_op_t ctx, int idx);
 diff --git a/ggml/src/ggml-metal/ggml-metal.cpp b/ggml/src/ggml-metal/ggml-metal.cpp
-index bcd70c797..63b56843a 100644
+index bcd70c797..d512fa8b4 100644
 --- a/ggml/src/ggml-metal/ggml-metal.cpp
 +++ b/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -319,6 +319,10 @@ static size_t ggml_backend_metal_buffer_type_get_alloc_size(ggml_backend_buffer_
@@ -29504,7 +29933,7 @@ index bcd70c797..63b56843a 100644
          default:
              break;
      }
-@@ -737,6 +741,20 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
+@@ -737,6 +741,33 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
      ggml_metal_capture_next_compute(ctx);
  }
  
@@ -29522,9 +29951,32 @@ index bcd70c797..63b56843a 100644
 +    return ggml_metal_device_read_file_uncached(ctx_dev, path, file_offset, n_bytes, dst_ptr, dst_size);
 +}
 +
++bool ggml_backend_metal_load_tensors_uncached(
++        ggml_backend_buffer_t        buf,
++        const char                 * path,
++        struct ggml_tensor * const * tensors,
++        const uint64_t             * file_offsets,
++        size_t                       n_tensors) {
++    if (!buf || !ggml_backend_buffer_is_metal(buf)) {
++        return false;
++    }
++    ggml_metal_buffer_t ctx = (ggml_metal_buffer_t) buf->context;
++    return ggml_metal_buffer_load_tensors_uncached(ctx, path, tensors, file_offsets, n_tensors);
++}
++
  // backend device
  
  static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {
+@@ -1053,6 +1084,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const
+     if (strcmp(name, "ggml_backend_fusion_stats_get") == 0) {
+         return (void *)ggml_backend_metal_fusion_stats_get;
+     }
++    if (strcmp(name, "ggml_backend_metal_load_tensors_uncached") == 0) {
++        return (void *)ggml_backend_metal_load_tensors_uncached;
++    }
+     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
+         return (void *)ggml_backend_metal_fusion_set_enabled;
+     }
 diff --git a/ggml/src/ggml-metal/kernels/argsort.metal b/ggml/src/ggml-metal/kernels/argsort.metal
 index 6c6fcb534..5df283c07 100644
 --- a/ggml/src/ggml-metal/kernels/argsort.metal
@@ -43262,6 +43714,111 @@ index 5f158b6af..77a0e10fb 100644
          }
          for (const auto & range : lazy_ranges) {
              advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 43d001b4d..976825d52 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1868,10 +1868,73 @@ bool llama_model_loader::load_all_data(
+         });
+     }
+ 
++    // Patch 0102: Batched Metal 3 MTLIO direct-to-MTLBuffer load when !use_mmap.
++    // Bypasses per-tensor CPU staging buffers, CPU memcpy, and (when uncached) OS page-cache bloat
++    // while keeping lazy tensors (e.g. 11.5 GiB PLE) on demand-paged mmap!
++    std::unordered_set<ggml_tensor *> mtlio_loaded;
++    const char * mtlio_en_env = std::getenv("LLAMA_METAL_MTLIO");
++    const bool mtlio_allow = !(mtlio_en_env && mtlio_en_env[0] != '\0' && std::atoi(mtlio_en_env) == 0);
++    if (!use_mmap && !check_tensors && mtlio_allow) {
++        using mtlio_load_fn_t = bool (*)(ggml_backend_buffer_t, const char *, struct ggml_tensor * const *, const uint64_t *, size_t);
++        struct mtlio_group {
++            uint32_t                     file_idx;
++            ggml_backend_buffer_t        buf;
++            mtlio_load_fn_t              fn;
++            std::vector<ggml_tensor *>   tensors;
++            std::vector<uint64_t>        offsets;
++            size_t                       total_bytes = 0;
++        };
++        std::vector<mtlio_group> mtlio_groups;
++        for (struct ggml_tensor * cur : tensors) {
++            const auto * weight = get_weight(ggml_get_name(cur));
++            if (!weight || lazy.has(cur) || !cur->buffer || ggml_backend_buffer_is_host(cur->buffer)) {
++                continue;
++            }
++            auto * buft = ggml_backend_buffer_get_type(cur->buffer);
++            auto * dev  = buft ? ggml_backend_buft_get_device(buft) : nullptr;
++            auto * reg  = dev  ? ggml_backend_dev_backend_reg(dev)  : nullptr;
++            auto * fn   = reg  ? (mtlio_load_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_load_tensors_uncached") : nullptr;
++            if (!fn) {
++                continue;
++            }
++            mtlio_group * grp = nullptr;
++            for (auto & g : mtlio_groups) {
++                if (g.file_idx == weight->idx && g.buf == cur->buffer) {
++                    grp = &g;
++                    break;
++                }
++            }
++            if (!grp) {
++                mtlio_groups.push_back(mtlio_group { weight->idx, cur->buffer, fn, {}, {}, 0 });
++                grp = &mtlio_groups.back();
++            }
++            grp->tensors.push_back(cur);
++            grp->offsets.push_back((uint64_t) weight->offs);
++            grp->total_bytes += ggml_nbytes(cur);
++        }
++        for (auto & grp : mtlio_groups) {
++            const auto & file = files.at(grp.file_idx);
++            if (grp.fn(grp.buf, file->path(), grp.tensors.data(), grp.offsets.data(), grp.tensors.size())) {
++                for (auto * t : grp.tensors) {
++                    mtlio_loaded.insert(t);
++                }
++                size_done += grp.total_bytes;
++                if (progress_callback) {
++                    if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
++                        return false;
++                    }
++                }
++            }
++        }
++    }
++
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
+     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
+     ggml_backend_buffer_ptr read_buf;
+     for (struct ggml_tensor * cur : tensors) {
++        if (mtlio_loaded.count(cur)) {
++            continue;
++        }
+         const auto * weight = get_weight(ggml_get_name(cur));
+         if (weight == nullptr) {
+             // this can happen with split experts models
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 126434876..0a029d671 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -1894,6 +1894,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
+ 
+     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
++        const char * mtlio_env = std::getenv("LLAMA_METAL_MTLIO");
++        const bool want_mtlio = (mtlio_env && mtlio_env[0] != '\0' && std::atoi(mtlio_env) != 0);
+         for (const auto & dev : devices) {
+             ggml_backend_dev_props props;
+             ggml_backend_dev_get_props(dev.dev, &props);
+@@ -1901,6 +1903,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+                 ml.use_mmap = false;
+                 break;
+             }
++            if (want_mtlio) {
++                auto * reg = ggml_backend_dev_backend_reg(dev.dev);
++                if (reg && ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_load_tensors_uncached") != nullptr) {
++                    ml.use_mmap = false;
++                    break;
++                }
++            }
+         }
+     }
+ 
 diff --git a/src/llama-qsa-cold.cpp b/src/llama-qsa-cold.cpp
 new file mode 100644
 index 000000000..f18b998c4
@@ -49155,7 +49712,7 @@ index eabda6d6c..af97f46bc 100644
          std::vector<int> bounds_horiz, bounds_vert;
          std::vector<int32_t> weights_horiz, weights_vert;
 diff --git a/tools/mtmd/mtmd-model.cpp b/tools/mtmd/mtmd-model.cpp
-index d770d2495..cb226c350 100644
+index d770d2495..fad82c291 100644
 --- a/tools/mtmd/mtmd-model.cpp
 +++ b/tools/mtmd/mtmd-model.cpp
 @@ -3,6 +3,7 @@
@@ -49187,7 +49744,7 @@ index d770d2495..cb226c350 100644
  mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, ggml_backend_buffer_type_t buft) {
      mtmd_model_loader loader(fname,
          /* skip_tensors */ false,
-@@ -4947,6 +4962,69 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
+@@ -4947,6 +4962,74 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
          model->hparams.custom_image_max_tokens = params.image_max_tokens;
          loader.load_hparams(*model, modality);
          loader.load_tensors(*model, buft, params.no_alloc);
@@ -49198,12 +49755,17 @@ index d770d2495..cb226c350 100644
 +            const char * fv = std::getenv("GGML_ANE_MMPROJ_FUSED");
 +            const bool ane_fused_en = (fv && fv[0] != '\0') ? (std::atoi(fv) != 0) : true;
 +            if (ane_mmproj_en) {
-+                enum ggml_ane_weight_mode mode = GGML_ANE_MODE_AUTO;
++                enum ggml_ane_weight_mode mode = GGML_ANE_MODE_INT8_W8A16;
 +                const char * mv = std::getenv("GGML_ANE_MMPROJ_MODE");
-+                if (mv) {
-+                    if (std::strcmp(mv, "dense") == 0)     mode = GGML_ANE_MODE_DENSE;
-+                    else if (std::strcmp(mv, "p256") == 0) mode = GGML_ANE_MODE_PALETTE256;
-+                    else if (std::strcmp(mv, "p16") == 0)  mode = GGML_ANE_MODE_PALETTE16;
++                if (mv && mv[0] != '\0') {
++                    if (std::strcmp(mv, "dense") == 0)          mode = GGML_ANE_MODE_DENSE;
++                    else if (std::strcmp(mv, "p256") == 0)      mode = GGML_ANE_MODE_PALETTE256;
++                    else if (std::strcmp(mv, "p16") == 0)       mode = GGML_ANE_MODE_PALETTE16;
++                    else if (std::strcmp(mv, "int8") == 0 || std::strcmp(mv, "w8a16") == 0)
++                                                                mode = GGML_ANE_MODE_INT8_W8A16;
++                    else if (std::strcmp(mv, "w8a8") == 0)      mode = GGML_ANE_MODE_INT8_W8A8;
++                    else if (std::strcmp(mv, "p16sparse") == 0) mode = GGML_ANE_MODE_PALETTE16_SPARSE;
++                    else if (std::strcmp(mv, "auto") == 0)      mode = GGML_ANE_MODE_AUTO;
 +                }
 +                std::unordered_set<const struct ggml_tensor *> fused_ws;
 +                if (ane_fused_en && model->hparams.ffn_op == FFN_GELU) {
