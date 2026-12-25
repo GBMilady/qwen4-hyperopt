@@ -1,0 +1,266 @@
+From 9fd6669d8be4e2f438e07324e933c5b000589d32 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:32:24 -0500
+Subject: [PATCH] Patch 0109b: Round-2 Audit Closure (ANE LRU TOCTOU, BNNS
+ Unregister Hook & DFlash2 Guards)
+
+Closes the sole open Round-2 P1 and all 6 residual opt-in P2 items from Carbon-chan (GO) + SubQ Savant Latest (CONDITIONAL-GO):
+- ggml-ane.mm: Re-check victim->hw_inflight > 0 under victim->eval_mtx before unload_locked() (re-inserting spared victims into g_loaded_bundles) to close LRU TOCTOU race; break AneAsyncState timeout retain cycle when the final late FrameDone callback observes cur_done >= expected.
+- ggml-metal-context.m: Unblock earlier GPU wait on prev_hw_sig_out if slot-0 wait times out; pass GGML_ANE_MODE_DENSE for DFlash2 MIL SwiGLU prewarm/eval.
+- ggml-backend-impl.h, ggml-backend.cpp, ggml-bnns-graph.cpp, ggml-blas.cpp: Move host-buffer-free hook registry to function-local static accessor + add ggml_backend_unregister_host_buffer_free_hook called from ~bg_lru_cache_t() and ~ggml_bnns_i8_cache() (safe under GGML_BACKEND_DL dlclose & static teardown); add ggml_ane_available/static-weight/contiguity/to_float guards to ggml_ane_blas_eligible_dflash2; fix K%4!=0 trailing NaN propagation in ggml_bnns_quant_f32_to_i8_neon.
+---
+ ggml/src/ggml-ane.mm                     | 28 ++++++++++++---
+ ggml/src/ggml-backend-impl.h             |  3 +-
+ ggml/src/ggml-backend.cpp                | 46 ++++++++++++++++++------
+ ggml/src/ggml-blas/ggml-blas.cpp         | 16 ++++++++-
+ ggml/src/ggml-blas/ggml-bnns-graph.cpp   |  4 +++
+ ggml/src/ggml-metal/ggml-metal-context.m |  6 ++--
+ 6 files changed, 83 insertions(+), 20 deletions(-)
+
+diff --git a/ggml/src/ggml-ane.mm b/ggml/src/ggml-ane.mm
+index 23c467acb..ff2d2b4b0 100644
+--- a/ggml/src/ggml-ane.mm
++++ b/ggml/src/ggml-ane.mm
+@@ -726,10 +726,20 @@ static bool ane_ensure_loaded(const std::shared_ptr<AneBundle> & bundle) {
+             for (auto & sp : live) g_loaded_bundles.push_back(sp);
+         }
+ 
++        std::vector<std::shared_ptr<AneBundle>> spared;
+         for (auto & victim : victims) {
+             std::lock_guard<std::mutex> elk(victim->eval_mtx);
++            // Re-check hw_inflight under victim->eval_mtx to close TOCTOU race after dropping g_loaded_mtx
++            if (victim->hw_inflight.load(std::memory_order_acquire) > 0) {
++                spared.push_back(victim);
++                continue;
++            }
+             victim->unload_locked();
+         }
++        if (!spared.empty()) {
++            std::lock_guard<std::mutex> lk(g_loaded_mtx);
++            for (auto & sp : spared) g_loaded_bundles.push_back(sp);
++        }
+     }
+ }
+ 
+@@ -1337,15 +1347,21 @@ static bool ane_eval_tiles_locked(
+         struct AneAsyncState {
+             std::shared_ptr<AneBundle> keep_bundle;
+             NSMutableArray           * keep_reqs = nil;
++            std::mutex                 reqs_mtx;
+             std::atomic<int>           done{0};
+             std::atomic<int>           err{0};
++            std::atomic<int>           expected{INT32_MAX};
+         };
+         auto st = std::make_shared<AneAsyncState>();
+         st->keep_bundle = bundle;
+         st->keep_reqs   = [NSMutableArray arrayWithCapacity:(NSUInteger) n_tiles];
+         void (^done_cb)(BOOL, NSError *) = ^(BOOL ok, NSError *) {
+             if (!ok) st->err.fetch_add(1, std::memory_order_relaxed);
+-            st->done.fetch_add(1, std::memory_order_release);
++            const int cur_done = st->done.fetch_add(1, std::memory_order_acq_rel) + 1;
++            if (cur_done >= st->expected.load(std::memory_order_acquire)) {
++                std::lock_guard<std::mutex> rlk(st->reqs_mtx);
++                [st->keep_reqs removeAllObjects];
++            }
+             st->keep_bundle->hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
+             auto & r = ane_rt();
+             if (r.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+@@ -1442,15 +1458,17 @@ static bool ane_eval_tiles_locked(
+         }
+ 
+         // Wait for H11ANEFrameReceiver::FrameDone callbacks; if any lag beyond 0.5s, latch load_broken
+-        // and leave st->keep_reqs + bundle->hw_inflight retained in done_cb until callbacks actually finish!
++        // and leave st->keep_reqs retained until the last late callback sees cur_done >= expected and breaks the cycle!
+         for (int sp = 0; sp < 100000 && st->done.load(std::memory_order_acquire) < submitted; ++sp) {
+             usleep(5);
+         }
+-        if (st->done.load(std::memory_order_acquire) < submitted) {
++        st->expected.store(submitted, std::memory_order_release);
++        if (st->done.load(std::memory_order_acquire) >= submitted) {
++            std::lock_guard<std::mutex> rlk(st->reqs_mtx);
++            [st->keep_reqs removeAllObjects];
++        } else {
+             all_ok = false;
+             rt.load_broken.store(true, std::memory_order_release);
+-        } else {
+-            [st->keep_reqs removeAllObjects];
+         }
+         if (st->err.load(std::memory_order_relaxed) != 0) all_ok = false;
+         return all_ok;
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index d77c70533..19e5d32d1 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -96,10 +96,11 @@ extern "C" {
+     // do not use directly, use ggml_backend_tensor_copy instead
+     GGML_API bool ggml_backend_buffer_copy_tensor(const struct ggml_tensor * src, struct ggml_tensor * dst);
+ 
+-    // Patch 0109: register a callback invoked whenever a host backend buffer is freed
++    // Patch 0109/0109b: register/unregister a callback invoked whenever a host backend buffer is freed
+     // (used by ggml-blas BNNS/BNNSGraph weight caches to invalidate freed address ranges without circular linking)
+     typedef void (*ggml_backend_host_buffer_free_cb_t)(const void * base, size_t size);
+     GGML_API void ggml_backend_register_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb);
++    GGML_API void ggml_backend_unregister_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb);
+ 
+     // multi-buffer
+     // buffer that contains a collection of buffers
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index a794461ed..e6208614c 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -255,18 +255,41 @@ const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
+     return ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
+ }
+ 
+-static std::mutex g_host_buf_free_hooks_mtx;
+-static ggml_backend_host_buffer_free_cb_t g_host_buf_free_hooks[8] = {};
+-static size_t g_n_host_buf_free_hooks = 0;
++struct ggml_host_buf_free_registry {
++    std::mutex mtx;
++    ggml_backend_host_buffer_free_cb_t hooks[8] = {};
++    size_t n_hooks = 0;
++};
++
++static ggml_host_buf_free_registry & ggml_host_buf_free_reg() {
++    // Function-local static guarantees registry outlives any registrant constructed after first call
++    static ggml_host_buf_free_registry reg;
++    return reg;
++}
+ 
+ void ggml_backend_register_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb) {
+     if (!cb) return;
+-    std::lock_guard<std::mutex> lk(g_host_buf_free_hooks_mtx);
+-    for (size_t i = 0; i < g_n_host_buf_free_hooks; ++i) {
+-        if (g_host_buf_free_hooks[i] == cb) return;
++    auto & reg = ggml_host_buf_free_reg();
++    std::lock_guard<std::mutex> lk(reg.mtx);
++    for (size_t i = 0; i < reg.n_hooks; ++i) {
++        if (reg.hooks[i] == cb) return;
+     }
+-    if (g_n_host_buf_free_hooks < 8) {
+-        g_host_buf_free_hooks[g_n_host_buf_free_hooks++] = cb;
++    if (reg.n_hooks < 8) {
++        reg.hooks[reg.n_hooks++] = cb;
++    }
++}
++
++void ggml_backend_unregister_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb) {
++    if (!cb) return;
++    auto & reg = ggml_host_buf_free_reg();
++    std::lock_guard<std::mutex> lk(reg.mtx);
++    for (size_t i = 0; i < reg.n_hooks; ++i) {
++        if (reg.hooks[i] == cb) {
++            reg.hooks[i] = reg.hooks[reg.n_hooks - 1];
++            reg.hooks[reg.n_hooks - 1] = nullptr;
++            reg.n_hooks--;
++            return;
++        }
+     }
+ }
+ 
+@@ -283,9 +306,10 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
+         ggml_backend_host_buffer_free_cb_t hooks[8];
+         size_t n_hooks = 0;
+         {
+-            std::lock_guard<std::mutex> lk(g_host_buf_free_hooks_mtx);
+-            n_hooks = g_n_host_buf_free_hooks;
+-            for (size_t i = 0; i < n_hooks; ++i) hooks[i] = g_host_buf_free_hooks[i];
++            auto & reg = ggml_host_buf_free_reg();
++            std::lock_guard<std::mutex> lk(reg.mtx);
++            n_hooks = reg.n_hooks;
++            for (size_t i = 0; i < n_hooks; ++i) hooks[i] = reg.hooks[i];
+         }
+         for (size_t i = 0; i < n_hooks; ++i) {
+             hooks[i](base, buffer->size);
+diff --git a/ggml/src/ggml-blas/ggml-blas.cpp b/ggml/src/ggml-blas/ggml-blas.cpp
+index 66a35eee0..75306d2f1 100644
+--- a/ggml/src/ggml-blas/ggml-blas.cpp
++++ b/ggml/src/ggml-blas/ggml-blas.cpp
+@@ -93,8 +93,17 @@ static bool ggml_ane_blas_eligible_mmproj(const struct ggml_tensor * node) {
+ 
+ static bool ggml_ane_blas_eligible_dflash2(const struct ggml_tensor * node) {
+     if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) return false;
++    if (!ggml_ane_available()) return false;
+     const auto * s0 = node->src[0];
+     const auto * s1 = node->src[1];
++    if (s0->op != GGML_OP_NONE || (s0->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) != 0 || s0->view_src != nullptr) {
++        return false;
++    }
++    if (s0->buffer && ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++        return false;
++    }
++    if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(s1)) return false;
++    if (s0->type != GGML_TYPE_F32 && ggml_get_type_traits(s0->type)->to_float == nullptr) return false;
+     return s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
+            s1->type == GGML_TYPE_F32 &&
+            s1->nb[1] == (size_t) s1->ne[0] * sizeof(float) &&
+@@ -166,7 +175,8 @@ static bool ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, floa
+         }
+         float amax = vmaxvq_f32(vmax);
+         for (; k < K; ++k) {
+-            amax = std::max(amax, std::fabs(x[k]));
++            const float ax = std::fabs(x[k]);
++            if (!(ax <= amax)) amax = ax; // propagates NaN (unlike std::max)
+         }
+         if (!std::isfinite(amax)) {
+             return false;
+@@ -270,6 +280,10 @@ struct ggml_bnns_i8_cache {
+         ggml_backend_register_host_buffer_free_hook(&ggml_bnns_i8_cache::on_host_buffer_free);
+     }
+ 
++    ~ggml_bnns_i8_cache() {
++        ggml_backend_unregister_host_buffer_free_hook(&ggml_bnns_i8_cache::on_host_buffer_free);
++    }
++
+     void unregister_range(const void * base, size_t size) {
+         if (!base || size == 0) return;
+         const uintptr_t lo = (uintptr_t) base;
+diff --git a/ggml/src/ggml-blas/ggml-bnns-graph.cpp b/ggml/src/ggml-blas/ggml-bnns-graph.cpp
+index c722ce8ad..2e747fcb7 100644
+--- a/ggml/src/ggml-blas/ggml-bnns-graph.cpp
++++ b/ggml/src/ggml-blas/ggml-bnns-graph.cpp
+@@ -432,6 +432,10 @@ struct bg_lru_cache_t {
+         ggml_backend_register_host_buffer_free_hook(&bg_lru_cache_t::on_host_buffer_free);
+     }
+ 
++    ~bg_lru_cache_t() {
++        ggml_backend_unregister_host_buffer_free_hook(&bg_lru_cache_t::on_host_buffer_free);
++    }
++
+     void unregister_range(const void * base, size_t size) {
+         if (!base || size == 0) return;
+         const uintptr_t lo = (uintptr_t) base;
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index d963b4c13..9183d621a 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -1197,6 +1197,8 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf,
+                 // Serialize slot-0 HW requests so two FWToFWSignal submissions never collide on in_s[0]/out_s[0]
+                 if (prev_hw_sig_out > 0 && !hw_failed) {
+                     if (!ggml_ane_shared_event_wait(ctx->ane_io_ev, prev_hw_sig_out, 5000)) {
++                        // Unblock earlier GPU wait on prev_hw_sig_out so the command queue never hangs
++                        ctx->ane_event.signaledValue = prev_hw_sig_out;
+                         hw_failed = true;
+                         g_ane_shexp_latched_off = true;
+                         __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
+@@ -1382,7 +1384,7 @@ static int ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf,
+                 n_ffn++;
+             }
+         }
+-        if (n_ffn > 0 && !ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_ffn, 32, df2_mode)) {
++        if (n_ffn > 0 && !ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_ffn, 32, GGML_ANE_MODE_DENSE)) {
+             free(skip);
+             free(exec_map);
+             return 0;
+@@ -1404,7 +1406,7 @@ static int ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf,
+             } else {
+                 ane_ok = ggml_ane_swiglu_ffn_f32(j->w0, j->w1, j->w2,
+                                                  (const float *) j->x->data, (float *) j->out->data,
+-                                                 j->x->ne[1], 32, df2_mode);
++                                                 j->x->ne[1], 32, GGML_ANE_MODE_DENSE);
+             }
+             if (!ane_ok) {
+                 GGML_LOG_WARN("[ggml-ane] DFlash2 ANE eval failed; latching GGML_ANE_DFLASH2 off (non-sticky)\n");
+-- 
+2.45.2
+

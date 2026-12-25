@@ -1,8 +1,8 @@
 From ae38361fe8e865b5d2ed92eccd68e7a18363de15 Mon Sep 17 00:00:00 2001
 From: GBMilady <145065159+GBMilady@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 15:16:49 -0500
-Subject: [PATCH 115/115] Patch 0109: 8-Agent Mob-Audit Hardening (BG QoS,
- Metal Lossless Tex, ANE SharedEvent, BNNSGraph/INT8 & MSR16)
+Subject: [PATCH] Patch 0109: 8-Agent Mob-Audit Hardening (BG QoS, Metal
+ Lossless Tex, ANE SharedEvent, BNNSGraph/INT8 & MSR16)
 
 Closes every verified P0 and P1 from the 8-agent multi-model read-only adversarial audit over Patches 0096-0108:
 
