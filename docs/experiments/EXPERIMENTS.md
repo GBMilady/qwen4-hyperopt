@@ -1366,3 +1366,26 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - Verified live on `H15` ANE (`256×1024×1024` FP16 dynamic-weight `MatMul`): cached `evaluateWithQoS:` hit **`p50 = 170.9 µs` (`3.14 TOPS`), `min = 134.4 µs` (`4.00 TOPS`), exact `C = 1.0000`** (`110/110` Ring-0 `ANE_ProgramSendCachedRequest_gated`, `0` errors).
      - Across 5 chaining variants (`A–E`), `_ANEChainingRequest validate = 1` and `prepareChainingWithModel: ok = 1` succeeded, while `beginRealTimeTask` returned `0` (private real-time ANE entitlement gate) and `enqueueSetsWithModel:` / `buffersReadyWithModel:` returned `0` on non-RT standard loads — confirming `Patch 0096`/`0099` cached `evaluateWithQoS:` + `IOSurfaceSharedEvent` remains the optimal stock-macOS ANE execution path.
   4. **Live Prod `:18440` (`p0107-5f0077449`):** Deployed cleanly with all `4` cached `.state` files (`2,970.9 MiB`) preserved in cold-armed state (`0 B` RAM/GPU until requested).
+
+---
+
+### E067 — Patch `0108` (`7cacd17e0`): Dynamic Accelerate `BNNSGraph` FP16 AMX Linear (`2.58 TFLOPS`) & Fused 4-Op SwiGLU FFN (`0 W` GPU, `0 W` ANE)
+- **Date:** 2026-12-25 (`Apple M3 Pro 36 GB`, `llama.cpp` `m3pro-hyperopt @ 7cacd17e0`, exported as `patches/0114-Patch-0108-Dynamic-BNNSGraph-FP16-AMX-Linear-and-Fused-SwiGLU.patch`)
+- **Status:** **KEEP & DEPLOYED (`p0108-7cacd17e0` live on `:18440`)**
+- **Verified Implementation (`4` files, `+730/-1` lines: `ggml/src/ggml-blas/ggml-bnns-graph.{h,cpp}`, `ggml-blas.cpp`, `CMakeLists.txt`):**
+  1. **Dynamic `dlsym` `BNNSGraph` Runtime (Zero Compile-Time SDK Gate, Zero CoreML/ANE/GPU):** Resolves `BNNSGraphCompileFromFile_v2`, `BNNSGraphContextMake`, `BNNSGraphContextExecute_v2`, `BNNSGraphGetArgumentPosition`, and `BNNSGraphContextGetWorkspaceSize_v2` directly from `libBNNS.dylib`, compiling raw `MIL 1.3` + `BLOBFILE v2` weights in `~3–7 ms` into a bounded thread-safe `shared_ptr` LRU cache (`32` graphs / `512 MiB` IR, per-entry `exec_mtx` preventing lock inversions, RAII `mkdtemp` cleanup verified `0` leaked temp dirs).
+  2. **Empirical `M == 1 || M >= 32` Crossover + Zero-Padded `256`-Row Tiling (`GGML_BLAS_BNNS_GRAPH=1`, FP16 default / `FP32=1` option):**
+     - **Integrated `libggml-blas.dylib` `BF16 2048×2048` (`0.00 W` GPU, `0.00 W` ANE, `cos = 0.999974–0.999984`):**
+       - **`M = 1`:** `0.185 ms` (`45.2 GFLOPS` `AMX_MATFP BF16`) → **`0.013 ms` (`647.7 GFLOPS`, `14.3×` faster!!)**
+       - **`M = 64`:** `0.338 ms` (`1,586.4 GFLOPS`) → **`0.298 ms` (`1,803.3 GFLOPS`, `+13.7%`)**
+       - **`M = 256`:** `1.182 ms` (`1,817.2 GFLOPS`) → **`0.832–0.856 ms` (`2,508.4–2,579.9 GFLOPS` = `2.58 TFLOPS`!!, `1.42×` faster!)**
+       - **`M = 300` (zero-recompile padded `256`-row tile):** `1st = 2.00 ms` (zero compile!), warm `1.636 ms` (`1,538.6 GFLOPS`, `cos = 0.999984`).
+     - *Honest Dip Guard:* `BNNSGraph` showed a narrow `M = 8` (`0.470–0.493 ms`, `136–143 GFLOPS`) dip, so linear dispatch strictly scopes to **`M == 1 || M >= 32`**, letting `M = 2..31` flow cleanly to `BNNS_INT8` (`0.087 ms` / `1,489 GOPS`) or `AMX_MATFP BF16` (`0.176 ms` / `763 GFLOPS`).
+  3. **Fused 4-Op Transformer SwiGLU FFN (`ggml_bnns_graph_swiglu_f32`, `D=1024 → H=2048 → D=1024`):**
+     - **`M = 1`:** **`0.021 ms` (`602.6–610.8 GFLOPS`)**, `maxErr = 4.30e-06` (`cos = 0.999824`).
+     - **`M = 64`:** **`0.574 ms` (`1,403.2 GFLOPS`)**, `maxErr = 6.81e-06` (`cos = 0.999930`).
+     - **`M = 256`:** **`1.894 ms` (`1,701.0 GFLOPS`)**, `maxErr = 6.81e-06` (`cos = 0.999928`).
+  4. **Verification & Hardware PMU Proof (`a9k-prof [SIMD]` + `test-backend-ops`):**
+     - `test-backend-ops -b BLAS -o MUL_MAT`: **100% PASS** across default (`GGML_BLAS_BNNS_GRAPH=0`), opt-in FP16 (`GGML_BLAS_BNNS_GRAPH=1`), and opt-in FP32 (`GGML_BLAS_BNNS_GRAPH_FP32=1`).
+     - Hardware PMU (`[SIMD]`): **exact `0` `AGXG15S` GPU & `0` `H11ANEIn` ANE calls** (`ANE = 0.00 W`), **`IPC = 2.610` overall (`4.06` peak on P-core `c9`)**, `MAP_LDST = 80.9% cyc`, `MAP_SIMD = 36.9% cyc`.
+     - Live prod `:18440` (`p0108-7cacd17e0`): deployed cleanly with all `4` cached `.state` files (`2,970.9 MiB`) preserved in cold-armed state (`0 B` RAM/GPU).
