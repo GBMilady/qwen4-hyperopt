@@ -1213,3 +1213,28 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 
 
 
+---
+
+### E059 — Experimental Branch `exp/apple9-multiengine` (`83130a7ba`): Apple9 Multi-Engine Harmony Matrix (`M2`, `M4`, `M5`, `M6`, `M7`) + Negative Contention Ledger (`M1`, `M8`)
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, isolated branch `GBMilady/llama.cpp@exp/apple9-multiengine`, `83130a7ba`; prod `p0102-2520db0ac` untouched)
+- **Status:** **EXPERIMENTAL (`patches/experimental/apple9-multiengine/0001..0007`)** — `M5`/`M6`/`M7` (and opt-in `M2` `F16`) ready for promotion; `M4` stays opt-in pending CB coalescing; `M1` & `M8` **REJECTED**.
+- **Full Architecture Report:** [`docs/architecture/apple9-multiengine-experimental.md`](../architecture/apple9-multiengine-experimental.md)
+- **Verified Receipts (100% Stock-macOS Unprivileged Userspace):**
+  1. **Exp Patch A (`M4` — `S=4` Per-Slot Mach-Port `MTLSharedEvent ↔ IOSurfaceSharedEvent` Ring + 3 `H11ANEIn` Safety Laws):**
+     - Enforced `AneBundle::allow_cache_map = false` on SwiGLU bundles (prevents `status=0xf:0x9` when reusing mapped models for `FWToFWSignal`), per-slot `hw_slot_sem[4]` (prevents `status=0xf:0x11` per-event wait collisions when queuing `k=0,4,8...` on the same slot), and a one-time cold `[cmd_buf waitUntilCompleted]` on `k==0 && hw_sig_in[0]==1` (prevents cold `mmap` page faults from tripping `H11ANEIn`'s ~3 s hardware watchdog).
+     - **Live `Qwen4-35B-A3B-Cyber-Q4_K_M` (`30.62 GiB`):** **`312 / 312` live hardware `MTLSharedEvent ↔ IOSurfaceSharedEvent` evals PASS** (`0` errors, `0` timeouts, `0.0 ms` CPU pack/unpack, single `cmd 0x2d` wake); warm prefill **`512.92 t/s` (`pp384`)**, **`459.43–475.10 t/s` (`pp256`)**, **`404.87–428.51 t/s` (`pp512`)**; **100% bit-exact 48-token greedy parity** vs `p0102` (`39/39` live HW-event layers).
+     - *Honest Bottleneck:* Per-layer 2-CB splitting raised `AGX` `submitCLChannel` `12,663 → 20,457` (`+61.5%`) and `kickFirmware` `185 → 574` (`3.1×`), hurting small-batch `pp256` under load; kept opt-in (`GGML_ANE_SHEXP=1 GGML_ANE_SHEXP_HW_EVENT=1`).
+  2. **Exp Patch B (`M5` — Same-Core `P-Everest` `AMX_MAC16` + `NEON SMMLA` 4:1 Shadow Co-Issue, `Q8_0`):**
+     - Runtime `hw.optional.arm.FEAT_I8MM` detection + `__attribute__((noinline, target("i8mm")))` (100% M1/M2/M3/M4 portable). Interleaves 1 full 32-col `vmmlaq_s32` tile across 4 `AMX_MAC16` tiles (`3,200 B` slab, `chunk=5`).
+     - **Parity & Speed (`0.00 W` GPU):** **`136/136` CPU `Q8_0` + `37/37` BLAS PASS**; `4096×4096` `Q8_0` `M=256`: **`1,250.8 → 1,399.2 GFLOPS` (`+11.9%` 6P)** & **`1,449.8 → 1,538.4 GFLOPS` (`+6.1%` 12C, `5.584 ms`)**; `M=32`: **`+6.8%` 6P (`1,139.1 GF/s`)**; hardware PMU aggregate **IPC `2.053 → 3.485` (`+69.8%`!)**, `MAP_SIMD` `6.83G → 11.91G`, total cycles `-7.3%`.
+  3. **Exp Patch C (`M6` — `AppleAVD` `<50%` RAM Wired-Memory Cliff Guard, `GGML_METAL_AVD_GUARD=1`):**
+     - Caps `max_working_set_size` & `ggml_metal_device_get_memory()` at `hw.memsize / 2` (`27,648 → 18,432 MiB` on 36 GB Macs) so Metal wired allocations stay under `AppleAVD::isSystemWiredLimitExceeded()`.
+     - Live `Qwen4-35B-A3B` (`-ngl 22 + AVD_GUARD=1 + MTLIO=1`): wired RAM dropped from `22.65 GiB` (`AVD-BLOCKED`) to **`4.16 / 18.0 GiB` (`+13.84 GiB` headroom, `Status=OK`)**.
+  4. **Exp Patch D (`M2` — Dual-Pipe `0xcf` MMA + `FP16` ALU Fused Prefill SwiGLU, `GGML_METAL_DUALPIPE_SWIGLU=1`):**
+     - Single `BM=64×BN=32` fused prefill dispatch (`F16`, `Q8_0`, `BF16`): **`F16 256×2048×2048` `+18.7%–21.8%` (`2.93 → 3.57–3.77 TFLOPS`, `cos = 1.000000`, `maxAbs = 0.000804`, `164/164` fused)**; `Q8_0` `3.86 TFLOPS` (`cos = 0.999984`, `-2.6%` vs `mul_mm`); `BF16` `3.46 TFLOPS` (`cos = 0.999997`). **100% bit-exact 48-token greedy parity** on real 30.62 GiB `Qwen4-35B-A3B` (`pp512 = 518.08 ± 48.14 t/s`, `pp256 = 502.27 ± 19.19 t/s`, while `exp` default hit `611.78 ± 5.41 t/s` `pp512` cleanly).
+  5. **Exp Patch E (`M7` — `MSR16` `'&RhA'` `Lossless_64RGBAHalf` Hardware Vision Pyramid, `MTMD_APPLE_HW_MSR16_LOSSLESS=1`):**
+     - Live `4K (3840×2160) → 384×384` 2-pass pyramid: **`62/62` `MSR16_user_transform_surface` HW passes** (`0` fallbacks), **`6.909 ms` (`144.7 FPS`)** vs `7.168 ms` (`139.5 FPS`) `32BGRA` at `0.07 W` GPU, retaining 16-bit FP16 intermediate precision.
+  6. **Negative / Contention Lessons Logged (DO NOT SHIP):**
+     - `M1` (`G15S` Dual-DM `CL ‖ TA+3D` Tile `0xcf`): `0.98×` throughput at `+1.15 W` (shares the same 18 GPU cores).
+     - `M8` (SSD-bound `M6` + `5P` `NEON SMMLA` burn): `+9.69 W` for `0.0%` throughput gain when NVMe-bound.
+     - CPU `BFMMLA`: cracks into `8` SIMD uops on Apple Silicon (`~5×` slower than `SMMLA`'s `2` uops) — stick to `SMMLA` (`i8mm`) / `AMX_MAC16`.
