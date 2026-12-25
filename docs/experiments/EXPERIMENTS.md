@@ -1301,3 +1301,19 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
 - **Prod Build Verification & Live `:18440` Receipts:**
   - `test-backend-ops` (`948/948` PASS): `BF16` **`414/414` CPU + `4/4` BLAS**, `Q4_0 (GGML_AMX_Q4_MATINT=1)` **`131/131` CPU + `3/3` BLAS**, `Q4_K` **`159/159` CPU**, `Q5_K` **`101/101` CPU**, `Q8_0` **`136/136` CPU**.
   - Live prod `:18440` (`p0104-3a997c4aa`, `4` cached `.state` files = `2,970.9 MiB` preserved): clean socket-activated cold wake, `100%` deterministic greedy code completion (`192/192` tok, `57.62 t/s` non-thinking `sha=2607bed242864d13`), and exact verbatim vision OCR (`ggml-gh-bot` + both bullet headings verbatim).
+
+---
+
+### E064 — Patch `0105` (`9df01a9d0`): `MSR16` Cached `IOSurface` Pool (`1.57–2.57×`), Default-ON Upscale `MSR_ASE_CORE` (`>= 32 px` UI Crops), `IosaColorManager` 3×128-Bin HW ROI Histogram & Direct `NV12`/`BGRA` Entry Point
+- **Date:** 2026-12-25 (`Apple M3 Pro 36 GB`, `llama.cpp` `m3pro-hyperopt @ 9df01a9d0`, exported as `patches/0111-Patch-0105-MSR16-Cached-Pool-Default-ASE-ROI-Hist-NV12.patch`, incorporating `FlashCUA-Apple9` field telemetry)
+- **Status:** **KEEP & DEPLOYED (`p0105-9df01a9d0` live on `:18440`)**
+- **Verified Upgrades (`tools/mtmd/mtmd-hw-apple.{h,mm}`, `269/269` Live Hardware `MSR16_user_transform_surface` Passes, `0` Fallbacks):**
+  1. **Default-ON Upscale `MSR_ASE_CORE` + Small UI Crop Floor (`>= 32 px`) + `&RhA` Per-Pass Guard:** Bypassed `min_pixels` (`256×256`) down to hardware `MinAseSource` (`32×32`) for upscale passes and fixed per-pass `pass_up` + fallback inside the `'&RhA'` lossless cascade (`MTMD_APPLE_HW_MSR16_LOSSLESS=1` + default-ON `ASE`: `269/269` passes, `0` fallbacks). Small UI crop **`200×180 → 400×360`: `0.322 ms` (`3,104.3 FPS`) with `0 LSB` undershoot / `0 LSB` overshoot**.
+  2. **Cached `128B`-Aligned `IOSurface` Pool (`bgra_pool[3]`, `ll_pool[2]` inside `Msr16Engine`):** Eliminated per-frame `IOSurfaceCreate`/`CFRelease` VM page-table churn:
+     - `1080p → 4K` (2× `ASE`): `7.071 ms` → **`4.511 ms` (`221.7 FPS`, `1.57×` faster)**, `0 LSB / 0 LSB`.
+     - `4K → 1024×576` (3.75× VLM downscale): `6.061 ms` → **`2.362 ms` (`423.4 FPS`, `2.57×` faster!)**, `0 LSB / 0 LSB`.
+     - `4K → 384×384` (2-pass cascade): `6.909 ms` → **`3.033 ms` (`329.7 FPS`, `2.28×` faster!)**.
+  3. **Direct Zero-Copy `IOSurfaceRef` + `IosaColorManager` 3×128-Bin HW ROI Histogram (`mtmd_apple_hw_resize_iosurface_to_rgb` + `mtmd_apple_hw_hist_l1_diff`):**
+     - *Hardware Coordinate Law Verified Live:* `IosaColorManager` ROI (`HistogramOffsetX/Y/Width/Height`) operates on **post-scaler output coordinates (`out_w × out_h`)** — clamping to `out_w × out_h` on `1920×1080 → 960×540` with a `200×32` ROI achieved **`1.222 ms` (`818.2 FPS`)**, exact `ROI sum = 6,400 == 200 × 32`, **`static L1 = 0`**, **`outside-ROI L1 = 0` (zero leakage)**, and **`8×12` cursor glyph `L1 = 978`** (detected cleanly at `l1 >= 6`).
+     - Direct `420v` (`NV12`) `enhance_nv12 = true` (`EnhanceEnable` + `NoiseEstimationEnable`, strictly YCbCr-gated so `BGRA` never hits `0xe00002c2`): **`2.108 ms` (`474.4 FPS`)** at `1080p`, enhancing `243,000 / 2,073,600` (`11.7%`) pixels.
+  4. **Live Prod `:18440` (`p0105-9df01a9d0`):** `4` cached `.state` files (`2,970.9 MiB`) preserved, clean cold wake, `63.10 t/s` greedy code decode, and live vision OCR verified.
