@@ -1,0 +1,569 @@
+From 75f2df800e72f4afd679a9b22a6d442fc0c3537b Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:00:49 -0500
+Subject: [PATCH] Patch 0098: H15 ANE 3-slot pipe, jpeg0+1 1/2 cap & 4-tile AMX
+ M=1 Vector Mode
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Three bare-silicon Apple9 microarchitectural upgrades (all stock macOS SIP-safe):
+
+1. H15 ANE 3-slot rolling IOSurfaceSharedEvent pipe (ggml-ane.mm):
+   - Expands AneBundle ring to 4 slots (GGML_ANE_PIPE_SLOTS=2..4, default 3 —
+     empirically optimal on M3 Pro H15 matching Probe 42's 2-3T queue sweet spot)
+     so >=2 requests remain in flight, eliminating H11ANEIn cmd 0x2d DVFS wakes.
+   - Live M3 Pro mmproj-BF16 (350 tok / 1920x1080, 1952/1952 async evals, 0 err,
+     bit-exact L2=42.083216): 2072.9 -> 1920.3 ms/img (-7.4% vs 2-slot, 2.26x vs sync).
+
+2. AppleJPEGHalV8 (jpeg0+1) 1/2 DCT subsample cap (mtmd-hw-apple.mm):
+   - Adds MTMD_APPLE_HW_JPEG_SUBSAMPLE=1 (default ON) applying
+     kCGImageSourceSubsampleFactor=@2 strictly capped at 2 on >=4MP JPEGs
+     (>=2560x1440), hitting hardware 1/2 DCT without triggering 1/4/1/8 CPU cliff.
+   - Live M3 Pro 4K JPEG (3840x2160): 26.80 -> 22.81 ms (+17.4% FPS, 4x fewer
+     pixels into downstream resize), while 720p stays untouched at 1/1.
+
+3. 4-tile (256-col) batched AMX_FMA16 Vector Mode for M=1 (ggml-amx-genlut.cpp):
+   - Adds op_fma16_vec (bit 63 = 1) + pre-splatted M=1 activation packing +
+     4-tile (256-col) Vector Mode worker covering all 6 quants (Q4_0/Q4_K/Q5_0/
+     Q5_K/Q2_K/TQ2_0) on existing RepackedSlab (0 extra weight RAM).
+   - Verified 64/64 CPU test-backend-ops PASS across all 6 quants; M=1 Q4_K
+     4096x4096 improves 1.68x over AMX Matrix Mode (47.55 -> 79.85 GFLOPS,
+     705.7 -> 420.2 us/run; GGML_AMX_GENLUT_MIN_M remains 8 by default).
+---
+ ggml/src/ggml-amx-genlut.cpp | 333 +++++++++++++++++++++++++++++++++++
+ ggml/src/ggml-ane.mm         |  37 ++--
+ tools/mtmd/mtmd-hw-apple.mm  |  33 +++-
+ 3 files changed, 381 insertions(+), 22 deletions(-)
+
+diff --git a/ggml/src/ggml-amx-genlut.cpp b/ggml/src/ggml-amx-genlut.cpp
+index 4e98b7f2f..c913ea2c4 100644
+--- a/ggml/src/ggml-amx-genlut.cpp
++++ b/ggml/src/ggml-amx-genlut.cpp
+@@ -35,6 +35,7 @@ namespace {
+ struct AmxCfg {
+     bool    enabled    = true;
+     bool    force_f32  = false;
++    bool    vec_m1     = true;
+     size_t  max_bytes  = 512ULL * 1024ULL * 1024ULL;
+     int64_t min_m      = 8;
+     int64_t blas_max_m = 1024;
+@@ -50,6 +51,9 @@ static const AmxCfg & get_cfg() {
+         if (const char * v = std::getenv("GGML_AMX_GENLUT_F32")) {
+             if (v[0] != '\0') c.force_f32 = (std::atoi(v) != 0);
+         }
++        if (const char * v = std::getenv("GGML_AMX_GENLUT_VEC_M1")) {
++            if (v[0] != '\0') c.vec_m1 = (std::atoi(v) != 0);
++        }
+         if (const char * v = std::getenv("GGML_AMX_GENLUT_CACHE_MB")) {
+             if (v[0] != '\0') {
+                 long mb = std::atol(v);
+@@ -165,6 +169,15 @@ static inline uint64_t op_fma16_mat(uint64_t y_off, uint64_t x_off, uint64_t z_r
+     if (skip_z) v |= (1ULL << 27);
+     return v;
+ }
++// Patch 0098: AMX_FMA16 Vector Mode (bit 63 = 1): Z[z_row][j] += Y[y_off][j] * X[x_off][j] (j=0..31)
++static inline uint64_t op_fma16_vec(uint64_t y_off, uint64_t x_off, uint64_t z_row, int skip_z) {
++    uint64_t v = (1ULL << 63);
++    v |= (y_off & 511ULL);
++    v |= (x_off & 511ULL) << 10;
++    v |= (z_row & 63ULL) << 20;
++    if (skip_z) v |= (1ULL << 27);
++    return v;
++}
+ static inline uint64_t op_fma32_mat(uint64_t y_off, uint64_t x_off, uint64_t z_row, int skip_z) {
+     uint64_t v = 0;
+     v |= (y_off & 511ULL);
+@@ -925,6 +938,53 @@ static bool pack_activations_range(
+         float    * sc = act.X_sc    + idx * 32;
+         float    * sm = act.X_sum   + idx * 32;
+ 
++        if (mc == 1) {
++            const float * xr = X + (size_t) m0 * (size_t) src1_stride + (size_t) kb * (size_t) ks;
++            float32x4_t vmax = vdupq_n_f32(0.0f);
++            float32x4_t vsum = vdupq_n_f32(0.0f);
++            for (int l = 0; l < ks; l += 4) {
++                float32x4_t v = vld1q_f32(xr + l);
++                vmax = vmaxq_f32(vmax, vabsq_f32(v));
++                vsum = vaddq_f32(vsum, v);
++            }
++            const float amax = vmaxvq_f32(vmax);
++            const float rsum = vaddvq_f32(vsum);
++            if (!std::isfinite(amax) || !std::isfinite(rsum)) {
++                return false;
++            }
++            sm[0] = rsum;
++            float scale, inv;
++            if (amax == 0.0f) {
++                scale = 0.0f;
++                inv   = 0.0f;
++            } else if (amax >= 0.0625f && amax <= 8.0f) {
++                scale = 1.0f;
++                inv   = 1.0f;
++            } else {
++                scale = amax * 0.125f;
++                inv   = 8.0f / amax;
++            }
++            sc[0] = scale;
++            const float32x4_t vinv = vdupq_n_f32(inv);
++            // Pre-splat all 32 lanes of each K-row ONCE so M=1 AMX_FMA16 Vector Mode
++            // loads Y0..Y3 directly with zero per-tile stack broadcast / store-forward stalls.
++            // Matrix Mode (mc==1) only reads lane 0 (Z[0..1]), so lanes 1..31 are harmless.
++            for (int l = 0; l < ks; l += 4) {
++                float32x4_t vx = vld1q_f32(xr + l);
++                float16x4_t h4 = vcvt_f16_f32(scale == 1.0f ? vx : vmulq_f32(vx, vinv));
++                uint16_t tmp[4];
++                vst1_u16(tmp, vreinterpret_u16_f16(h4));
++                for (int j = 0; j < 4; j++) {
++                    uint16x8_t sv = vdupq_n_u16(tmp[j]);
++                    uint16_t * dst = xt + (size_t) (l + j) * 32;
++                    vst1q_u16(dst +  0, sv);
++                    vst1q_u16(dst +  8, sv);
++                    vst1q_u16(dst + 16, sv);
++                    vst1q_u16(dst + 24, sv);
++                }
++            }
++            continue;
++        }
+         if (mc < 32) {
+             std::memset(xt, 0, (size_t) ks * 32 * sizeof(uint16_t));
+         }
+@@ -1348,12 +1408,285 @@ static void amx_genlut_f32_worker(
+     amx_clr();
+ }
+ 
++// ---------------------------------------------------------------------------
++// Worker A-M1: 4-Tile (256-Col) Batched AMX_FMA16 Vector Mode (bit 63 = 1) for M == 1
++// Shares Y0..Y3 loads across 4 independent 64-col tiles (4x fewer amx_ldy,
++// 8 independent Z-rows Z[0..7], zero stack broadcast stalls, exact same
++// RepackedSlab across all 6 quants with 0 extra weight RAM!).
++// ---------------------------------------------------------------------------
++static void amx_genlut_f16_m1_vec_worker(
++    const RepackedSlab & W,
++    const PackedAct    & act,
++    int nt_start, int nt_end,
++    float * Y
++) {
++    alignas(64) uint16_t lut_buf[32];
++    std::memset(lut_buf, 0, sizeof(lut_buf));
++    switch (W.type) {
++        case GGML_TYPE_Q4_0:
++            for (int i = 0; i < 16; i++) { __fp16 h = (__fp16) (float) (i - 8);  std::memcpy(&lut_buf[i], &h, 2); }
++            break;
++        case GGML_TYPE_Q4_K:
++            for (int i = 0; i < 16; i++) { __fp16 h = (__fp16) (float) i;        std::memcpy(&lut_buf[i], &h, 2); }
++            break;
++        case GGML_TYPE_Q5_0:
++            for (int i = 0; i < 32; i++) { __fp16 h = (__fp16) (float) (i - 16); std::memcpy(&lut_buf[i], &h, 2); }
++            break;
++        case GGML_TYPE_Q5_K:
++            for (int i = 0; i < 32; i++) { __fp16 h = (__fp16) (float) i;        std::memcpy(&lut_buf[i], &h, 2); }
++            break;
++        case GGML_TYPE_Q2_K:
++            for (int i = 0; i < 4;  i++) { __fp16 h = (__fp16) (float) i;        std::memcpy(&lut_buf[i], &h, 2); }
++            break;
++        case GGML_TYPE_TQ2_0:
++            for (int i = 0; i < 4;  i++) { __fp16 h = (__fp16) (float) (i - 1);  std::memcpy(&lut_buf[i], &h, 2); }
++            break;
++        default:
++            return;
++    }
++
++    const uint64_t gl4_lo[4] = {
++        op_genlut_x(12, 7, 0, 128 +  0), op_genlut_x(12, 7, 4, 128 + 32),
++        op_genlut_x(12, 7, 0, 128 + 64), op_genlut_x(12, 7, 4, 128 + 96),
++    };
++    const uint64_t gl4_hi[4] = {
++        op_genlut_x(12, 7, 1, 128 + 16), op_genlut_x(12, 7, 5, 128 + 48),
++        op_genlut_x(12, 7, 1, 128 + 80), op_genlut_x(12, 7, 5, 128 + 112),
++    };
++    uint64_t gl5_lo[8], gl5_hi[8], gl2_lo[8], gl2_hi[8];
++    for (int s = 0; s < 8; s++) {
++        gl5_lo[s] = op_genlut_x(14, 7, 0, 128 + (uint64_t) s * 40 +  0);
++        gl5_hi[s] = op_genlut_x(14, 7, 1, 128 + (uint64_t) s * 40 + 20);
++        const uint64_t dlo = (s & 1) ? 4 : 0;
++        const uint64_t dhi = (s & 1) ? 5 : 1;
++        gl2_lo[s] = op_genlut_x(8,  7, dlo, 128 + (uint64_t) s * 16 + 0);
++        gl2_hi[s] = op_genlut_x(8,  7, dhi, 128 + (uint64_t) s * 16 + 8);
++    }
++
++    const int    nb_k     = W.nb_k;
++    const int    ks       = W.k_sub;
++    const size_t sb_bytes = W.slab_bytes;
++    const size_t w_off    = W.w_bytes;
++    const size_t nt_bytes = (size_t) nb_k * sb_bytes;
++
++    alignas(64) float  acc[4][64];
++    alignas(64) __fp16 ztmp[2][4][64];
++
++    amx_set();
++    amx_ldy(op_ldst_xy(lut_buf, 7, 0));
++
++    for (int nt0 = nt_start; nt0 < nt_end; nt0 += 4) {
++        const int ng = (nt0 + 4 <= nt_end) ? 4 : (nt_end - nt0);
++        const uint8_t * w_base[4];
++        for (int t = 0; t < ng; t++) {
++            w_base[t] = W.data + (size_t) (nt0 + t) * nt_bytes;
++            std::memset(acc[t], 0, sizeof(acc[t]));
++        }
++
++        auto drain_prev = [&](int kb_prev) {
++            const float sc0 = act.X_sc[(size_t) kb_prev * 32];
++            const float sm0 = act.X_sum[(size_t) kb_prev * 32];
++            for (int t = 0; t < ng; t++) {
++                const uint8_t * slab_p = w_base[t] + (size_t) kb_prev * sb_bytes;
++                const __fp16  * dh     = (const __fp16 *) (slab_p + w_off);
++                const __fp16  * zp     = ztmp[kb_prev & 1][t];
++                float         * at     = acc[t];
++                if (W.has_min) {
++                    const __fp16 * mh = (const __fp16 *) (slab_p + w_off + 128);
++                    if (sc0 == 1.0f && std::fabs(sm0) <= 512.0f) {
++                        const float16x8_t vsmh = vdupq_n_f16((__fp16) sm0);
++                        for (int i = 0; i < 8; i++) {
++                            float16x8_t zh = vld1q_f16(zp + i * 8);
++                            float16x8_t dv = vld1q_f16(dh + i * 8);
++                            float16x8_t mv = vld1q_f16(mh + i * 8);
++                            float32x4_t a0 = vld1q_f32(at + i * 8);
++                            float32x4_t a1 = vld1q_f32(at + i * 8 + 4);
++                            a0 = vfmlalq_low_f16 (a0, zh,   dv);
++                            a1 = vfmlalq_high_f16(a1, zh,   dv);
++                            a0 = vfmlslq_low_f16 (a0, vsmh, mv);
++                            a1 = vfmlslq_high_f16(a1, vsmh, mv);
++                            vst1q_f32(at + i * 8,     a0);
++                            vst1q_f32(at + i * 8 + 4, a1);
++                        }
++                    } else {
++                        const float32x4_t vsc = vdupq_n_f32(sc0);
++                        const float32x4_t vsm = vdupq_n_f32(sm0);
++                        for (int i = 0; i < 8; i++) {
++                            float16x8_t zh = vld1q_f16(zp + i * 8);
++                            float16x8_t dv = vld1q_f16(dh + i * 8);
++                            float16x8_t mv = vld1q_f16(mh + i * 8);
++                            float32x4_t z0 = vmulq_f32(vcvt_f32_f16(vget_low_f16(zh)),  vsc);
++                            float32x4_t z1 = vmulq_f32(vcvt_f32_f16(vget_high_f16(zh)), vsc);
++                            float32x4_t a0 = vld1q_f32(at + i * 8);
++                            float32x4_t a1 = vld1q_f32(at + i * 8 + 4);
++                            a0 = vfmaq_f32(a0, z0,  vcvt_f32_f16(vget_low_f16(dv)));
++                            a1 = vfmaq_f32(a1, z1,  vcvt_f32_f16(vget_high_f16(dv)));
++                            a0 = vfmsq_f32(a0, vsm, vcvt_f32_f16(vget_low_f16(mv)));
++                            a1 = vfmsq_f32(a1, vsm, vcvt_f32_f16(vget_high_f16(mv)));
++                            vst1q_f32(at + i * 8,     a0);
++                            vst1q_f32(at + i * 8 + 4, a1);
++                        }
++                    }
++                } else {
++                    if (sc0 == 1.0f) {
++                        for (int i = 0; i < 8; i++) {
++                            float16x8_t zh = vld1q_f16(zp + i * 8);
++                            float16x8_t dv = vld1q_f16(dh + i * 8);
++                            float32x4_t a0 = vld1q_f32(at + i * 8);
++                            float32x4_t a1 = vld1q_f32(at + i * 8 + 4);
++                            a0 = vfmlalq_low_f16 (a0, zh, dv);
++                            a1 = vfmlalq_high_f16(a1, zh, dv);
++                            vst1q_f32(at + i * 8,     a0);
++                            vst1q_f32(at + i * 8 + 4, a1);
++                        }
++                    } else {
++                        const float32x4_t vsc = vdupq_n_f32(sc0);
++                        for (int i = 0; i < 8; i++) {
++                            float16x8_t zh = vld1q_f16(zp + i * 8);
++                            float16x8_t dv = vld1q_f16(dh + i * 8);
++                            float32x4_t z0 = vmulq_f32(vcvt_f32_f16(vget_low_f16(zh)),  vsc);
++                            float32x4_t z1 = vmulq_f32(vcvt_f32_f16(vget_high_f16(zh)), vsc);
++                            float32x4_t a0 = vld1q_f32(at + i * 8);
++                            float32x4_t a1 = vld1q_f32(at + i * 8 + 4);
++                            a0 = vfmaq_f32(a0, z0, vcvt_f32_f16(vget_low_f16(dv)));
++                            a1 = vfmaq_f32(a1, z1, vcvt_f32_f16(vget_high_f16(dv)));
++                            vst1q_f32(at + i * 8,     a0);
++                            vst1q_f32(at + i * 8 + 4, a1);
++                        }
++                    }
++                }
++            }
++        };
++
++        for (int kb = 0; kb < nb_k; kb++) {
++            const uint8_t  * wp[4];
++            for (int t = 0; t < ng; t++) {
++                wp[t] = w_base[t] + (size_t) kb * sb_bytes;
++                if (kb + 1 < nb_k) {
++                    __builtin_prefetch(wp[t] + sb_bytes, 0, 1);
++                }
++            }
++            const uint16_t * xp = act.X_T_f16 + (size_t) kb * (size_t) ks * 32;
++
++            if (W.mode == AMX_MODE_U4_F16) {
++                for (int kk = 0; kk < 32; kk += 4) {
++                    const int first = (kk == 0);
++                    amx_ldy(op_ldst_xy(xp,      0, 1));
++                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
++                    xp += 128;
++                    for (int t = 0; t < ng; t++) {
++                        amx_ldx(op_ldst_xy(wp[t], 2, 1)); wp[t] += 128;
++                        const uint64_t z0 = (uint64_t) (2 * t + 0);
++                        const uint64_t z1 = (uint64_t) (2 * t + 1);
++                        for (int s = 0; s < 4; s++) {
++                            const uint64_t xlo = (s & 1) ? 4 * 64 : 0;
++                            const uint64_t xhi = (s & 1) ? 5 * 64 : 64;
++                            amx_genlut(gl4_lo[s]);
++                            amx_genlut(gl4_hi[s]);
++                            amx_fma16(op_fma16_vec((uint64_t) s * 64, xlo, z0, first && s == 0));
++                            amx_fma16(op_fma16_vec((uint64_t) s * 64, xhi, z1, first && s == 0));
++                        }
++                    }
++                }
++            } else if (W.mode == AMX_MODE_U5_F16) {
++                for (int kk = 0; kk < 32; kk += 8) {
++                    const int first = (kk == 0);
++                    amx_ldy(op_ldst_xy(xp,      0, 1));
++                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
++                    xp += 128;
++                    for (int t = 0; t < ng; t++) {
++                        amx_ldx(op_ldst_xy(wp[t],       2, 1));
++                        amx_ldx(op_ldst_xy(wp[t] + 128, 4, 1));
++                        const uint64_t z0 = (uint64_t) (2 * t + 0);
++                        const uint64_t z1 = (uint64_t) (2 * t + 1);
++                        for (int s = 0; s < 4; s++) {
++                            amx_genlut(gl5_lo[s]);
++                            amx_genlut(gl5_hi[s]);
++                            amx_fma16(op_fma16_vec((uint64_t) s * 64, 0,  z0, first && s == 0));
++                            amx_fma16(op_fma16_vec((uint64_t) s * 64, 64, z1, first && s == 0));
++                        }
++                    }
++                    amx_ldy(op_ldst_xy(xp,      0, 1));
++                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
++                    xp += 128;
++                    for (int t = 0; t < ng; t++) {
++                        amx_ldx(op_ldst_xy(wp[t] + 128, 4, 1));
++                        amx_ldx(op_ldst_xy(wp[t] + 256, 6, 0));
++                        wp[t] += 320;
++                        const uint64_t z0 = (uint64_t) (2 * t + 0);
++                        const uint64_t z1 = (uint64_t) (2 * t + 1);
++                        for (int s = 4; s < 8; s++) {
++                            amx_genlut(gl5_lo[s]);
++                            amx_genlut(gl5_hi[s]);
++                            amx_fma16(op_fma16_vec((uint64_t) (s - 4) * 64, 0,  z0, 0));
++                            amx_fma16(op_fma16_vec((uint64_t) (s - 4) * 64, 64, z1, 0));
++                        }
++                    }
++                }
++            } else { // AMX_MODE_U2_F16
++                for (int kk = 0; kk < ks; kk += 8) {
++                    const int first = (kk == 0);
++                    amx_ldy(op_ldst_xy(xp,      0, 1));
++                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
++                    xp += 128;
++                    for (int t = 0; t < ng; t++) {
++                        amx_ldx(op_ldst_xy(wp[t], 2, 1));
++                        const uint64_t z0 = (uint64_t) (2 * t + 0);
++                        const uint64_t z1 = (uint64_t) (2 * t + 1);
++                        for (int s = 0; s < 4; s++) {
++                            const uint64_t xlo = (s & 1) ? 4 * 64 : 0;
++                            const uint64_t xhi = (s & 1) ? 5 * 64 : 64;
++                            amx_genlut(gl2_lo[s]);
++                            amx_genlut(gl2_hi[s]);
++                            amx_fma16(op_fma16_vec((uint64_t) s * 64, xlo, z0, first && s == 0));
++                            amx_fma16(op_fma16_vec((uint64_t) s * 64, xhi, z1, first && s == 0));
++                        }
++                    }
++                    amx_ldy(op_ldst_xy(xp,      0, 1));
++                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
++                    xp += 128;
++                    for (int t = 0; t < ng; t++) {
++                        amx_ldx(op_ldst_xy(wp[t], 2, 1)); wp[t] += 128;
++                        const uint64_t z0 = (uint64_t) (2 * t + 0);
++                        const uint64_t z1 = (uint64_t) (2 * t + 1);
++                        for (int s = 4; s < 8; s++) {
++                            const uint64_t xlo = (s & 1) ? 4 * 64 : 0;
++                            const uint64_t xhi = (s & 1) ? 5 * 64 : 64;
++                            amx_genlut(gl2_lo[s]);
++                            amx_genlut(gl2_hi[s]);
++                            amx_fma16(op_fma16_vec((uint64_t) (s - 4) * 64, xlo, z0, 0));
++                            amx_fma16(op_fma16_vec((uint64_t) (s - 4) * 64, xhi, z1, 0));
++                        }
++                    }
++                }
++            }
++
++            if (kb > 0) drain_prev(kb - 1);
++
++            for (int t = 0; t < ng; t++) {
++                amx_stz(op_ldst_z(ztmp[kb & 1][t] +  0, (uint64_t) (2 * t + 0)));
++                amx_stz(op_ldst_z(ztmp[kb & 1][t] + 32, (uint64_t) (2 * t + 1)));
++            }
++        }
++
++        if (nb_k > 0) drain_prev(nb_k - 1);
++        for (int t = 0; t < ng; t++) {
++            const int col0  = (nt0 + t) * 64;
++            const int ncols = (col0 + 64 <= W.N) ? 64 : (W.N - col0);
++            std::memcpy(Y + (size_t) col0, acc[t], (size_t) ncols * sizeof(float));
++        }
++    }
++    amx_clr();
++}
++
+ static inline void amx_genlut_worker_dispatch(
+     const RepackedSlab & W, const PackedAct & act,
+     int M, int nt0, int nt1, float * Y, int64_t ldY
+ ) {
+     if (W.mode == AMX_MODE_U4_F32) {
+         amx_genlut_f32_worker(W, act, M, nt0, nt1, Y, ldY);
++    } else if (M == 1 && get_cfg().vec_m1) {
++        amx_genlut_f16_m1_vec_worker(W, act, nt0, nt1, Y);
+     } else {
+         amx_genlut_f16_worker(W, act, M, nt0, nt1, Y, ldY);
+     }
+diff --git a/ggml/src/ggml-ane.mm b/ggml/src/ggml-ane.mm
+index c8b7e39d7..973f0d425 100644
+--- a/ggml/src/ggml-ane.mm
++++ b/ggml/src/ggml-ane.mm
+@@ -77,6 +77,7 @@ struct AneRuntime {
+     bool  stats           = false;
+     bool  cache_inference = true;
+     bool  async_pipe      = true;
++    int   pipe_slots      = 3;
+ 
+     std::atomic<bool>     load_broken{false};
+     std::atomic<uint64_t> use_clock{1};
+@@ -111,6 +112,7 @@ static void ane_init_once() {
+         rt.stats           = ane_env_int("GGML_ANE_STATS", 0) != 0;
+         rt.cache_inference = ane_env_int("GGML_ANE_CACHE_INFERENCE", 1) != 0;
+         rt.async_pipe      = ane_env_int("GGML_ANE_ASYNC_PIPE", 1) != 0;
++        rt.pipe_slots      = std::clamp(ane_env_int("GGML_ANE_PIPE_SLOTS", 3), 2, 4);
+ 
+         if (ane_env_int("GGML_ANE_DISABLE", 0) != 0) {
+             rt.available = false;
+@@ -391,10 +393,10 @@ static PackedWeightSlice ane_pack_weight_slice(
+ }
+ 
+ // Multi-procedure ANE model bundle: holds N >= 1 procedures sharing ONE loaded _ANEInMemoryModel slot
+-// and a 2-slot double-buffered IOSurface ring (slot 0 cached for H11ANEIn::ANE_ProgramSendCachedRequest_gated;
+-// slots 0..1 enable rolling IOSurfaceSharedEvent async pipelining overlapping CPU pack/unpack with H15 ANE!).
++// and a 4-slot rolling IOSurface ring (slot 0 cached for H11ANEIn::ANE_ProgramSendCachedRequest_gated on
++// single-proc sync; slots 0..3 keep >=2-3 requests in flight to eliminate H11ANEIn cmd 0x2d DVFS wakes!).
+ struct AneBundle {
+-    static constexpr int kPipeSlots = 2;
++    static constexpr int kPipeSlots = 4;
+ 
+     int64_t cin          = 0;
+     int64_t cout         = 0;
+@@ -405,10 +407,10 @@ struct AneBundle {
+ 
+     id                model = nil;
+     std::atomic<bool> loaded{false};
+-    IOSurfaceRef      in_s[kPipeSlots]  = { nullptr, nullptr };
+-    IOSurfaceRef      out_s[kPipeSlots] = { nullptr, nullptr };
+-    id                io_in[kPipeSlots]  = { nil, nil };
+-    id                io_out[kPipeSlots] = { nil, nil };
++    IOSurfaceRef      in_s[kPipeSlots]  = { nullptr, nullptr, nullptr, nullptr };
++    IOSurfaceRef      out_s[kPipeSlots] = { nullptr, nullptr, nullptr, nullptr };
++    id                io_in[kPipeSlots]  = { nil, nil, nil, nil };
++    id                io_out[kPipeSlots] = { nil, nil, nil, nil };
+ 
+     std::vector<id>                 reqs;            // per-procedure cached _ANERequest bound to slot 0
+     std::vector<uint8_t>            req_mapped;      // 1 if mapIOSurfacesWithRequest:cacheInference:YES active
+@@ -985,9 +987,16 @@ static bool ane_eval_tiles_locked(
+     auto & b = *bundle;
+     if (!b.in_s[0] || !b.out_s[0] || proc_idx < 0 || (size_t) proc_idx >= b.reqs.size()) return false;
+ 
++    const int active_slots = std::clamp(rt.pipe_slots, 2, AneBundle::kPipeSlots);
++    bool slots_ready = true;
++    for (int s = 0; s < active_slots; ++s) {
++        if (b.in_s[s] == nullptr || b.out_s[s] == nullptr || b.io_in[s] == nil || b.io_out[s] == nil) {
++            slots_ready = false;
++            break;
++        }
++    }
+     const int64_t n_tiles = (n_tokens + w_tile - 1) / w_tile;
+-    const bool can_pipe = (n_tiles >= 2) && rt.async_pipe &&
+-                          b.in_s[1] != nullptr && b.out_s[1] != nullptr &&
++    const bool can_pipe = (n_tiles >= 2) && rt.async_pipe && slots_ready &&
+                           b.shared_ev != nil && rt.cls_ane_evs != Nil && rt.cls_ane_sig != Nil &&
+                           rt.key_disable_fences != nil;
+ 
+@@ -1055,9 +1064,9 @@ static bool ane_eval_tiles_locked(
+         };
+ 
+         NSMutableArray * inflight = [NSMutableArray arrayWithCapacity:(NSUInteger) n_tiles];
+-        uint64_t slot_sig[AneBundle::kPipeSlots]   = { 0, 0 };
+-        int64_t  slot_tile[AneBundle::kPipeSlots]  = { -1, -1 };
+-        float    slot_scale[AneBundle::kPipeSlots] = { 1.0f, 1.0f };
++        uint64_t slot_sig[AneBundle::kPipeSlots]   = { 0, 0, 0, 0 };
++        int64_t  slot_tile[AneBundle::kPipeSlots]  = { -1, -1, -1, -1 };
++        float    slot_scale[AneBundle::kPipeSlots] = { 1.0f, 1.0f, 1.0f, 1.0f };
+         int      submitted = 0;
+         bool     all_ok    = true;
+ 
+@@ -1074,8 +1083,8 @@ static bool ane_eval_tiles_locked(
+         };
+ 
+         for (int64_t ti = 0; ti < n_tiles; ++ti) {
+-            const int slot = (int) (ti & 1);
+-            // If this slot holds tile (ti - 2), wait for its HW signal and unpack it before refilling
++            const int slot = (int) (ti % active_slots);
++            // Wait for tile (ti - active_slots) on this slot while keeping (active_slots - 1) tiles in flight!
+             if (!wait_and_unpack_slot(slot)) { all_ok = false; break; }
+ 
+             float x_sc = 1.0f;
+diff --git a/tools/mtmd/mtmd-hw-apple.mm b/tools/mtmd/mtmd-hw-apple.mm
+index 600c4ede6..e204c7ef1 100644
+--- a/tools/mtmd/mtmd-hw-apple.mm
++++ b/tools/mtmd/mtmd-hw-apple.mm
+@@ -35,10 +35,11 @@ typedef int32_t (*fn_iosa_transfer_t)(IOSurfaceAcceleratorRef, IOSurfaceRef, IOS
+                                       CFDictionaryRef, void *, void *, void *);
+ 
+ struct HwVisionCfg {
+-    bool decode_en   = true;
+-    bool resize_en   = true;
+-    int  min_pixels  = 256 * 256; // skip MSR16 setup overhead on tiny thumbnails
+-    bool log_stats   = false;
++    bool decode_en       = true;
++    bool resize_en       = true;
++    bool jpeg_subsample2 = true; // Patch 0098: AppleJPEGHalV8 (jpeg0+1) 1/2 DCT HW path on >=4MP JPEGs (strictly capped <=2!)
++    int  min_pixels      = 256 * 256; // skip MSR16 setup overhead on tiny thumbnails
++    bool log_stats       = false;
+ };
+ 
+ static const HwVisionCfg & get_cfg() {
+@@ -50,6 +51,9 @@ static const HwVisionCfg & get_cfg() {
+         if (const char * v = std::getenv("MTMD_APPLE_HW_RESIZE")) {
+             if (v[0] != '\0') c.resize_en = (std::atoi(v) != 0);
+         }
++        if (const char * v = std::getenv("MTMD_APPLE_HW_JPEG_SUBSAMPLE")) {
++            if (v[0] != '\0') c.jpeg_subsample2 = (std::atoi(v) != 0);
++        }
+         if (const char * v = std::getenv("MTMD_APPLE_HW_RESIZE_MIN_PX")) {
+             if (v[0] != '\0') {
+                 int px = std::atoi(v);
+@@ -257,10 +261,23 @@ bool mtmd_apple_hw_decode_rgb(
+             return true;
+         }
+ 
+-        NSDictionary * opts = @{
+-            (id) kCGImageSourceShouldCacheImmediately : @YES,
+-            (id) kCGImageSourceShouldCache            : @NO,
+-        };
++        // Patch 0098: Probe 36 + Ring-0 AppleJPEGHalV8 proof: hardware DCT subsampling fires ONLY on
++        // 1/1 and 1/2 (138 FPS @ 2.6 W CPU); 1/4 and 1/8 silently fall back to CPU software (3.6-4.6x watts).
++        // Enable strictly @2 (NEVER >2) on large >=4MP JPEGs (>=2560x1440) where downstream VLM resizes anyway.
++        const bool is_jpeg = (len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF);
++        const bool use_sub2 = is_jpeg && get_cfg().jpeg_subsample2 &&
++                              width >= 2560 && height >= 1440 &&
++                              (int64_t) width * (int64_t) height >= 4000000LL;
++        NSDictionary * opts = use_sub2
++            ? @{
++                (id) kCGImageSourceShouldCacheImmediately : @YES,
++                (id) kCGImageSourceShouldCache            : @NO,
++                (id) kCGImageSourceSubsampleFactor        : @2,
++              }
++            : @{
++                (id) kCGImageSourceShouldCacheImmediately : @YES,
++                (id) kCGImageSourceShouldCache            : @NO,
++              };
+         CGImageRef cg_img = CGImageSourceCreateImageAtIndex(isrc, 0, (__bridge CFDictionaryRef) opts);
+         CFRelease(isrc);
+         CFRelease(cf_data);
+-- 
+2.45.2
+

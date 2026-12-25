@@ -1122,6 +1122,25 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - Single unified binary (runtime `op->src[0]->type` dispatch, zero `#ifdef` splits, `Q4_K` untouched): vectorized `dequantize_q2_K<half4x4>` (`packed_uint4` + `0x64006400u` `half2` FMA), 2-byte-aligned `packed_ushort4` branchless `dequantize_q3_K<half4x4>` (safe for `sizeof(block_q3_K) == 110`), & runtime per-quant `Patch 0055` fused MoE `gate+up+SwiGLU`.
      - **Hardware Parity & Speed (`MTL0`, 0 Metal warnings):** `102/102` `MUL_MAT`, `63/63` `MUL_MAT_ID (Q2_K/Q3_K)`, `25/25` `GET_ROWS` PASS; **bit-exact `0.00e+00`** vs unfused Metal across all 6 fused SwiGLU shapes (`Q2_K`/`Q3_K`/`Q4_K` × `T=1` & `T=12 + skip=-1 + odd N=515`); `Q2_K T=1` fused SwiGLU `0.409 → 0.324 ms` (**`1.26×`**, and `1.28×` faster than `Q4_K` `0.414 ms`); `40L T=256 mul_mm_id` prefill **`Q2_K = 67.6 ms` (`-13.5%` faster than `Q4_K` `78.1 ms`)** & **`Q3_K = 77.4 ms`** (flipped from `+16.5%` slower to faster than `Q4_K`). Live prod `:18440` `p0097-4787c1b45`: `5.94 s` wake, `67.94 t/s` code `tg256` (exact `197/390` `50.5%` DFlash2 acc).
 
+---
+
+### E054 — Wave XII Part 1 (`Patch 0098`): `H15` ANE 3-Slot Async Pipe, `jpeg0+1` `1/2` DCT Subsample Cap & 4-Tile `AMX_FMA16` `M=1` Vector Mode
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `llama.cpp` `75f2df800`)
+- **Status:** **KEEP**
+- **Verified Receipts:**
+  1. **`H15` ANE 3-Slot Rolling Async Pipe (`ggml-ane.mm`, `GGML_ANE_PIPE_SLOTS=2..4`, default `3`):**
+     - Expanded `AneBundle` IOSurface ring to 4 slots and swept `SYNC` vs `2` vs `3` vs `4` slots on `mmproj-Qwen4-35B-A3B-BF16` (`1920×1080`, `350` output tokens, `-mmdev BLAS`, `1,952` ANE evals):
+       - `ASYNC_PIPE=0` (Sync): `4,331.78 ms/img` (`L2 = 42.080928`)
+       - `PIPE_SLOTS=2`: `2,072.90 ms/img` (`1,952/1,952` async evals @ `462.6 µs/eval`, `pack/unpack 452.6 ms`, `L2 = 42.083216`)
+       - **`PIPE_SLOTS=3` (default sweet spot):** **`1,920.31 ms/img`** (`1,952/1,952` async evals @ `456.6 µs/eval`, `pack/unpack 418.9 ms`, **`-7.4%` vs 2-slot, `2.26×` vs sync**, bit-exact `L2 = 42.083216`, `0` errors)
+       - `PIPE_SLOTS=4`: `2,090.62 ms/img` (`466.3 µs/eval`, slight L2/DART footprint regression on 6-tile layers — confirms `3` as optimal default).
+  2. **`AppleJPEGHalV8` (`jpeg0+1`) `1/2` DCT Subsample Cap (`mtmd-hw-apple.mm`, `MTMD_APPLE_HW_JPEG_SUBSAMPLE=1`):**
+     - Applies `kCGImageSourceSubsampleFactor: @2` strictly capped at `2` (never `4`/`8`, avoiding the silent software-fallback cliff) on `>= 4MP` (`>= 2560×1440`) JPEGs.
+     - Live M3 Pro 30-iter A/B (`mtmd_helper_bitmap_init_from_buf` incl. RGB pack + SHA-256): **4K JPEG (`3840×2160`) `26.80 → 22.81 ms` (`37.3 → 43.8 FPS`, `+17.4%`, `1920×1080` output = `4×` fewer downstream pixels)**, while `720p` (`1280×720`) stays untouched at `1/1`.
+  3. **4-Tile (`256`-Col) Batched `AMX_FMA16` Vector Mode (`bit 63 = 1`, `ggml-amx-genlut.cpp`, `GGML_AMX_GENLUT_VEC_M1=1`):**
+     - First prototype (single-tile stack-splat `load_y4` + 4× `Z`-row reduction) regressed `705 → 1,042 µs` due to Apple9 store-to-load forwarding stalls; redesigned to **pre-splat `M=1` activations once in `pack_activations` + batch 4 tiles (`256` cols) across `Z[0..7]` (`4×` fewer `amx_ldy`, `0` extra `amx_stz`, `0` extra weight RAM)** across all 6 quants (`Q4_0`/`Q4_K`/`Q5_0`/`Q5_K`/`Q2_K`/`TQ2_0`).
+     - **Verified:** `64/64` CPU `test-backend-ops` `n=1` PASS across all 6 quants; `Q4_K 4096×4096 M=1` improved **`1.68×` vs AMX Matrix Mode (`705.65 → 420.21 µs`, `47.55 → 79.85 GFLOPS`)**. *(Honest note: L2-resident multi-threaded CPU NEON `SDOT` still beats AMX at `M=1`, so `GGML_AMX_GENLUT_MIN_M` stays `8` by default.)*
+
 
 
 
