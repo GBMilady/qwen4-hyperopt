@@ -1,6 +1,6 @@
 # Long-Context & SGF (`arXiv:2612.17084`) vs. Hybrid GDN+QSA Empirical Gauntlet
 
-**Hardware:** Apple M3 Pro (18-core Apple9 Metal 3 GPU, 36 GB Unified Memory, 150 GB/s, macOS 14.6.1) + `/Volumes/External NVMe`  
+**Hardware:** Apple M3 Pro (18-core Apple9 Metal 3 GPU, 36 GB Unified Memory, 150 GB/s, macOS 14) + External NVMe SSD  
 **Target Model:** `Qwen4-35B-A3B-Cyber-Q4_K_M.gguf` (`qwen4exp`, 40 layers = **30 Gated DeltaNet recurrent** + **10 QSA block-pooled sparse attention**, `head_count_kv=2`, `head_dim=256`, partial IMRoPE `64/256`, `compress_ratio=4`, `indexer_top_k=2048`, native `context_length=1,048,576`, `10.73 GiB` lazy PLE)  
 **Engine:** Patched `llama.cpp` (`m3pro-hyperopt` @ `ccb3c2c`, `GGML_METAL_N_CB=1`, `GGML_METAL_BITPLANE_LMHEAD=1`, `GGML_METAL_SPIN_MS=20`)  
 **Standalone Harness:** [`scripts/bench_sgf_gauntlet.cpp`](../../scripts/bench_sgf_gauntlet.cpp) (zero modifications to `llama.cpp` core)
@@ -23,7 +23,7 @@ Triggered by an architectural audit of Curtis Siemens' *Semantic Gravity Fields*
    - *Key Architectural Discovery:* SGF's two tiers exhibit **non-additive synergy**: blurred lower-norm Pre-RoPE gist wells (`‖κ'‖₂ < ‖k‖₂`) hurt raw PPL slightly on their own (`E-LC2`), **yet act as a low-interference buffer zone that allows sharp full-norm rehydrated `[recalled pool]` keys to dominate QSA softmax attention cleanly (`0/8 → 8/8`)!**
 5. **`E-LC4` (100% Lossless Tiered Neural-Index QSA at `1,048,576` Tokens on a 36 GB Laptop):**
    - `Qwen4-35B-A3B`'s trained 128-dim 4-token-pooled neural indexer requires only **`640 MB` GPU RAM at 1M tokens** (`32×` smaller than the `20.00 GB` `F16` KV cache!), executing `LIGHTNING_INDEXER + TOP_K(512)` across all 10 layers in **`19.72 ms`** on M3 Pro Metal (`34.3 GB/s` — `4×` optimization headroom remaining!).
-   - Sparsely gathering the `512` selected 4-token blocks (`2,048` cells × 10 layers) from cold `/Volumes/External NVMe` (`F_NOCACHE`, 6 P-cores) takes **`5.44 ms`** at `0%` reuse (`40 MiB`), **`1.06 ms`** at realistic `85%` temporal reuse (`6 MiB`), and **`0.49 ms`** at `95%` reuse (`2 MiB`).
+   - Sparsely gathering the `512` selected 4-token blocks (`2,048` cells × 10 layers) from cold External NVMe (`F_NOCACHE`, 6 P-cores) takes **`5.44 ms`** at `0%` reuse (`40 MiB`), **`1.06 ms`** at realistic `85%` temporal reuse (`6 MiB`), and **`0.49 ms`** at `95%` reuse (`2 MiB`).
    - **Projected 1M-Token Lossless Decode on 36 GB M3 Pro:** `33.0 ms` (weights) + `19.7 ms` (1M neural indexer) + `1.1 ms` (85%-reuse NVMe cold KV gather) = **`~53.8 ms/tok` (`~18.6 t/s` AR; `~35–45 t/s` with `DFlash2`)** — **100% lossless, zero lexical heuristics, zero closed-source rules, works on zero-lexical-overlap semantic queries!**
 
 ---

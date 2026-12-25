@@ -89,7 +89,7 @@ Systematic single-die concurrency profiling established **5 winning harmony path
 - **Env Flags:** `MTMD_APPLE_HW_MSR16_LOSSLESS=1` (opt-in; default `0`)
 - **Architecture:** Allocates `CVPixelBuffer` intermediate pyramid surfaces with FourCC `'&RhA'` (`kCVPixelFormatType_Lossless_64RGBAHalf`, Apple Silicon hardware UCCompressed lossless FP16) for multi-pass cascaded `MSR16` downscales (`steps.size() >= 2`), falling back seamlessly to `32BGRA` if unavailable.
 - **Live Verification (`4K 3840×2160 → 384×384`, 2-pass `MSR16` pyramid):**
-  - Live driver trace confirmed **`62 / 62` `MSR16_user_transform_surface`** hardware passes (`31` iters × `2` passes, `0` fallbacks).
+  - Hardware telemetry confirmed **`62 / 62` `MSR16`** hardware passes (`31` iters × `2` passes, `0` fallbacks).
   - **`6.909 ms` (`144.7 FPS`)** vs `7.168 ms` (`139.5 FPS`) uncompressed `32BGRA` at **`0.07 W` GPU** (retaining 16-bit FP16 intermediate precision and cutting DCS fabric traffic under concurrent LLM GPU load).
 
 ---

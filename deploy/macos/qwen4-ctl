@@ -173,10 +173,21 @@ except Exception:
         local ppid
         ppid="$(cat "$RUN_DIR/proxy.pid")"
         kill -TERM "$ppid" 2>/dev/null || true
-        for _ in $(seq 1 50); do
+        # Allow up to 60s for qwen4-proxy to finish state-save + 45s llama-server drain
+        for _ in $(seq 1 600); do
             kill -0 "$ppid" 2>/dev/null || break
             sleep 0.1
         done
+    fi
+    if [[ -f "$RUN_DIR/server.pid" ]]; then
+        local spid
+        spid="$(cat "$RUN_DIR/server.pid" 2>/dev/null || true)"
+        if [[ -n "$spid" ]]; then
+            for _ in $(seq 1 150); do
+                kill -0 "$spid" 2>/dev/null || break
+                sleep 0.1
+            done
+        fi
     fi
     cmd_enable
     if [[ "${1:-}" == "--wake" ]]; then
@@ -235,7 +246,9 @@ cmd_deploy() {
     for b in llama-server llama-cli llama-export-lora llama-quantize; do
         [[ -x "$src_bin/$b" ]] && cp -p "$src_bin/$b" "$rel_dir/bin/"
     done
-    [[ -f "$src_bin/default.metallib" ]] && cp -p "$src_bin/default.metallib" "$rel_dir/bin/"
+    for ml in "$src_bin"/*.metallib; do
+        [[ -f "$ml" ]] && cp -p "$ml" "$rel_dir/bin/"
+    done
     cp -a "$src_bin"/lib*.dylib "$rel_dir/lib/"
     for b in "$rel_dir"/bin/*; do
         [[ "$b" == *.metallib ]] && continue
@@ -244,6 +257,11 @@ cmd_deploy() {
     for l in "$rel_dir"/lib/*.dylib; do
         fix_rpath "$l" "@loader_path"
     done
+    # Verify zero leaked build-tree RPATHs
+    if otool -l "$rel_dir/bin/llama-server" "$rel_dir"/lib/*.dylib 2>/dev/null | grep -E 'path /(Volumes|Users|tmp)/' >/dev/null; then
+        echo "ERROR: Leaked absolute LC_RPATH detected in $rel_dir" >&2
+        exit 1
+    fi
     python3 -c '
 import json, sys, time
 json.dump({"release": sys.argv[1], "source": sys.argv[2], "git_sha": sys.argv[3], "deployed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, open(sys.argv[4], "w"), indent=2)

@@ -2,7 +2,7 @@
 //
 // Reads live per-domain hardware power-gating residency counters from IOReport ("SoC Stats" /
 // "PMGR Counters") and resolves DEV<N> IDs dynamically via IODeviceTree:/arm-io/pmgr (zero sudo,
-// zero kext, works on stock macOS across Apple Silicon generations), alongside IOReport
+// unprivileged userspace, works on stock macOS across Apple Silicon generations), alongside IOReport
 // ("Energy Model") rail power.
 //
 // Note on counter polarity: PMGR DEV<N> counters accumulate off/power-gated residency ticks.
@@ -67,14 +67,21 @@ static std::map<int, std::string> load_pmgr_device_names() {
     if (devs && CFGetTypeID(devs) == CFDataGetTypeID()) {
         const uint8_t * ptr = CFDataGetBytePtr(devs);
         const size_t len = (size_t) CFDataGetLength(devs);
-        for (size_t off = 0; off + 48 <= len; off += 48) {
-            uint16_t dev_id = 0;
-            memcpy(&dev_id, ptr + off + 26, sizeof(dev_id));
-            char name_buf[17];
-            memcpy(name_buf, ptr + off + 32, 16);
-            name_buf[16] = '\0';
-            if (name_buf[0] != '\0') {
-                out[(int) dev_id] = std::string(name_buf);
+        if (len % 48 == 0) {
+            for (size_t off = 0; off + 48 <= len; off += 48) {
+                uint16_t dev_id = 0;
+                memcpy(&dev_id, ptr + off + 26, sizeof(dev_id));
+                char name_buf[17];
+                memcpy(name_buf, ptr + off + 32, 16);
+                name_buf[16] = '\0';
+                bool ascii_ok = (name_buf[0] != '\0');
+                for (size_t j = 0; ascii_ok && name_buf[j] != '\0'; ++j) {
+                    const unsigned char ch = (unsigned char) name_buf[j];
+                    if (ch < 0x20 || ch > 0x7E) ascii_ok = false;
+                }
+                if (ascii_ok) {
+                    out[(int) dev_id] = std::string(name_buf);
+                }
             }
         }
     }
@@ -107,6 +114,18 @@ struct IORepHandle {
     IOReportSubscriptionRef sub    = nullptr;
     CFMutableDictionaryRef  sub_ch = nullptr;
     CFDictionaryRef         s0     = nullptr;
+
+    IORepHandle() = default;
+    IORepHandle(const IORepHandle &) = delete;
+    IORepHandle & operator=(const IORepHandle &) = delete;
+    IORepHandle(IORepHandle && o) noexcept : sub(o.sub), sub_ch(o.sub_ch), s0(o.s0) {
+        o.sub = nullptr; o.sub_ch = nullptr; o.s0 = nullptr;
+    }
+    ~IORepHandle() {
+        if (s0)     CFRelease(s0);
+        if (sub_ch) CFRelease(sub_ch);
+        if (sub)    CFRelease(sub);
+    }
 };
 
 static void print_usage(const char * argv0) {
@@ -200,8 +219,14 @@ int main(int argc, char ** argv) {
                 return 127;
             }
             int status = 0;
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            if (WIFEXITED(status)) {
+            pid_t wr = -1;
+            do {
+                wr = waitpid(pid, &status, 0);
+            } while (wr < 0 && errno == EINTR);
+            if (wr < 0) {
+                fprintf(stderr, "error: waitpid failed: %s\n", strerror(errno));
+                child_rc = 1;
+            } else if (WIFEXITED(status)) {
                 child_rc = WEXITSTATUS(status);
             } else if (WIFSIGNALED(status)) {
                 child_rc = 128 + WTERMSIG(status);
@@ -222,36 +247,46 @@ int main(int argc, char ** argv) {
         int64_t max_off_ticks = 0;
         auto * raw_ptr = &raw_domains;
         auto * max_ptr = &max_off_ticks;
-        if (soc_h.s0) {
+        if (soc_h.s0 && soc_h.sub && soc_h.sub_ch) {
             CFDictionaryRef s1 = createSamples(soc_h.sub, soc_h.sub_ch, nullptr);
-            CFDictionaryRef delta = createDelta(soc_h.s0, s1, nullptr);
-            iterate(delta, ^int(CFDictionaryRef c) {
-                if (getFmt(c) != 1) return 0;
-                CFStringRef nm = chName(c);
-                if (!nm) return 0;
-                NSString * nsNm = (__bridge NSString *) nm;
-                if (![nsNm hasPrefix:@"DEV"]) return 0;
-                const char * cstr = [nsNm UTF8String];
-                int dev_id = atoi(cstr + 3);
-                int64_t ticks = simpleInt(c, 0);
-                if (ticks > *max_ptr) *max_ptr = ticks;
-                std::string dname = cstr;
-                auto it = pmgr_names.find(dev_id);
-                if (it != pmgr_names.end()) {
-                    dname = it->second;
-                }
-                raw_ptr->push_back({dev_id, std::string(cstr), dname, ticks});
-                return 0;
-            });
-            CFRelease(delta);
-            CFRelease(s1);
-            CFRelease(soc_h.s0);
-            CFRelease(soc_h.sub_ch);
-            CFRelease(soc_h.sub);
+            CFDictionaryRef delta = s1 ? createDelta(soc_h.s0, s1, nullptr) : nullptr;
+            if (delta) {
+                iterate(delta, ^int(CFDictionaryRef c) {
+                    if (getFmt(c) != 1) return 0;
+                    CFStringRef nm = chName(c);
+                    if (!nm) return 0;
+                    NSString * nsNm = (__bridge NSString *) nm;
+                    if (![nsNm hasPrefix:@"DEV"]) return 0;
+                    const char * cstr = [nsNm UTF8String];
+                    if (!cstr) return 0;
+                    int dev_id = atoi(cstr + 3);
+                    int64_t ticks = simpleInt(c, 0);
+                    if (ticks < 0) {
+                        // Unwrap 32-bit counter rollover for windows > 178.95s
+                        ticks += (int64_t) (1ULL << 32);
+                    }
+                    if (ticks > *max_ptr) *max_ptr = ticks;
+                    std::string dname = cstr;
+                    auto it = pmgr_names.find(dev_id);
+                    if (it != pmgr_names.end()) {
+                        dname = it->second;
+                    }
+                    raw_ptr->push_back({dev_id, std::string(cstr), dname, ticks});
+                    return 0;
+                });
+                CFRelease(delta);
+            }
+            if (s1) CFRelease(s1);
         }
 
         std::vector<DomainSample> domains;
-        const double denom = max_off_ticks > 0 ? (double) max_off_ticks : (24.0e6 * dt);
+        const double expected_ticks = 24.0e6 * dt;
+        // Fall back to 24 MHz wall-clock timebase if no domain was mostly off during the window
+        // (or if max_off_ticks looks implausibly skewed vs wall-clock ticks).
+        const double denom = (max_off_ticks > 0 && (double) max_off_ticks >= 0.5 * expected_ticks &&
+                              (double) max_off_ticks <= 2.0 * expected_ticks)
+            ? (double) max_off_ticks
+            : expected_ticks;
         for (const auto & r : raw_domains) {
             double off_frac = std::clamp((double) r.off_ticks / denom, 0.0, 1.0);
             double active_pct = 100.0 * (1.0 - off_frac);
@@ -262,31 +297,38 @@ int main(int argc, char ** argv) {
 
         std::map<std::string, double> watts;
         auto * watts_ptr = &watts;
-        if (eng_h.s0) {
+        if (eng_h.s0 && eng_h.sub && eng_h.sub_ch) {
             CFDictionaryRef s1 = createSamples(eng_h.sub, eng_h.sub_ch, nullptr);
-            CFDictionaryRef delta = createDelta(eng_h.s0, s1, nullptr);
-            iterate(delta, ^int(CFDictionaryRef c) {
-                if (getFmt(c) != 1) return 0;
-                CFStringRef nm = chName(c);
-                CFStringRef u  = chUnit(c);
-                if (!nm) return 0;
-                NSString * nsNm = (__bridge NSString *) nm;
-                if ([nsNm isEqualToString:@"CPU Energy"] || [nsNm isEqualToString:@"GPU Energy"] ||
-                    [nsNm isEqualToString:@"ANE"] || [nsNm isEqualToString:@"MSR"] ||
-                    [nsNm isEqualToString:@"DRAM"] || [nsNm isEqualToString:@"AVE"] ||
-                    [nsNm isEqualToString:@"ISP"]) {
-                    int64_t v = simpleInt(c, 0);
-                    double sc = (u && CFEqual(u, CFSTR("nJ"))) ? 1e-9 :
-                                (u && CFEqual(u, CFSTR("uJ"))) ? 1e-6 : 1e-3;
-                    (*watts_ptr)[[nsNm UTF8String]] = ((double) v * sc) / dt;
-                }
-                return 0;
-            });
-            CFRelease(delta);
-            CFRelease(s1);
-            CFRelease(eng_h.s0);
-            CFRelease(eng_h.sub_ch);
-            CFRelease(eng_h.sub);
+            CFDictionaryRef delta = s1 ? createDelta(eng_h.s0, s1, nullptr) : nullptr;
+            if (delta) {
+                iterate(delta, ^int(CFDictionaryRef c) {
+                    if (getFmt(c) != 1) return 0;
+                    CFStringRef nm = chName(c);
+                    CFStringRef u  = chUnit(c);
+                    if (!nm) return 0;
+                    NSString * nsNm = (__bridge NSString *) nm;
+                    if ([nsNm isEqualToString:@"CPU Energy"] || [nsNm isEqualToString:@"GPU Energy"] ||
+                        [nsNm isEqualToString:@"ANE"] || [nsNm isEqualToString:@"MSR"] ||
+                        [nsNm isEqualToString:@"DRAM"] || [nsNm isEqualToString:@"AVE"] ||
+                        [nsNm isEqualToString:@"ISP"]) {
+                        int64_t v = simpleInt(c, 0);
+                        NSString * nsU = u
+                            ? [(__bridge NSString *) u stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                            : nil;
+                        double sc = [nsU isEqualToString:@"nJ"] ? 1e-9 :
+                                    [nsU isEqualToString:@"uJ"] ? 1e-6 :
+                                    [nsU isEqualToString:@"mJ"] ? 1e-3 :
+                                    [nsU isEqualToString:@"J"]  ? 1.0  : 1e-3;
+                        const char * kstr = [nsNm UTF8String];
+                        if (kstr) {
+                            (*watts_ptr)[kstr] += ((double) v * sc) / dt;
+                        }
+                    }
+                    return 0;
+                });
+                CFRelease(delta);
+            }
+            if (s1) CFRelease(s1);
         }
 
         std::sort(domains.begin(), domains.end(), [](const DomainSample & a, const DomainSample & b) {
@@ -297,11 +339,13 @@ int main(int argc, char ** argv) {
         if (json_out) {
             NSMutableArray * domArr = [NSMutableArray array];
             for (const auto & d : domains) {
+                NSString * nsCh  = [NSString stringWithUTF8String:d.channel.c_str()] ?: @"";
+                NSString * nsDom = [NSString stringWithUTF8String:d.name.c_str()] ?: nsCh;
                 [domArr addObject:@{
-                    @"channel": [NSString stringWithUTF8String:d.channel.c_str()],
+                    @"channel": nsCh,
                     @"dev_id": @(d.dev_id),
                     @"dev_hex": [NSString stringWithFormat:@"0x%03x", d.dev_id],
-                    @"domain": [NSString stringWithUTF8String:d.name.c_str()],
+                    @"domain": nsDom,
                     @"off_ticks": @(d.off_ticks),
                     @"active_pct": @(d.active_pct),
                 }];

@@ -1,0 +1,2368 @@
+From ae38361fe8e865b5d2ed92eccd68e7a18363de15 Mon Sep 17 00:00:00 2001
+From: GBMilady <145065159+GBMilady@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 15:16:49 -0500
+Subject: [PATCH 115/115] Patch 0109: 8-Agent Mob-Audit Hardening (BG QoS,
+ Metal Lossless Tex, ANE SharedEvent, BNNSGraph/INT8 & MSR16)
+
+Closes every verified P0 and P1 from the 8-agent multi-model read-only adversarial audit over Patches 0096-0108:
+
+1. Synchronous I/O QoS & Cross-Platform Loader (llama-qsa-cold.cpp, llama-moe-cache.cpp, llama-model-loader.cpp):
+   - Default LLAMA_APPLE_BG_IO_QOS=0 for synchronous cold-KV & direct-IO MoE read pools (eliminates Darwin IOPOL_THROTTLE disk sleeps & un-inheritable CV priority inversion); opt-in pairs QOS_CLASS_BACKGROUND with setiopolicy_np(IOPOL_PASSIVE).
+   - Add missing #include <cstdlib> and align LLAMA_METAL_MTLIO default-OFF semantics with llama-model.cpp.
+
+2. Metal Lossless Tex, Dual-Pipe SwiGLU, PROFILE=2 & AppleAVD (ggml-metal-device.{h,m}, ggml-metal-ops.cpp, ggml-metal-fusion.cpp, ggml-metal-context.m, misc.metal):
+   - Return +1 retained MTLTexture from lossless_tex_acquire, attach via objc_setAssociatedObject to commandBufferWithUnretainedReferences + useResource:MTLResourceUsageRead, and require USAGE_WEIGHTS + static non-compute + shared buffer + 16B src1 alignment.
+   - Clamp dualpipe_swiglu FP16 sigmoid to [-11, 11] (below ln(65504)=11.09 so exp(-gh) stays strictly finite under -O3), enforce 16B float4 / 8B half4 / nb[0] contiguity + has_bfloat (=2), and align ne11 > 16 with GGML_METAL_MMA_ROWS_MAX.
+   - Move GGML_METAL_PROFILE=2 counter sample buffer & scratch arrays onto per-context ggml_metal (zero static races, released in ggml_metal_free), gate on !use_capture/!abort, check cb.status, fix avg_gap_ns divisor >2048 encoders, and warn on midcb hooks.
+   - Subtract system-wide host_statistics64 wire_count in AppleAVD guard; fix rset_init error-path leak.
+
+3. H15 ANE Async Pipe, SharedEvent Bridge & ANECIR Quant (ggml-ane.mm, ggml-metal-context.m, misc.metal):
+   - Default GGML_ANE_SHEXP_HW_EVENT=0 (matching docs), add per-bundle hw_inflight lease checked by LRU + unbounded CV drain in ggml_ane_async_barrier/unregister_tensors + drain cmd_buf_last before buf_refs in ggml_metal_free.
+   - Add allow_cache_map=false on SwiGLU bundles (avoids 0xf:0x9), fail-closed key_fw_to_fw, serialize slot-0 HW jobs + first-cold-layer waitUntilCompleted, advance sig_out in GPU FIFO order on !sub_ok, and keep async inflight requests alive in AneAsyncState on timeout.
+   - Fix Palette16Sparse K-means (odd stride + post-prune active sampling), INT8_W8A16 0.125/mx 8x FP16 headroom, dead GGML_ANE_LINEAR_MODE, SwiGLU non-Dense mode fail-closed, cross-process flock on TMPDIR/<hex>, and isfinite guard in kernel_ane_unpack_f16_T_to_f32.
+
+4. BNNSGraph & BNNS_INT8 Caches (ggml-backend-impl.h, ggml-backend.cpp, ggml-bnns-graph.{h,cpp}, ggml-blas.cpp):
+   - Account ir_bytes + ws_size in BNNSGraph LRU, register host-buffer-free unregister hooks for both caches, bucket M_graph to {1,32,64,128,256}, add FP16 finite fallback, contiguity + 3-weight-type key in swiglu, C-clean stdbool/stdint header, per-entry BNNS_INT8 mutex + !isfinite(amax) guard + retained w_i8, and ane_dflash2 in supports_op.
+
+5. MSR16 Vision Pipeline (tools/mtmd/mtmd-hw-apple.{h,mm}):
+   - Fix placeholder=true vs 1/2 JPEG subsample token-count desync, swapped D4 bit0=VFlip/bit1=HFlip header contract, final-pass ROI histogram + zero-init out_hist384 + drop contradictory HistogramPixelBins=@64, drop eng.mtx across blocking SharedEventSrcWait via TLS accelerator ref, reset sticky &RhA fallback flags, and add DisablePseudoLinearScaling to fallback ladder.
+
+Verified 8/8 backend gates PASS (BLAS default/BNNS_INT8/BNNS_GRAPH FP16+FP32, MTL0 MUL_MAT default+LOSSLESS_TEX=1, MUL_MAT_ID, PROFILE=2 121/121 RMS_NORM).
+---
+ ggml/src/ggml-ane.mm                      | 266 +++++++++++++------
+ ggml/src/ggml-backend-impl.h              |   5 +
+ ggml/src/ggml-backend.cpp                 |  32 ++-
+ ggml/src/ggml-blas/ggml-blas.cpp          | 171 ++++++++----
+ ggml/src/ggml-blas/ggml-bnns-graph.cpp    |  86 +++++-
+ ggml/src/ggml-blas/ggml-bnns-graph.h      |   6 +-
+ ggml/src/ggml-metal/ggml-metal-context.m  | 302 ++++++++++++++--------
+ ggml/src/ggml-metal/ggml-metal-device.h   |   6 +-
+ ggml/src/ggml-metal/ggml-metal-device.m   |  81 +++++-
+ ggml/src/ggml-metal/ggml-metal-fusion.cpp |  10 +-
+ ggml/src/ggml-metal/ggml-metal-ops.cpp    |  12 +-
+ ggml/src/ggml-metal/kernels/misc.metal    |   7 +-
+ src/llama-model-loader.cpp                |   3 +-
+ src/llama-moe-cache.cpp                   |   6 +-
+ src/llama-qsa-cold.cpp                    |  12 +-
+ tools/mtmd/mtmd-hw-apple.h                |  20 +-
+ tools/mtmd/mtmd-hw-apple.mm               | 142 +++++++---
+ 17 files changed, 853 insertions(+), 314 deletions(-)
+
+diff --git a/ggml/src/ggml-ane.mm b/ggml/src/ggml-ane.mm
+index eccfa14da..23c467acb 100644
+--- a/ggml/src/ggml-ane.mm
++++ b/ggml/src/ggml-ane.mm
+@@ -21,21 +21,44 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cmath>
++#include <condition_variable>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <dlfcn.h>
++#include <fcntl.h>
+ #include <memory>
+ #include <mutex>
+ #include <sstream>
+ #include <string>
++#include <sys/file.h>
++#include <unistd.h>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+ 
+ namespace {
+ 
++struct AneCompileFlock {
++    int fd = -1;
++    AneCompileFlock() {
++        @autoreleasepool {
++            NSString * lp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ggml_ane_compile.lock"];
++            fd = ::open(lp.UTF8String, O_CREAT | O_RDWR, 0600);
++            if (fd >= 0) {
++                while (::flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
++            }
++        }
++    }
++    ~AneCompileFlock() {
++        if (fd >= 0) {
++            ::flock(fd, LOCK_UN);
++            ::close(fd);
++        }
++    }
++};
++
+ static inline double ane_now_us() {
+     using clock = std::chrono::steady_clock;
+     return std::chrono::duration<double, std::micro>(clock::now().time_since_epoch()).count();
+@@ -85,6 +108,8 @@ struct AneRuntime {
+     std::atomic<bool>     load_broken{false};
+     std::atomic<uint64_t> use_clock{1};
+     std::atomic<int>      hw_inflight{0};
++    std::mutex            hw_inflight_mtx;
++    std::condition_variable hw_inflight_cv;
+ 
+     dispatch_queue_t async_q = nullptr;
+ 
+@@ -344,12 +369,23 @@ static PackedWeightSlice ane_pack_weight_slice(
+     });
+ 
+     const size_t n_samp = std::min<size_t>(n, 32768);
+-    const size_t stride = std::max<size_t>(1, n / n_samp);
++    // Force odd stride so power-of-2 (M, K) shapes never alias onto a single input column
++    size_t stride = std::max<size_t>(1, n / n_samp);
++    if (stride > 1 && (stride & 1u) == 0) stride |= 1u;
++    const float sparse_sth = is_p16_sparse ? ane_rt().sparse_thresh : 0.0f;
+     std::vector<float> samp;
+     samp.reserve(n_samp);
+     for (size_t idx = 0; idx < n && samp.size() < n_samp; idx += stride) {
+         const size_t r = idx / (size_t) K;
+-        samp.push_back(std::clamp(W_f32[idx] * is_ptr[r], -1.0f, 1.0f));
++        const float wn = std::clamp(W_f32[idx] * is_ptr[r], -1.0f, 1.0f);
++        if (is_p16_sparse && std::fabs(wn) <= sparse_sth) continue;
++        samp.push_back(wn);
++    }
++    if (samp.empty()) {
++        for (size_t idx = 0; idx < n && samp.size() < n_samp; idx += stride) {
++            const size_t r = idx / (size_t) K;
++            samp.push_back(std::clamp(W_f32[idx] * is_ptr[r], -1.0f, 1.0f));
++        }
+     }
+     std::sort(samp.begin(), samp.end());
+ 
+@@ -520,15 +556,17 @@ struct AneBundle {
+     std::vector<float>              in_bias_val;     // optional per-procedure K+1 bias channel constant
+     std::vector<std::vector<float>> out_bias;        // optional per-procedure FP32 output bias added on unpack
+     std::atomic<uint64_t>           last_used{0};
++    std::atomic<int>                hw_inflight{0};  // active async/HW-event requests; prevents mid-flight LRU unload
++    bool                            allow_cache_map = true;
+     std::mutex                      eval_mtx;
+ 
+     void map_reqs_locked() {
+         auto & rt = ane_rt();
+-        // H11ANEIn hardware invariant (verified live on T6030): mapIOSurfacesWithRequest:cacheInference:YES
+-        // binds the loaded model to a single (procedureIndex, in_surface, out_surface) tuple; any other
+-        // procedureIndex or second IOSurface slot returns status=0x2:statusType=0x9. Therefore only map
+-        // single-procedure bundles (reqs.size() == 1) when using the single-slot sync path.
+-        if (!rt.cache_inference || !loaded.load(std::memory_order_acquire) || model == nil || reqs.size() != 1) {
++        // H11ANEIn hardware invariant: mapIOSurfacesWithRequest:cacheInference:YES binds the loaded model
++        // to a single (procedureIndex, in_surface, out_surface) tuple; any other procedureIndex, second
++        // IOSurface slot, or FWToFWSignal SharedEvent request returns status=0x2:0x9 / 0xf:0x9 even after
++        // unmapping. Only map single-procedure sync-only bundles with allow_cache_map == true.
++        if (!allow_cache_map || !rt.cache_inference || !loaded.load(std::memory_order_acquire) || model == nil || reqs.size() != 1) {
+             return;
+         }
+         if (![model respondsToSelector:@selector(mapIOSurfacesWithRequest:cacheInference:error:)]) {
+@@ -551,11 +589,15 @@ struct AneBundle {
+         }
+     }
+ 
+-    void unmap_reqs_locked() {
+-        if (model == nil || reqs.empty() || req_mapped.empty()) return;
++    bool unmap_reqs_locked() {
++        if (model == nil || reqs.empty() || req_mapped.empty()) return true;
++        bool any_mapped = false;
++        for (size_t k = 0; k < req_mapped.size(); ++k) {
++            if (req_mapped[k]) { any_mapped = true; break; }
++        }
++        if (!any_mapped) return true;
+         if (![model respondsToSelector:@selector(unmapIOSurfacesWithRequest:)]) {
+-            std::fill(req_mapped.begin(), req_mapped.end(), 0);
+-            return;
++            return false;
+         }
+         @autoreleasepool {
+             for (size_t k = 0; k < reqs.size() && k < req_mapped.size(); ++k) {
+@@ -566,6 +608,7 @@ struct AneBundle {
+                 }
+             }
+         }
++        return true;
+     }
+ 
+     void unload_locked() {
+@@ -636,15 +679,22 @@ static bool ane_ensure_loaded(const std::shared_ptr<AneBundle> & bundle) {
+             }
+ 
+             while ((int) live.size() >= rt.max_loaded) {
+-                auto victim_it = std::min_element(live.begin(), live.end(),
+-                    [](const auto & a, const auto & b) {
+-                        return a->last_used.load(std::memory_order_relaxed) < b->last_used.load(std::memory_order_relaxed);
+-                    });
++                auto victim_it = live.end();
++                for (auto it = live.begin(); it != live.end(); ++it) {
++                    if ((*it).get() == bundle.get()) continue;
++                    // Never evict a bundle with active async / SharedEvent hardware requests in flight!
++                    if ((*it)->hw_inflight.load(std::memory_order_acquire) > 0) continue;
++                    if (victim_it == live.end() ||
++                        (*it)->last_used.load(std::memory_order_relaxed) < (*victim_it)->last_used.load(std::memory_order_relaxed)) {
++                        victim_it = it;
++                    }
++                }
++                if (victim_it == live.end()) {
++                    return false; // all loaded slots actively leased in flight; fail closed
++                }
+                 auto victim = *victim_it;
+                 live.erase(victim_it);
+-                if (victim.get() != bundle.get()) {
+-                    victims.push_back(std::move(victim));
+-                }
++                victims.push_back(std::move(victim));
+             }
+ 
+             if (victims.empty()) {
+@@ -875,12 +925,17 @@ static std::shared_ptr<AneBundle> ane_compile_bundle(
+ 
+         {
+             std::lock_guard<std::mutex> clk(g_compile_mtx);
++            AneCompileFlock flk;
+             NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
+             NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
+             NSFileManager * fm = [NSFileManager defaultManager];
+-            [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
+-            [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
+-            [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
++            BOOL dir_ok = [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
++            BOOL w1_ok  = dir_ok && [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
++            BOOL w2_ok  = w1_ok  && [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
++            if (!w2_ok) {
++                [fm removeItemAtPath:td error:nil];
++                return nullptr;
++            }
+ 
+             BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
+                 model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
+@@ -1111,7 +1166,7 @@ static bool ane_eval_tiles_locked(
+     const int64_t n_tiles = (n_tokens + w_tile - 1) / w_tile;
+     const bool can_pipe = (n_tiles >= 2) && rt.async_pipe && slots_ready &&
+                           b.shared_ev != nil && rt.cls_ane_evs != Nil && rt.cls_ane_sig != Nil &&
+-                          rt.key_disable_fences != nil;
++                          rt.key_disable_fences != nil && rt.key_fw_to_fw != nil;
+ 
+     auto pack_tile = [&](int slot, int64_t tile_idx, float & out_x_sc) -> bool {
+         const int64_t t_off = tile_idx * (int64_t) w_tile;
+@@ -1202,9 +1257,10 @@ static bool ane_eval_tiles_locked(
+             out_x_sc = 1.0f;
+             inv_x_sc = b.in_fixed_scale[(size_t) proc_idx];
+         } else if (b.mode == GGML_ANE_MODE_INT8_W8A16) {
+-            // Scale |x_f16| <= 1.0 so Int8 weight * FP16 activation never overflows FP16 output
++            // Scale |x_f16| <= 0.125 (exact power-of-2 FP16 exponent shift: 0 precision loss, 8x headroom
++            // below FP16 65504 output ceiling for large-K ViT projections)
+             const float raw_sc = ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K); // mx / 16.0
+-            out_x_sc = raw_sc * 16.0f;
++            out_x_sc = raw_sc * 128.0f;
+             if (out_x_sc <= 1e-12f) out_x_sc = 1.0f;
+             inv_x_sc = 1.0f / out_x_sc;
+         } else {
+@@ -1262,27 +1318,43 @@ static bool ane_eval_tiles_locked(
+ 
+     if (!ane_ensure_loaded(bundle)) return false;
+     // If this single-procedure bundle had slot 0 pinned via cacheInference:YES, unmap before
+-    // submitting 2-slot async requests (otherwise slot 1 fails with H11ANEIn status=0x2:0x9).
++    // submitting multi-slot async requests; fall back to sync if unmapping is unsupported.
+     if (!b.req_mapped.empty() && b.req_mapped[0]) {
+-        b.unmap_reqs_locked();
++        if (!b.unmap_reqs_locked()) {
++            for (int64_t ti = 0; ti < n_tiles; ++ti) {
++                float x_sc = 1.0f;
++                if (!pack_tile(0, ti, x_sc)) return false;
++                if (!ane_eval_proc(bundle, proc_idx)) return false;
++                if (!unpack_tile(0, ti, x_sc)) return false;
++            }
++            return true;
++        }
+     }
+ 
+     @autoreleasepool {
+-        NSDictionary * opts = rt.key_fw_to_fw
+-            ? @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES }
+-            : @{ rt.key_disable_fences: @YES };
++        NSDictionary * opts = @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES };
+ 
+         struct AneAsyncState {
+-            std::atomic<int> done{0};
+-            std::atomic<int> err{0};
++            std::shared_ptr<AneBundle> keep_bundle;
++            NSMutableArray           * keep_reqs = nil;
++            std::atomic<int>           done{0};
++            std::atomic<int>           err{0};
+         };
+         auto st = std::make_shared<AneAsyncState>();
++        st->keep_bundle = bundle;
++        st->keep_reqs   = [NSMutableArray arrayWithCapacity:(NSUInteger) n_tiles];
+         void (^done_cb)(BOOL, NSError *) = ^(BOOL ok, NSError *) {
+             if (!ok) st->err.fetch_add(1, std::memory_order_relaxed);
+             st->done.fetch_add(1, std::memory_order_release);
++            st->keep_bundle->hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
++            auto & r = ane_rt();
++            if (r.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++                std::lock_guard<std::mutex> lk(r.hw_inflight_mtx);
++                r.hw_inflight_cv.notify_all();
++            }
++            (void) st;
+         };
+ 
+-        NSMutableArray * inflight = [NSMutableArray arrayWithCapacity:(NSUInteger) n_tiles];
+         uint64_t slot_sig[AneBundle::kPipeSlots]   = { 0, 0, 0, 0 };
+         int64_t  slot_tile[AneBundle::kPipeSlots]  = { -1, -1, -1, -1 };
+         float    slot_scale[AneBundle::kPipeSlots] = { 1.0f, 1.0f, 1.0f, 1.0f };
+@@ -1295,7 +1367,10 @@ static bool ane_eval_tiles_locked(
+             BOOL w = ((BOOL(*)(id, SEL, uint64_t, uint64_t)) objc_msgSend)(
+                 b.shared_ev, @selector(waitUntilSignaledValue:timeoutMS:), slot_sig[slot], 2000ULL);
+             rt.eval_us.fetch_add((uint64_t) (ane_now_us() - tw0), std::memory_order_relaxed);
+-            if (!w) return false;
++            if (!w) {
++                rt.load_broken.store(true, std::memory_order_release);
++                return false;
++            }
+             const bool fin = unpack_tile(slot, slot_tile[slot], slot_scale[slot]);
+             slot_tile[slot] = -1;
+             return fin;
+@@ -1326,14 +1401,21 @@ static bool ane_eval_tiles_locked(
+             ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setSharedEvents:), evs);
+             ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setTransactionHandle:), @(sig_val));
+             ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setCompletionHandler:), done_cb);
+-            [inflight addObject:rq];
++            [st->keep_reqs addObject:rq];
+ 
++            b.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
++            rt.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
+             const double ts0 = ane_now_us();
+             NSError * err = nil;
+             BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **)) objc_msgSend)(
+                 b.model, @selector(evaluateWithQoS:options:request:error:), 21u, opts, rq, &err);
+             rt.eval_us.fetch_add((uint64_t) (ane_now_us() - ts0), std::memory_order_relaxed);
+             if (!ok) {
++                b.hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
++                if (rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++                    std::lock_guard<std::mutex> lk(rt.hw_inflight_mtx);
++                    rt.hw_inflight_cv.notify_all();
++                }
+                 if (rt.stats) {
+                     GGML_LOG_WARN("[ggml-ane] async eval proc=%d tile=%lld failed: %s\n",
+                                   proc_idx, (long long) ti, err ? err.localizedDescription.UTF8String : "nil");
+@@ -1359,16 +1441,18 @@ static bool ane_eval_tiles_locked(
+             if (!wait_and_unpack_slot(oldest)) all_ok = false;
+         }
+ 
+-        // Ensure H11ANEFrameReceiver::FrameDone callbacks finish BEFORE releasing inflight requests!
++        // Wait for H11ANEFrameReceiver::FrameDone callbacks; if any lag beyond 0.5s, latch load_broken
++        // and leave st->keep_reqs + bundle->hw_inflight retained in done_cb until callbacks actually finish!
+         for (int sp = 0; sp < 100000 && st->done.load(std::memory_order_acquire) < submitted; ++sp) {
+             usleep(5);
+         }
+         if (st->done.load(std::memory_order_acquire) < submitted) {
+             all_ok = false;
+             rt.load_broken.store(true, std::memory_order_release);
++        } else {
++            [st->keep_reqs removeAllObjects];
+         }
+         if (st->err.load(std::memory_order_relaxed) != 0) all_ok = false;
+-        [inflight removeAllObjects];
+         return all_ok;
+     }
+ }
+@@ -1439,7 +1523,7 @@ static void ane_flush_pending_group_for(const struct ggml_tensor * t) {
+ 
+ static enum ggml_ane_weight_mode ane_resolve_mode(int64_t K, int64_t M, enum ggml_ane_weight_mode mode) {
+     const int ovr = ane_rt().linear_mode_ovr;
+-    if (ovr >= 0 && mode == GGML_ANE_MODE_AUTO) {
++    if (ovr >= 0) {
+         mode = (enum ggml_ane_weight_mode) ovr;
+     }
+     if (mode == GGML_ANE_MODE_AUTO) {
+@@ -1559,12 +1643,13 @@ static std::shared_ptr<AneBundle> ane_compile_mil_bundle(
+     @autoreleasepool {
+         const double t0 = ane_now_us();
+         auto bundle = std::make_shared<AneBundle>();
+-        bundle->cin          = cin;
+-        bundle->cout         = cout;
+-        bundle->w_tile       = w_tile;
+-        bundle->mode         = GGML_ANE_MODE_DENSE;
+-        bundle->row_stride_b = w_tile * 2;
+-        bundle->row_stride_h = w_tile;
++        bundle->cin             = cin;
++        bundle->cout            = cout;
++        bundle->w_tile          = w_tile;
++        bundle->mode            = GGML_ANE_MODE_DENSE;
++        bundle->allow_cache_map = false; // SwiGLU bundles may use FWToFWSignal SharedEvents (mapping triggers 0xf:0x9)
++        bundle->row_stride_b    = w_tile * 2;
++        bundle->row_stride_h    = w_tile;
+         bundle->row_scales.resize(n_procs); // empty vectors -> scale 1.0 (exact FP16)
+ 
+         NSData * milData = [NSData dataWithBytes:mil_text.data() length:mil_text.size()];
+@@ -1579,13 +1664,18 @@ static std::shared_ptr<AneBundle> ane_compile_mil_bundle(
+ 
+         {
+             std::lock_guard<std::mutex> clk(g_compile_mtx);
++            AneCompileFlock flk;
+             NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
+             NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
+             NSFileManager * fm = [NSFileManager defaultManager];
+-            [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"]
++            BOOL dir_ok = [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"]
+                 withIntermediateDirectories:YES attributes:nil error:nil];
+-            [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+-            [wBlob   writeToFile:[td stringByAppendingPathComponent:@"weights/w.bin"] atomically:YES];
++            BOOL w1_ok  = dir_ok && [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:YES];
++            BOOL w2_ok  = w1_ok  && [wBlob   writeToFile:[td stringByAppendingPathComponent:@"weights/w.bin"] atomically:YES];
++            if (!w2_ok) {
++                [fm removeItemAtPath:td error:nil];
++                return nullptr;
++            }
+ 
+             NSError * err = nil;
+             BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
+@@ -1973,13 +2063,14 @@ static bool ane_compile_gelu_mlp_batch(
+                             bool compiled = false;
+                             {
+                                 std::lock_guard<std::mutex> clk(g_compile_mtx);
++                                AneCompileFlock flk;
+                                 NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
+                                 NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
+                                 NSFileManager * fm = [NSFileManager defaultManager];
+-                                [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
+-                                [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
+-                                [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
+-                                BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
++                                BOOL dir_ok = [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
++                                BOOL w1_ok  = dir_ok && [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
++                                BOOL w2_ok  = w1_ok  && [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
++                                BOOL ok = w2_ok && ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
+                                     model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
+                                 if (ok) {
+                                     cand->model = model;
+@@ -2132,6 +2223,7 @@ void ggml_ane_unregister_tensors(
+         const struct ggml_tensor * const * weights,
+         size_t                             n_weights) {
+     if (!weights || n_weights == 0) return;
++    ggml_ane_async_barrier();
+     std::unordered_set<const struct ggml_tensor *> tset;
+     std::unordered_set<const void *> dset;
+     tset.reserve(n_weights * 2);
+@@ -2431,6 +2523,8 @@ bool ggml_ane_swiglu_ffn_prewarm_batch(
+             const auto * wu = w_ups[i];
+             const auto * wd = w_downs[i];
+             if (!wg || !wu || !wd) return false;
++            // SwiGLU MIL path currently emits Dense FP16 weights only; fail closed on unsupported palette/int8 modes
++            if (mode != GGML_ANE_MODE_AUTO && mode != GGML_ANE_MODE_DENSE) return false;
+             if (i == 0) { K = wg->ne[0]; H = wg->ne[1]; }
+             if (wg->ne[0] != K || wg->ne[1] != H || wu->ne[0] != K || wu->ne[1] != H ||
+                 wd->ne[0] != H || wd->ne[1] != K) {
+@@ -2567,8 +2661,11 @@ void ggml_ane_async_barrier(void) {
+     if (rt.async_q && dispatch_get_specific(&g_ane_async_q_key) == nullptr) {
+         dispatch_sync(rt.async_q, ^{});
+     }
+-    for (int sp = 0; sp < 400000 && rt.hw_inflight.load(std::memory_order_acquire) > 0; ++sp) {
+-        usleep(5);
++    if (rt.hw_inflight.load(std::memory_order_acquire) > 0) {
++        std::unique_lock<std::mutex> lk(rt.hw_inflight_mtx);
++        rt.hw_inflight_cv.wait(lk, [&rt]() {
++            return rt.hw_inflight.load(std::memory_order_acquire) <= 0;
++        });
+     }
+ }
+ 
+@@ -2646,10 +2743,9 @@ void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port) {
+     if (!rt.available || rt.cls_shared_ev == Nil || mach_port == 0) return nullptr;
+     if (![rt.cls_shared_ev instancesRespondToSelector:@selector(initWithMachPort:)]) return nullptr;
+     @autoreleasepool {
+-        void * raw = ((void * (*)(void *, SEL, uint32_t)) objc_msgSend)(
+-            (__bridge_retained void *) [rt.cls_shared_ev alloc],
+-            @selector(initWithMachPort:), mach_port);
+-        return raw;
++        id alloc_obj = [rt.cls_shared_ev alloc];
++        id obj = ((id(*)(id, SEL, uint32_t)) objc_msgSend)(alloc_obj, @selector(initWithMachPort:), mach_port);
++        return obj ? (__bridge_retained void *) obj : nullptr;
+     }
+ }
+ 
+@@ -2712,7 +2808,7 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
+     auto & rt = ane_rt();
+     if (!ggml_ane_available() || !io_ev || w_tile <= 0 ||
+         rt.cls_ane_evs == Nil || rt.cls_ane_sig == Nil || rt.cls_ane_wait == Nil ||
+-        rt.key_disable_fences == nil) {
++        rt.key_disable_fences == nil || rt.key_fw_to_fw == nil) {
+         return false;
+     }
+     auto pair = ane_get_or_compile_swiglu(w_gate, w_up, w_down, w_tile, mode);
+@@ -2722,12 +2818,30 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
+     if (!bundle->io_in[0] || !bundle->io_out[0] || proc_idx < 0 || (size_t) proc_idx >= bundle->reqs.size()) {
+         return false;
+     }
+-    if (!ane_ensure_loaded(bundle)) return false;
++
++    // Hold per-bundle & global hw_inflight lease across load + submit + completion so LRU eviction
++    // cannot unload this bundle between ane_ensure_loaded() and ANE completion.
++    bundle->hw_inflight.fetch_add(1, std::memory_order_acq_rel);
++    rt.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
++    auto release_lease = [&]() {
++        bundle->hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
++        if (rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++            std::lock_guard<std::mutex> lk(rt.hw_inflight_mtx);
++            rt.hw_inflight_cv.notify_all();
++        }
++    };
++
++    if (!ane_ensure_loaded(bundle)) {
++        release_lease();
++        return false;
++    }
+ 
+     @autoreleasepool {
+         std::lock_guard<std::mutex> elk(bundle->eval_mtx);
++        // Never proceed with FWToFWSignal on a cacheInference-mapped bundle (triggers 0xf:0x9 even after unmap)
+         if (!bundle->req_mapped.empty() && bundle->req_mapped[0]) {
+-            bundle->unmap_reqs_locked();
++            release_lease();
++            return false;
+         }
+         id evObj = (__bridge id) io_ev;
+         id wEv = ((id(*)(id, SEL, uint64_t, id)) objc_msgSend)(
+@@ -2735,49 +2849,57 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
+         id sEv = ((id(*)(id, SEL, uint64_t, uint32_t, int64_t, id)) objc_msgSend)(
+             (id) rt.cls_ane_sig, @selector(signalEventWithValue:symbolIndex:eventType:sharedEvent:),
+             signal_val, 0u, 0LL, evObj);
+-        if (!wEv || !sEv) return false;
++        if (!wEv || !sEv) { release_lease(); return false; }
+         id evs = ((id(*)(id, SEL, id, id)) objc_msgSend)(
+             (id) rt.cls_ane_evs, @selector(sharedEventsWithSignalEvents:waitEvents:), @[sEv], @[wEv]);
+         id rq = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
+             (id) rt.cls_req,
+             @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+             @[bundle->io_in[0]], @[@0], @[bundle->io_out[0]], @[@0], nil, nil, @(proc_idx));
+-        if (!evs || !rq) return false;
++        if (!evs || !rq) { release_lease(); return false; }
+ 
+         struct HwInflight {
+             std::shared_ptr<AneBundle> keep_bundle;
+             id                         keep_req = nil;
+             id                         keep_ev  = nil;
++            std::atomic<bool>          finished{false};
+         };
+         auto st = std::make_shared<HwInflight>();
+         st->keep_bundle = bundle;
+         st->keep_req    = rq;
+         st->keep_ev     = evObj;
+ 
+-        rt.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
+         void (^cb)(BOOL, NSError *) = ^(BOOL ok, NSError *) {
+-            if (!ok) {
+-                ane_rt().load_broken.store(true, std::memory_order_release);
+-                if (st->keep_ev != nil && [st->keep_ev respondsToSelector:@selector(setSignaledValue:)]) {
+-                    ((void(*)(id, SEL, uint64_t)) objc_msgSend)(st->keep_ev, @selector(setSignaledValue:), signal_val);
++            if (!st->finished.exchange(true, std::memory_order_acq_rel)) {
++                if (!ok) {
++                    ane_rt().load_broken.store(true, std::memory_order_release);
++                    if (st->keep_ev != nil && [st->keep_ev respondsToSelector:@selector(setSignaledValue:)]) {
++                        ((void(*)(id, SEL, uint64_t)) objc_msgSend)(st->keep_ev, @selector(setSignaledValue:), signal_val);
++                    }
++                    if (on_error) on_error(userdata);
++                }
++                st->keep_bundle->hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
++                auto & r = ane_rt();
++                if (r.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
++                    std::lock_guard<std::mutex> lk(r.hw_inflight_mtx);
++                    r.hw_inflight_cv.notify_all();
+                 }
+-                if (on_error) on_error(userdata);
+             }
+-            ane_rt().hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
+             (void) st;
+         };
+         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setSharedEvents:), evs);
+         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setTransactionHandle:), @(signal_val));
+         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setCompletionHandler:), cb);
+ 
+-        NSDictionary * opts = rt.key_fw_to_fw
+-            ? @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES }
+-            : @{ rt.key_disable_fences: @YES };
++        NSDictionary * opts = @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES };
+         NSError * err = nil;
+         BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **)) objc_msgSend)(
+             bundle->model, @selector(evaluateWithQoS:options:request:error:), 21u, opts, rq, &err);
+         if (!ok) {
+-            rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
++            if (!st->finished.exchange(true, std::memory_order_acq_rel)) {
++                if (on_error) on_error(userdata);
++                release_lease();
++            }
+             if (rt.stats) {
+                 GGML_LOG_WARN("[ggml-ane] hw_event eval proc=%d failed: %s\n",
+                               proc_idx, err ? err.localizedDescription.UTF8String : "nil");
+diff --git a/ggml/src/ggml-backend-impl.h b/ggml/src/ggml-backend-impl.h
+index 482d6b33c..d77c70533 100644
+--- a/ggml/src/ggml-backend-impl.h
++++ b/ggml/src/ggml-backend-impl.h
+@@ -96,6 +96,11 @@ extern "C" {
+     // do not use directly, use ggml_backend_tensor_copy instead
+     GGML_API bool ggml_backend_buffer_copy_tensor(const struct ggml_tensor * src, struct ggml_tensor * dst);
+ 
++    // Patch 0109: register a callback invoked whenever a host backend buffer is freed
++    // (used by ggml-blas BNNS/BNNSGraph weight caches to invalidate freed address ranges without circular linking)
++    typedef void (*ggml_backend_host_buffer_free_cb_t)(const void * base, size_t size);
++    GGML_API void ggml_backend_register_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb);
++
+     // multi-buffer
+     // buffer that contains a collection of buffers
+     GGML_API ggml_backend_buffer_t ggml_backend_multi_buffer_alloc_buffer(ggml_backend_buffer_t * buffers, size_t n_buffers);
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index d6916b9c0..a794461ed 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -255,16 +255,42 @@ const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
+     return ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
+ }
+ 
++static std::mutex g_host_buf_free_hooks_mtx;
++static ggml_backend_host_buffer_free_cb_t g_host_buf_free_hooks[8] = {};
++static size_t g_n_host_buf_free_hooks = 0;
++
++void ggml_backend_register_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb) {
++    if (!cb) return;
++    std::lock_guard<std::mutex> lk(g_host_buf_free_hooks_mtx);
++    for (size_t i = 0; i < g_n_host_buf_free_hooks; ++i) {
++        if (g_host_buf_free_hooks[i] == cb) return;
++    }
++    if (g_n_host_buf_free_hooks < 8) {
++        g_host_buf_free_hooks[g_n_host_buf_free_hooks++] = cb;
++    }
++}
++
+ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
+     if (buffer == NULL) {
+         return;
+     }
+ 
+-#if defined(__APPLE__) && defined(__aarch64__)
+     if (buffer->buft != NULL && ggml_backend_buft_is_host(buffer->buft) && buffer->size > 0) {
+-        ggml_amx_genlut_unregister_buffer(ggml_backend_buffer_get_base(buffer), buffer->size);
+-    }
++        void * base = ggml_backend_buffer_get_base(buffer);
++#if defined(__APPLE__) && defined(__aarch64__)
++        ggml_amx_genlut_unregister_buffer(base, buffer->size);
+ #endif
++        ggml_backend_host_buffer_free_cb_t hooks[8];
++        size_t n_hooks = 0;
++        {
++            std::lock_guard<std::mutex> lk(g_host_buf_free_hooks_mtx);
++            n_hooks = g_n_host_buf_free_hooks;
++            for (size_t i = 0; i < n_hooks; ++i) hooks[i] = g_host_buf_free_hooks[i];
++        }
++        for (size_t i = 0; i < n_hooks; ++i) {
++            hooks[i](base, buffer->size);
++        }
++    }
+ 
+     if (buffer->iface.free_buffer != NULL) {
+         buffer->iface.free_buffer(buffer);
+diff --git a/ggml/src/ggml-blas/ggml-blas.cpp b/ggml/src/ggml-blas/ggml-blas.cpp
+index d04f24d80..66a35eee0 100644
+--- a/ggml/src/ggml-blas/ggml-blas.cpp
++++ b/ggml/src/ggml-blas/ggml-blas.cpp
+@@ -12,6 +12,7 @@
+ #include <cstdlib>
+ #include <future>
+ #include <list>
++#include <memory>
+ #include <mutex>
+ #include <unordered_map>
+ #include <vector>
+@@ -140,6 +141,12 @@ static bool ggml_bnns_i8_eligible(const struct ggml_tensor * op) {
+     const auto * s1 = op->src[1];
+     if (op->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
+     if (!ggml_bnns_i8_type_ok(s0->type)) return false;
++    if (s0->op != GGML_OP_NONE || (s0->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) != 0 || s0->view_src != nullptr) {
++        return false;
++    }
++    if (s0->buffer && ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++        return false;
++    }
+     if (s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1) return false;
+     if (s0->ne[0] < 512 || s0->ne[1] < 512) return false;
+     if (s1->ne[1] < 1 || s1->ne[1] > cfg.max_m) return false;
+@@ -148,7 +155,7 @@ static bool ggml_bnns_i8_eligible(const struct ggml_tensor * op) {
+     return true;
+ }
+ 
+-static void ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, float * row_scales, int64_t rows, int64_t K) {
++static bool ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, float * row_scales, int64_t rows, int64_t K) {
+     for (int64_t r = 0; r < rows; ++r) {
+         const float * x = src + (size_t) r * K;
+         int8_t * q = dst + (size_t) r * K;
+@@ -161,6 +168,9 @@ static void ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, floa
+         for (; k < K; ++k) {
+             amax = std::max(amax, std::fabs(x[k]));
+         }
++        if (!std::isfinite(amax)) {
++            return false;
++        }
+         const float scale = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
+         const float inv   = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+         row_scales[r] = scale;
+@@ -179,6 +189,7 @@ static void ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, floa
+             q[k] = (int8_t) std::clamp(v, -127, 127);
+         }
+     }
++    return true;
+ }
+ 
+ static void ggml_bnns_apply_scales_neon(float * y, const float * x_scales, const float * w_scales, int64_t M, int64_t N) {
+@@ -201,7 +212,8 @@ static uint64_t ggml_bnns_sample_hash(const void * ptr, size_t nbytes) {
+     const uint8_t * b = (const uint8_t *) ptr;
+     uint64_t h = 14695981039346656037ULL ^ (uint64_t) nbytes;
+     if (!b || nbytes < 8) return h;
+-    const size_t offs[5] = { 0, nbytes / 4, nbytes / 2, (3 * nbytes) / 4, nbytes - 8 };
++    const size_t max_off = nbytes - 8;
++    const size_t offs[5] = { 0, std::min(nbytes / 4, max_off), std::min(nbytes / 2, max_off), std::min((3 * nbytes) / 4, max_off), max_off };
+     for (size_t off : offs) {
+         uint64_t w = 0;
+         std::memcpy(&w, b + off, 8);
+@@ -231,27 +243,49 @@ struct ggml_bnns_i8_key_hash {
+ };
+ 
+ struct ggml_bnns_i8_entry {
+-    ggml_bnns_i8_key   key;
+-    BNNSFilter         filter = nullptr;
+-    std::vector<float> w_scales;
+-    size_t             est_bytes = 0;
++    ggml_bnns_i8_key    key;
++    BNNSFilter          filter = nullptr;
++    std::vector<int8_t> w_i8; // kept alive defensively for the lifetime of filter
++    std::vector<float>  w_scales;
++    size_t              est_bytes = 0;
++    std::mutex          exec_mtx;
++
++    ~ggml_bnns_i8_entry() {
++        #pragma clang diagnostic push
++        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        if (filter) BNNSFilterDestroy(filter);
++        #pragma clang diagnostic pop
++    }
+ };
+ 
+ struct ggml_bnns_i8_cache {
+     std::mutex mtx;
+-    std::list<ggml_bnns_i8_entry> lru;
+-    std::unordered_map<ggml_bnns_i8_key, std::list<ggml_bnns_i8_entry>::iterator, ggml_bnns_i8_key_hash> map;
++    std::list<std::shared_ptr<ggml_bnns_i8_entry>> lru;
++    std::unordered_map<ggml_bnns_i8_key, std::list<std::shared_ptr<ggml_bnns_i8_entry>>::iterator, ggml_bnns_i8_key_hash> map;
+     size_t total_bytes = 0;
+ 
+-    ~ggml_bnns_i8_cache() {
+-        #pragma clang diagnostic push
+-        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+-        for (auto & e : lru) {
+-            if (e.filter) BNNSFilterDestroy(e.filter);
++    static void on_host_buffer_free(const void * base, size_t size);
++
++    ggml_bnns_i8_cache() {
++        ggml_backend_register_host_buffer_free_hook(&ggml_bnns_i8_cache::on_host_buffer_free);
++    }
++
++    void unregister_range(const void * base, size_t size) {
++        if (!base || size == 0) return;
++        const uintptr_t lo = (uintptr_t) base;
++        const uintptr_t hi = lo + size;
++        std::lock_guard<std::mutex> lock(mtx);
++        for (auto it = lru.begin(); it != lru.end(); ) {
++            const uintptr_t addr = (uintptr_t) (*it)->key.data;
++            if (addr >= lo && addr < hi) {
++                const size_t eb = (*it)->est_bytes;
++                total_bytes = (total_bytes >= eb) ? (total_bytes - eb) : 0;
++                map.erase((*it)->key);
++                it = lru.erase(it);
++            } else {
++                ++it;
++            }
+         }
+-        #pragma clang diagnostic pop
+-        lru.clear();
+-        map.clear();
+     }
+ 
+     bool mul_mat(const struct ggml_tensor * src0, const float * x_f32, float * y_f32, int64_t M) {
+@@ -260,34 +294,39 @@ struct ggml_bnns_i8_cache {
+         const size_t src_bytes = ggml_nbytes(src0);
+         const ggml_bnns_i8_key key { src0->data, K, N, src0->type, ggml_bnns_sample_hash(src0->data, src_bytes) };
+ 
+-        std::lock_guard<std::mutex> lock(mtx);
+-        auto it = map.find(key);
+-        if (it == map.end()) {
++        std::shared_ptr<ggml_bnns_i8_entry> entry;
++        {
++            std::lock_guard<std::mutex> lock(mtx);
++            auto it = map.find(key);
++            if (it != map.end()) {
++                lru.splice(lru.begin(), lru, it->second);
++                entry = *it->second;
++            }
++        }
++
++        if (!entry) {
+             const auto & cfg = ggml_bnns_i8_get_cfg();
+-            const size_t est = (size_t) K * (size_t) N;
++            const size_t est = 2ULL * (size_t) K * (size_t) N;
+             if (est > cfg.max_bytes) return false;
+-            while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + est > cfg.max_bytes)) {
+-                auto & victim = lru.back();
+-                #pragma clang diagnostic push
+-                #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+-                if (victim.filter) BNNSFilterDestroy(victim.filter);
+-                #pragma clang diagnostic pop
+-                total_bytes -= victim.est_bytes;
+-                map.erase(victim.key);
+-                lru.pop_back();
+-            }
+ 
+-            std::vector<int8_t> w_i8((size_t) N * (size_t) K);
+-            std::vector<float>  w_sc((size_t) N);
++            auto built = std::make_shared<ggml_bnns_i8_entry>();
++            built->key = key;
++            built->est_bytes = est;
++            built->w_i8.resize((size_t) N * (size_t) K);
++            built->w_scales.resize((size_t) N);
+             if (src0->type == GGML_TYPE_F32) {
+-                ggml_bnns_quant_f32_to_i8_neon((const float *) src0->data, w_i8.data(), w_sc.data(), N, K);
++                if (!ggml_bnns_quant_f32_to_i8_neon((const float *) src0->data, built->w_i8.data(), built->w_scales.data(), N, K)) {
++                    return false;
++                }
+             } else {
+                 const auto * traits = ggml_get_type_traits(src0->type);
+                 if (!traits || !traits->to_float) return false;
+                 std::vector<float> row_f32((size_t) K);
+                 for (int64_t n = 0; n < N; ++n) {
+                     traits->to_float((const char *) src0->data + (size_t) n * src0->nb[1], row_f32.data(), K);
+-                    ggml_bnns_quant_f32_to_i8_neon(row_f32.data(), w_i8.data() + (size_t) n * K, &w_sc[(size_t) n], 1, K);
++                    if (!ggml_bnns_quant_f32_to_i8_neon(row_f32.data(), built->w_i8.data() + (size_t) n * K, &built->w_scales[(size_t) n], 1, K)) {
++                        return false;
++                    }
+                 }
+             }
+ 
+@@ -305,7 +344,7 @@ struct ggml_bnns_i8_cache {
+             fc.w_desc.size[1]   = (size_t) N;
+             fc.w_desc.stride[0] = 1;
+             fc.w_desc.stride[1] = (size_t) K;
+-            fc.w_desc.data      = w_i8.data();
++            fc.w_desc.data      = built->w_i8.data();
+             fc.w_desc.data_type = BNNSDataTypeInt8;
+             fc.w_desc.data_scale = 1.0f;
+ 
+@@ -316,37 +355,48 @@ struct ggml_bnns_i8_cache {
+             fc.o_desc.data_scale = 1.0f;
+             fc.activation.function = BNNSActivationFunctionIdentity;
+ 
+-            BNNSFilter flt = BNNSFilterCreateLayerFullyConnected(&fc, nullptr);
++            built->filter = BNNSFilterCreateLayerFullyConnected(&fc, nullptr);
+             #pragma clang diagnostic pop
+-            if (!flt) return false;
+-
+-            ggml_bnns_i8_entry entry;
+-            entry.key       = key;
+-            entry.filter    = flt;
+-            entry.w_scales  = std::move(w_sc);
+-            entry.est_bytes = est;
+-            lru.push_front(std::move(entry));
+-            map[key] = lru.begin();
+-            total_bytes += est;
+-            it = map.find(key);
+-        } else {
+-            lru.splice(lru.begin(), lru, it->second);
++            if (!built->filter) return false;
++
++            std::lock_guard<std::mutex> lock(mtx);
++            auto it = map.find(key);
++            if (it != map.end()) {
++                lru.splice(lru.begin(), lru, it->second);
++                entry = *it->second;
++            } else {
++                while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + est > cfg.max_bytes)) {
++                    auto victim = lru.back();
++                    total_bytes = (total_bytes >= victim->est_bytes) ? (total_bytes - victim->est_bytes) : 0;
++                    map.erase(victim->key);
++                    lru.pop_back();
++                }
++                lru.push_front(built);
++                map[key] = lru.begin();
++                total_bytes += est;
++                entry = built;
++            }
+         }
+ 
+-        auto & entry = *it->second;
+         thread_local std::vector<int8_t> tl_x_i8;
+         thread_local std::vector<float>  tl_x_sc;
+         tl_x_i8.resize((size_t) M * (size_t) K);
+         tl_x_sc.resize((size_t) M);
+-        ggml_bnns_quant_f32_to_i8_neon(x_f32, tl_x_i8.data(), tl_x_sc.data(), M, K);
++        if (!ggml_bnns_quant_f32_to_i8_neon(x_f32, tl_x_i8.data(), tl_x_sc.data(), M, K)) {
++            return false;
++        }
+ 
+-        #pragma clang diagnostic push
+-        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+-        const int rc = BNNSFilterApplyBatch(entry.filter, (size_t) M, tl_x_i8.data(), (size_t) K, y_f32, (size_t) N);
+-        #pragma clang diagnostic pop
++        int rc = -1;
++        {
++            std::lock_guard<std::mutex> exec_lk(entry->exec_mtx);
++            #pragma clang diagnostic push
++            #pragma clang diagnostic ignored "-Wdeprecated-declarations"
++            rc = BNNSFilterApplyBatch(entry->filter, (size_t) M, tl_x_i8.data(), (size_t) K, y_f32, (size_t) N);
++            #pragma clang diagnostic pop
++        }
+         if (rc != 0) return false;
+ 
+-        ggml_bnns_apply_scales_neon(y_f32, tl_x_sc.data(), entry.w_scales.data(), M, N);
++        ggml_bnns_apply_scales_neon(y_f32, tl_x_sc.data(), entry->w_scales.data(), M, N);
+         return true;
+     }
+ };
+@@ -355,6 +405,10 @@ static ggml_bnns_i8_cache & ggml_bnns_i8_get_cache() {
+     static ggml_bnns_i8_cache cache;
+     return cache;
+ }
++
++void ggml_bnns_i8_cache::on_host_buffer_free(const void * base, size_t size) {
++    ggml_bnns_i8_get_cache().unregister_range(base, size);
++}
+ #endif
+ 
+ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct ggml_tensor * dst) {
+@@ -829,6 +883,11 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
+                 return true;
+             }
+ #endif
++#if defined(__APPLE__) && defined(__aarch64__)
++            if (ggml_ane_blas_get_cfg().dflash2_en > 0 && ggml_ane_blas_eligible_dflash2(op)) {
++                return true;
++            }
++#endif
+ 
+             return ggml_is_contiguous(src0) &&
+                    ggml_is_contiguous(src1) &&
+diff --git a/ggml/src/ggml-blas/ggml-bnns-graph.cpp b/ggml/src/ggml-blas/ggml-bnns-graph.cpp
+index 96e589e3a..c722ce8ad 100644
+--- a/ggml/src/ggml-blas/ggml-bnns-graph.cpp
++++ b/ggml/src/ggml-blas/ggml-bnns-graph.cpp
+@@ -1,4 +1,5 @@
+ #include "ggml-bnns-graph.h"
++#include "ggml-backend-impl.h"
+ #include "ggml-impl.h"
+ 
+ #if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_BLAS_USE_ACCELERATE)
+@@ -124,7 +125,8 @@ static uint64_t bg_sample_hash(const void * ptr, size_t nbytes) {
+     if (!b || nbytes < 8) {
+         return h;
+     }
+-    const size_t offs[5] = { 0, nbytes / 4, nbytes / 2, (3 * nbytes) / 4, nbytes - 8 };
++    const size_t max_off = nbytes - 8;
++    const size_t offs[5] = { 0, std::min(nbytes / 4, max_off), std::min(nbytes / 2, max_off), std::min((3 * nbytes) / 4, max_off), max_off };
+     for (size_t off : offs) {
+         uint64_t w = 0;
+         std::memcpy(&w, b + off, 8);
+@@ -134,6 +136,16 @@ static uint64_t bg_sample_hash(const void * ptr, size_t nbytes) {
+     return h;
+ }
+ 
++static int64_t bg_bucket_m(int64_t M, int64_t tile_m) {
++    if (M <= 1) return 1;
++    if (M >= tile_m) return tile_m;
++    // Bucket variable prefill batch sizes to {32, 64, 128, 256} so server prompt lengths
++    // never thrash MIL compilation; execute_entry_chunk zero-pads tail rows cleanly.
++    int64_t b = 32;
++    while (b < M && b < tile_m) b <<= 1;
++    return std::min(b, tile_m);
++}
++
+ static void f32_to_f16_neon(const float * src, __fp16 * dst, size_t n) {
+     size_t i = 0;
+     for (; i + 8 <= n; i += 8) {
+@@ -402,9 +414,40 @@ struct bg_lru_cache_t {
+     std::unordered_map<bg_cache_key_t, std::list<std::shared_ptr<bg_entry_t>>::iterator, bg_cache_key_hash_t> map;
+     size_t total_bytes = 0;
+ 
++    static size_t entry_bytes(const bg_entry_t & e) {
++        return e.ir_bytes + e.ws_size;
++    }
++
++    static bool ptr_in_range(const void * p, uintptr_t lo, uintptr_t hi) {
++        if (!p) return false;
++        const uintptr_t addr = (uintptr_t) p;
++        return addr >= lo && addr < hi;
++    }
++
++    static void on_host_buffer_free(const void * base, size_t size);
++
+     bg_lru_cache_t() {
+         // Ensure get_api() static is constructed before get_cache() so it outlives cache destruction.
+         (void) get_api();
++        ggml_backend_register_host_buffer_free_hook(&bg_lru_cache_t::on_host_buffer_free);
++    }
++
++    void unregister_range(const void * base, size_t size) {
++        if (!base || size == 0) return;
++        const uintptr_t lo = (uintptr_t) base;
++        const uintptr_t hi = lo + size;
++        std::lock_guard<std::mutex> lock(mtx);
++        for (auto it = lru.begin(); it != lru.end(); ) {
++            const auto & k = (*it)->key;
++            if (ptr_in_range(k.p0, lo, hi) || ptr_in_range(k.p1, lo, hi) || ptr_in_range(k.p2, lo, hi)) {
++                const size_t eb = entry_bytes(**it);
++                total_bytes = (total_bytes >= eb) ? (total_bytes - eb) : 0;
++                map.erase(k);
++                it = lru.erase(it);
++            } else {
++                ++it;
++            }
++        }
+     }
+ 
+     std::shared_ptr<bg_entry_t> lookup(const bg_cache_key_t & key) {
+@@ -417,21 +460,26 @@ struct bg_lru_cache_t {
+ 
+     std::shared_ptr<bg_entry_t> insert_or_get(const bg_cache_key_t & key, std::shared_ptr<bg_entry_t> entry) {
+         const auto & cfg = get_cfg();
++        const size_t eb = entry_bytes(*entry);
++        if (eb > cfg.max_bytes) {
++            return entry; // execute uncached rather than blowing budget
++        }
+         std::lock_guard<std::mutex> lock(mtx);
+         auto it = map.find(key);
+         if (it != map.end()) {
+             lru.splice(lru.begin(), lru, it->second);
+             return *it->second;
+         }
+-        while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + entry->ir_bytes > cfg.max_bytes)) {
++        while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + eb > cfg.max_bytes)) {
+             auto victim = lru.back();
+-            total_bytes = (total_bytes >= victim->ir_bytes) ? (total_bytes - victim->ir_bytes) : 0;
++            const size_t vb = entry_bytes(*victim);
++            total_bytes = (total_bytes >= vb) ? (total_bytes - vb) : 0;
+             map.erase(victim->key);
+             lru.pop_back();
+         }
+         lru.push_front(entry);
+         map[key] = lru.begin();
+-        total_bytes += entry->ir_bytes;
++        total_bytes += eb;
+         return entry;
+     }
+ };
+@@ -441,6 +489,10 @@ static bg_lru_cache_t & get_cache() {
+     return cache;
+ }
+ 
++void bg_lru_cache_t::on_host_buffer_free(const void * base, size_t size) {
++    get_cache().unregister_range(base, size);
++}
++
+ static bool execute_entry_chunk(
+     const std::shared_ptr<bg_entry_t> & entry,
+     const float * x_f32,
+@@ -494,6 +546,10 @@ static bool execute_entry_chunk(
+         const int rc = api.ctxExecute(entry->ctx, nullptr, 2, args, entry->ws ? entry->ws_size : 0, entry->ws);
+         if (rc != 0) return false;
+         f16_to_f32_neon(tl_y16.data(), y_f32, y_elems_act);
++        // Guard against FP16 overflow/NaN so caller transparently falls back to FP32 cblas_sgemm
++        for (size_t i = 0; i < y_elems_act; ++i) {
++            if (!std::isfinite(y_f32[i])) return false;
++        }
+         return true;
+     }
+ }
+@@ -516,6 +572,12 @@ bool ggml_bnns_graph_eligible(const struct ggml_tensor * op) {
+     const auto * s1 = op->src[1];
+     if (op->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
+     if (!bg_type_ok(s0->type)) return false;
++    if (s0->op != GGML_OP_NONE || (s0->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) != 0 || s0->view_src != nullptr) {
++        return false;
++    }
++    if (s0->buffer && ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
++        return false;
++    }
+     if (s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1) return false;
+     if (s0->ne[0] < 512 || s0->ne[1] < 512) return false;
+     // BNNSGraph FP16 AMX excels at M==1 (0.013 ms / 648 GF/s) and M>=32 (1.8-2.58 TF/s);
+@@ -535,14 +597,14 @@ bool ggml_bnns_graph_mul_mat_f32(
+     int64_t                    M
+ ) {
+     if (!ggml_bnns_graph_enabled() || !src0 || !x_f32 || !y_f32 || M < 1) return false;
+-    if (!bg_type_ok(src0->type)) return false;
++    if (!bg_type_ok(src0->type) || !ggml_is_contiguous(src0) || src0->ne[2] != 1 || src0->ne[3] != 1) return false;
+ 
+     const auto & cfg = get_cfg();
+     const int64_t K = src0->ne[0];
+     const int64_t N = src0->ne[1];
+     if (K < 512 || N < 512) return false;
+ 
+-    const int64_t M_graph = (M > cfg.tile_m) ? cfg.tile_m : M;
++    const int64_t M_graph = bg_bucket_m(M, cfg.tile_m);
+     const uint64_t h = bg_sample_hash(src0->data, ggml_nbytes(src0)) ^ ((uint64_t) src0->type << 52);
+     const bg_cache_key_t key { 0u, (uint8_t) (cfg.use_fp32 ? 1u : 0u), src0->data, nullptr, nullptr, K, N, M_graph, h };
+ 
+@@ -601,6 +663,12 @@ bool ggml_bnns_graph_swiglu_f32(
+     if (!bg_type_ok(w_gate->type) || !bg_type_ok(w_up->type) || !bg_type_ok(w_down->type)) {
+         return false;
+     }
++    if (!ggml_is_contiguous(w_gate) || !ggml_is_contiguous(w_up) || !ggml_is_contiguous(w_down) ||
++        w_gate->ne[2] != 1 || w_gate->ne[3] != 1 ||
++        w_up->ne[2]   != 1 || w_up->ne[3]   != 1 ||
++        w_down->ne[2] != 1 || w_down->ne[3] != 1) {
++        return false;
++    }
+     const int64_t D = w_gate->ne[0];
+     const int64_t H = w_gate->ne[1];
+     if (w_up->ne[0] != D || w_up->ne[1] != H || w_down->ne[0] != H || w_down->ne[1] != D) {
+@@ -609,10 +677,12 @@ bool ggml_bnns_graph_swiglu_f32(
+     if (D < 256 || H < 256) return false;
+ 
+     const auto & cfg = get_cfg();
+-    const int64_t M_graph = (M > cfg.tile_m) ? cfg.tile_m : M;
++    const int64_t M_graph = bg_bucket_m(M, cfg.tile_m);
++    const uint64_t type_mix = ((uint64_t) w_gate->type << 48) ^ ((uint64_t) w_up->type << 54) ^ ((uint64_t) w_down->type << 59);
+     const uint64_t h = bg_sample_hash(w_gate->data, ggml_nbytes(w_gate)) ^
+                        (bg_sample_hash(w_up->data, ggml_nbytes(w_up)) << 1) ^
+-                       (bg_sample_hash(w_down->data, ggml_nbytes(w_down)) << 2);
++                       (bg_sample_hash(w_down->data, ggml_nbytes(w_down)) << 2) ^
++                       type_mix;
+     const bg_cache_key_t key { 1u, (uint8_t) (cfg.use_fp32 ? 1u : 0u), w_gate->data, w_up->data, w_down->data, D, H, M_graph, h };
+ 
+     auto entry = get_cache().lookup(key);
+diff --git a/ggml/src/ggml-blas/ggml-bnns-graph.h b/ggml/src/ggml-blas/ggml-bnns-graph.h
+index 9962c1900..d5e26bf44 100644
+--- a/ggml/src/ggml-blas/ggml-bnns-graph.h
++++ b/ggml/src/ggml-blas/ggml-bnns-graph.h
+@@ -2,13 +2,15 @@
+ 
+ #include "ggml.h"
+ 
+-#include <cstdint>
++#include <stdbool.h>
++#include <stdint.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
+-// Patch 0108: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime (stock macOS 14+ via dlsym).
++// Patch 0108/0109: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime
++// (macOS 15.0+ public SDK; pre-shipped libBNNS.dylib symbols resolved via dlsym when present).
+ // Opt-in via GGML_BLAS_BNNS_GRAPH=1 (FP16 default, GGML_BLAS_BNNS_GRAPH_FP32=1 for FP32).
+ // Compiles pre-packed BLOBFILE v2 MIL 1.3 graphs in ~2.7-3.6 ms with zero CoreML/ANE/GPU residency.
+ 
+diff --git a/ggml/src/ggml-metal/ggml-metal-context.m b/ggml/src/ggml-metal/ggml-metal-context.m
+index 480f81096..d963b4c13 100644
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -186,6 +186,13 @@ struct ggml_metal {
+     float                  * ane_staging;
+     size_t                   ane_staging_bytes;
+     _Atomic bool             ane_graph_failed;
++    bool                     ane_hw_warmed;
++
++    // Per-context GGML_METAL_PROFILE=2 hardware counter state (zero global static races)
++    void                   * prof2_csb;
++    double                   prof2_gpu_hz;
++    int                      prof2_init;
++    int                      prof2_call;
+ 
+     // UMA zero-blit deferred get_tensor_async queue (flushed on synchronize after GPU completes)
+     struct {
+@@ -325,6 +332,22 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
+ void ggml_metal_free(ggml_metal_t ctx) {
+     GGML_LOG_INFO("%s: deallocating\n", __func__);
+ 
++    // Strict teardown order: wait for any in-flight GPU CBs and drain ANE listeners/HW requests
++    // BEFORE releasing buf_refs, cmd_bufs, SharedEvents, or ctx memory!
++    if (ctx->cmd_buf_last) {
++        [ctx->cmd_buf_last waitUntilCompleted];
++        ctx->cmd_buf_last = nil;
++    }
++    if (ctx->ane_listen_q) {
++        dispatch_sync(ctx->ane_listen_q, ^{});
++    }
++    if (ctx->ane_event) {
++        ggml_ane_async_barrier();
++    }
++    if (ctx->ane_listen_q) {
++        dispatch_sync(ctx->ane_listen_q, ^{});
++    }
++
+     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+         if (ctx->cmd_bufs[i].obj) {
+             [ctx->cmd_bufs[i].obj release];
+@@ -345,21 +368,16 @@ void ggml_metal_free(ggml_metal_t ctx) {
+         [ctx->buf_refs release];
+     }
+ 
++    if (ctx->prof2_csb) {
++        [(id) ctx->prof2_csb release];
++        ctx->prof2_csb = NULL;
++    }
++
+     if (ctx->pipelines_ext) {
+         ggml_metal_pipelines_free(ctx->pipelines_ext);
+         ctx->pipelines_ext = nil;
+     }
+ 
+-    // Strict drain order: listener -> ANE -> listener so no listener can enqueue ANE work after drain
+-    if (ctx->ane_listen_q) {
+-        dispatch_sync(ctx->ane_listen_q, ^{});
+-    }
+-    if (ctx->ane_event) {
+-        ggml_ane_async_barrier();
+-    }
+-    if (ctx->ane_listen_q) {
+-        dispatch_sync(ctx->ane_listen_q, ^{});
+-    }
+     if (ctx->ane_io_ev) {
+         ggml_ane_shared_event_release(ctx->ane_io_ev);
+         ctx->ane_io_ev = NULL;
+@@ -821,8 +839,9 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf,
+     if (env_shexp < 0) {
+         const char * ev = getenv("GGML_ANE_SHEXP");
+         env_shexp = (ev && atoi(ev) > 0) ? 1 : 0;
++        // Opt-in HW SharedEvent bridge (default 0, matching docs; set GGML_ANE_SHEXP_HW_EVENT=1 to enable)
+         const char * hv = getenv("GGML_ANE_SHEXP_HW_EVENT");
+-        env_hw_ev = (hv && atoi(hv) == 0) ? 0 : 1;
++        env_hw_ev = (hv && atoi(hv) > 0) ? 1 : 0;
+         const char * mv = getenv("GGML_ANE_SHEXP_MODE");
+         if (mv && strcmp(mv, "p256") == 0) {
+             shexp_mode = GGML_ANE_MODE_PALETTE256;
+@@ -920,13 +939,23 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf,
+ 
+     if (!ctx->ane_event) {
+         id<MTLDevice> dev_obj = ggml_metal_device_get_obj(ctx->dev);
+-        ctx->ane_event = [dev_obj newSharedEvent];
++        id<MTLSharedEvent> ev_new = [dev_obj newSharedEvent];
+         dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(
+             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+-        ctx->ane_listen_q = dispatch_queue_create("com.ggml.metal.ane.listen", qa);
+-        ctx->ane_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ctx->ane_listen_q];
++        dispatch_queue_t lq_new = ctx->ane_listen_q ? ctx->ane_listen_q : dispatch_queue_create("com.ggml.metal.ane.listen", qa);
++        MTLSharedEventListener * ls_new = ctx->ane_listener ? ctx->ane_listener : (lq_new ? [[MTLSharedEventListener alloc] initWithDispatchQueue:lq_new] : nil);
++        if (!ev_new || !lq_new || !ls_new) {
++            if (ev_new) [ev_new release];
++            if (ls_new && !ctx->ane_listener) [ls_new release];
++            if (lq_new && !ctx->ane_listen_q) dispatch_release(lq_new);
++            free(skip);
++            return false;
++        }
++        ctx->ane_event    = ev_new;
++        ctx->ane_listen_q = lq_new;
++        ctx->ane_listener = ls_new;
+         // Patch 0099: Bridge MTLSharedEvent Mach port -> IOSurfaceSharedEvent for zero-CPU-bounce HW handoff
+-        if (ctx->ane_event && [ctx->ane_event respondsToSelector:@selector(newSharedEventHandle)]) {
++        if ([ctx->ane_event respondsToSelector:@selector(newSharedEventHandle)]) {
+             MTLSharedEventHandle * h = [ctx->ane_event newSharedEventHandle];
+             if (h && [h respondsToSelector:@selector(eventPort)]) {
+                 uint32_t port = ((uint32_t(*)(id, SEL)) objc_msgSend)(h, @selector(eventPort));
+@@ -1009,40 +1038,8 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf,
+         free(skip);
+         return false;
+     }
+-    for (int k = 0; k < n_jobs; ++k) {
+-        sig_in[k]   = ++ctx->ane_event_seq;
+-        sig_copy[k] = ++ctx->ane_event_seq;
+-        sig_out[k]  = ++ctx->ane_event_seq;
+-        ggml_metal_ane_done_t * st = (ggml_metal_ane_done_t *) calloc(1, sizeof(ggml_metal_ane_done_t));
+-        if (!st) {
+-            for (int j = 0; j < k; ++j) {
+-                dispatch_release(job_states[j]->sem);
+-                [job_states[j]->ev release];
+-                free(job_states[j]);
+-            }
+-            free(job_states);
+-            free(sig_in);
+-            free(sig_copy);
+-            free(sig_out);
+-            free(trig_job);
+-            free(wait_job);
+-            free(skip);
+-            return false;
+-        }
+-        st->ev       = [ctx->ane_event retain];
+-        st->done_val = sig_out[k];
+-        st->sem      = dispatch_semaphore_create(0);
+-        st->n_bytes  = (size_t) jobs[k].out->ne[0] * (size_t) jobs[k].out->ne[1] * sizeof(float);
+-        st->staging  = ctx->ane_staging;
+-        st->dst_out  = (float *) jobs[k].out->data;
+-        st->ctx      = ctx;
+-        __c11_atomic_init(&st->refs, 2); // 1 for ANE completion callback + 1 for copy listener
+-        __c11_atomic_init(&st->ok, false);
+-        job_states[k] = st;
+-    }
+-
+-    // Patch 0099: Zero-CPU-bounce Hardware SharedEvent GPU <-> ANE bridge (single-tile n_tokens <= 512)
+-    bool use_hw_ev = (env_hw_ev != 0 && ctx->ane_io_ev != NULL);
++    // Patch 0099/0109: Opt-in zero-CPU-bounce Hardware SharedEvent GPU <-> ANE bridge (single-tile n_tokens <= 512)
++    bool use_hw_ev = (env_hw_ev != 0 && ctx->ane_io_ev != NULL && n_jobs <= 128);
+     struct ggml_ane_hw_io hw_ios[128];
+     struct ggml_metal_pipeline_with_params pipe_ane_pack   = { 0 };
+     struct ggml_metal_pipeline_with_params pipe_ane_unpack = { 0 };
+@@ -1062,7 +1059,43 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf,
+             }
+         }
+     }
++
++    for (int k = 0; k < n_jobs; ++k) {
++        sig_in[k]   = ++ctx->ane_event_seq;
++        sig_copy[k] = ++ctx->ane_event_seq;
++        sig_out[k]  = ++ctx->ane_event_seq;
++        if (!use_hw_ev) {
++            ggml_metal_ane_done_t * st = (ggml_metal_ane_done_t *) calloc(1, sizeof(ggml_metal_ane_done_t));
++            if (!st) {
++                for (int j = 0; j < k; ++j) {
++                    dispatch_release(job_states[j]->sem);
++                    [job_states[j]->ev release];
++                    free(job_states[j]);
++                }
++                free(job_states);
++                free(sig_in);
++                free(sig_copy);
++                free(sig_out);
++                free(trig_job);
++                free(wait_job);
++                free(skip);
++                return false;
++            }
++            st->ev       = [ctx->ane_event retain];
++            st->done_val = sig_out[k];
++            st->sem      = dispatch_semaphore_create(0);
++            st->n_bytes  = (size_t) jobs[k].out->ne[0] * (size_t) jobs[k].out->ne[1] * sizeof(float);
++            st->staging  = ctx->ane_staging;
++            st->dst_out  = (float *) jobs[k].out->data;
++            st->ctx      = ctx;
++            __c11_atomic_init(&st->refs, 2); // 1 for ANE completion callback + 1 for copy listener
++            __c11_atomic_init(&st->ok, false);
++            job_states[k] = st;
++        }
++    }
+     id<MTLDevice> dev_obj = ggml_metal_device_get_obj(ctx->dev);
++    uint64_t prev_hw_sig_out = 0;
++    bool hw_failed = false;
+ 
+     id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+     [cmd_buf retain];
+@@ -1161,14 +1194,22 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf,
+             const shexp_job_t job = jobs[k];
+             const uint64_t v_in = sig_in[k];
+             if (use_hw_ev) {
++                // Serialize slot-0 HW requests so two FWToFWSignal submissions never collide on in_s[0]/out_s[0]
++                if (prev_hw_sig_out > 0 && !hw_failed) {
++                    if (!ggml_ane_shared_event_wait(ctx->ane_io_ev, prev_hw_sig_out, 5000)) {
++                        hw_failed = true;
++                        g_ane_shexp_latched_off = true;
++                        __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
++                    }
++                }
+                 // Zero-copy Metal pack directly from job.cur -> H15 ANE input IOSurface, then HW signal!
+-                id<MTLBuffer> mtl_in = [dev_obj newBufferWithBytesNoCopy:hw_ios[k].in_base
+-                                                                  length:hw_ios[k].in_bytes
+-                                                                 options:MTLResourceStorageModeShared
+-                                                             deallocator:nil];
++                id<MTLBuffer> mtl_in = !hw_failed ? [dev_obj newBufferWithBytesNoCopy:hw_ios[k].in_base
++                                                                               length:hw_ios[k].in_bytes
++                                                                              options:MTLResourceStorageModeShared
++                                                                          deallocator:nil] : nil;
+                 struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id((struct ggml_tensor *) (uintptr_t) job.cur);
+                 bool sub_ok = false;
+-                if (mtl_in && bid_src.metal) {
++                if (!hw_failed && mtl_in && bid_src.metal) {
+                     struct { int32_t K; int32_t n_tok; int32_t w_tile; int32_t row_stride_h; } kargs = {
+                         (int32_t) job.cur->ne[0], (int32_t) job.cur->ne[1],
+                         hw_ios[k].w_tile, hw_ios[k].row_stride_h
+@@ -1187,21 +1228,34 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf,
+                     [mtl_in release];
+                     [cmd_buf encodeSignalEvent:ctx->ane_event value:v_in];
+                     [cmd_buf commit];
++                    // First-cold-layer guard: let GPU finish paging weights before arming ANE's ~3s FWToFWSignal watchdog
++                    if (!ctx->ane_hw_warmed) {
++                        [cmd_buf waitUntilCompleted];
++                        ctx->ane_hw_warmed = true;
++                    }
+                     sub_ok = ggml_ane_swiglu_ffn_submit_hw_event(
+                         job.w_gate, job.w_up, job.w_down, 512, shexp_mode,
+                         ctx->ane_io_ev, v_in, sig_out[k], ggml_metal_ane_hw_on_error, ctx);
++                    if (sub_ok) {
++                        prev_hw_sig_out = sig_out[k];
++                    } else {
++                        // Drain prior GPU CB & ANE work BEFORE advancing signaledValue so we never jump ahead
++                        [cmd_buf waitUntilCompleted];
++                        ggml_ane_async_barrier();
++                        ctx->ane_event.signaledValue = sig_out[k];
++                        hw_failed = true;
++                        g_ane_shexp_latched_off = true;
++                        __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
++                    }
+                 } else {
+                     if (mtl_in) [mtl_in release];
++                    // Advance sig_out[k] strictly in GPU FIFO order (never CPU jump-ahead)
++                    [cmd_buf encodeSignalEvent:ctx->ane_event value:sig_out[k]];
+                     [cmd_buf commit];
+-                }
+-                if (!sub_ok) {
+-                    ctx->ane_event.signaledValue = sig_out[k];
++                    hw_failed = true;
+                     g_ane_shexp_latched_off = true;
+                     __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
+                 }
+-                // Release unused listener job_state for this job (never scheduled on listener)
+-                ggml_metal_ane_done_release(job_states[k]);
+-                ggml_metal_ane_done_release(job_states[k]);
+                 [ctx->cmd_bufs_ext addObject:cmd_buf];
+                 ctx->cmd_buf_last = cmd_buf;
+ 
+@@ -1525,6 +1579,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+         }
+         if (metal_profile_env == 0 && ctx->abort_callback == NULL && !use_capture) {
+             if (ggml_metal_try_ane_shexp(ctx, gf, queue)) {
++                if (__c11_atomic_exchange(&ctx->ane_graph_failed, false, __ATOMIC_ACQ_REL)) {
++                    return GGML_STATUS_FAILED;
++                }
+                 return GGML_STATUS_SUCCESS;
+             }
+             const int df2_rc = ggml_metal_try_ane_dflash2(ctx, gf, queue);
+@@ -1535,16 +1592,18 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                 return GGML_STATUS_FAILED;
+             }
+         }
+-        if (metal_profile_env >= 2 && gf->n_nodes >= metal_profile_min_nodes) {
++        if (metal_profile_env >= 2 && !use_capture && ctx->abort_callback == NULL && gf->n_nodes >= metal_profile_min_nodes) {
+             if (@available(macOS 11.0, iOS 14.0, *)) {
+                 id<MTLDevice> mtl_dev = (id<MTLDevice>) ggml_metal_device_get_obj(ctx->dev);
+-                static id<MTLCounterSampleBuffer> g_prof2_csb = nil;
+-                static double g_prof2_gpu_hz = 0.0;
+-                static int    g_prof2_init   = 0;
+                 const int MAX_ENC_PER_CB = 2048;
+ 
+-                if (g_prof2_init == 0) {
+-                    g_prof2_init = -1;
++                if (atomic_load_explicit(&g_midcb_count, memory_order_acquire) > 0 && ctx->prof2_call == 0) {
++                    GGML_LOG_WARN("%s: GGML_METAL_PROFILE=2 bypasses %d registered mid-CB hook(s)\n",
++                                  __func__, atomic_load_explicit(&g_midcb_count, memory_order_relaxed));
++                }
++
++                if (ctx->prof2_init == 0) {
++                    ctx->prof2_init = -1;
+                     if ([mtl_dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+                         id<MTLCounterSet> ts_set = nil;
+                         for (id<MTLCounterSet> cs in mtl_dev.counterSets) {
+@@ -1559,46 +1618,52 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                             desc.sampleCount = (NSUInteger) (MAX_ENC_PER_CB * 2);
+                             desc.storageMode = MTLStorageModeShared;
+                             NSError * err = nil;
+-                            g_prof2_csb = [mtl_dev newCounterSampleBufferWithDescriptor:desc error:&err];
++                            id<MTLCounterSampleBuffer> csb = [mtl_dev newCounterSampleBufferWithDescriptor:desc error:&err];
+                             [desc release];
+-                            if (g_prof2_csb != nil) {
+-                                // Calibrate GPU timestamp frequency once against CPU monotonic clock (exact 1000.000 MHz on Apple9)
++                            if (csb != nil) {
++                                ctx->prof2_csb = (void *) csb; // owned +1, released in ggml_metal_free
+                                 MTLTimestamp cpu0 = 0, gpu0 = 0, cpu1 = 0, gpu1 = 0;
+                                 [mtl_dev sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+                                 usleep(20000);
+                                 [mtl_dev sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+                                 if (cpu1 > cpu0 && gpu1 > gpu0) {
+-                                    g_prof2_gpu_hz = (double) (gpu1 - gpu0) / ((double) (cpu1 - cpu0) * 1e-9);
++                                    ctx->prof2_gpu_hz = (double) (gpu1 - gpu0) / ((double) (cpu1 - cpu0) * 1e-9);
+                                 } else {
+-                                    g_prof2_gpu_hz = 1.0e9;
++                                    ctx->prof2_gpu_hz = 1.0e9;
+                                 }
+-                                g_prof2_init = 1;
++                                ctx->prof2_init = 1;
+                             }
+                         }
+                     }
+                 }
+ 
+-                if (g_prof2_init == 1 && g_prof2_csb != nil) {
+-                    static int prof2_call = 0;
+-                    prof2_call++;
++                if (ctx->prof2_init == 1 && ctx->prof2_csb != NULL) {
++                    id<MTLCounterSampleBuffer> prof2_csb = (id<MTLCounterSampleBuffer>) ctx->prof2_csb;
++                    ctx->prof2_call++;
+ 
+                     typedef struct {
+                         char   key[128];
+                         int    count;
+                         double us;
+                     } prof2_bucket_t;
+-                    static prof2_bucket_t buckets[2048];
+-                    static char enc_keys[2048][128];
+-                    static double gap_ns_list[2048];
++                    prof2_bucket_t * buckets = (prof2_bucket_t *) calloc(2048, sizeof(prof2_bucket_t));
++                    char (*enc_keys)[128]    = (char (*)[128]) calloc(2048, 128);
++                    double * gap_ns_list     = (double *) calloc(2048, sizeof(double));
++                    if (!buckets || !enc_keys || !gap_ns_list) {
++                        free(buckets); free(enc_keys); free(gap_ns_list);
++                        return GGML_STATUS_FAILED;
++                    }
+                     int n_buckets = 0;
+                     int total_encs = 0;
+                     int n_gaps = 0;
++                    int total_gap_count = 0;
+                     double total_gpu_us = 0.0;
+                     double total_gap_us = 0.0;
+                     double total_ovl_us = 0.0;
+                     double total_span_us = 0.0;
++                    bool cb_failed = false;
+ 
+-                    for (int i0 = 0; i0 < gf->n_nodes; ) {
++                    for (int i0 = 0; i0 < gf->n_nodes && !cb_failed; ) {
+                         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                         [cb retain];
+                         [cb enqueue];
+@@ -1612,7 +1677,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                             }
+ 
+                             const int i1 = MIN(i0 + 16, gf->n_nodes);
+-                            ggml_metal_encoder_set_counter_sample_buffer((void *) g_prof2_csb, n_enc * 2, n_enc * 2 + 1);
++                            ggml_metal_encoder_set_counter_sample_buffer(ctx->prof2_csb, n_enc * 2, n_enc * 2 + 1);
+                             ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cb, gf, ctx->finfo, i0, i1, false, false, 0);
+                             const int res = ggml_metal_op_encode(ctx_op, 0);
+                             ggml_metal_op_free(ctx_op);
+@@ -1653,13 +1718,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+ 
+                         [cb commit];
+                         [cb waitUntilCompleted];
++                        if ([cb status] != MTLCommandBufferStatusCompleted) {
++                            GGML_LOG_ERROR("%s: GGML_METAL_PROFILE=2 command buffer failed with status %lu\n",
++                                           __func__, (unsigned long) [cb status]);
++                            ctx->has_error = true;
++                            cb_failed = true;
++                        }
+                         [cb release];
+ 
+-                        if (n_enc > 0) {
+-                            NSData * resolved = [g_prof2_csb resolveCounterRange:NSMakeRange(0, (NSUInteger) (n_enc * 2))];
++                        if (!cb_failed && n_enc > 0) {
++                            NSData * resolved = [prof2_csb resolveCounterRange:NSMakeRange(0, (NSUInteger) (n_enc * 2))];
+                             if (resolved && resolved.length >= (NSUInteger) (n_enc * 2 * sizeof(MTLCounterResultTimestamp))) {
+                                 const MTLCounterResultTimestamp * ts = (const MTLCounterResultTimestamp *) resolved.bytes;
+-                                const double tick_to_us = 1.0e6 / g_prof2_gpu_hz;
++                                const double tick_to_us = 1.0e6 / ctx->prof2_gpu_hz;
+                                 uint64_t first_ts = MTLCounterErrorValue;
+                                 uint64_t last_ts  = 0;
+                                 uint64_t prev_end = MTLCounterErrorValue;
+@@ -1678,6 +1749,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                                             if (t_s >= prev_end) {
+                                                 const double g_us = (double) (t_s - prev_end) * tick_to_us;
+                                                 total_gap_us += g_us;
++                                                total_gap_count++;
+                                                 if (n_gaps < 2048) {
+                                                     gap_ns_list[n_gaps++] = g_us * 1000.0;
+                                                 }
+@@ -1716,45 +1788,51 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
+                         }
+                     }
+ 
+-                    for (int a = 0; a < n_buckets; ++a) {
+-                        for (int b = a + 1; b < n_buckets; ++b) {
+-                            if (buckets[b].us > buckets[a].us) {
+-                                prof2_bucket_t tmp = buckets[a]; buckets[a] = buckets[b]; buckets[b] = tmp;
++                    if (!cb_failed) {
++                        for (int a = 0; a < n_buckets; ++a) {
++                            for (int b = a + 1; b < n_buckets; ++b) {
++                                if (buckets[b].us > buckets[a].us) {
++                                    prof2_bucket_t tmp = buckets[a]; buckets[a] = buckets[b]; buckets[b] = tmp;
++                                }
+                             }
+                         }
+-                    }
+-                    double p50_gap_ns = 0.0;
+-                    if (n_gaps > 0) {
+-                        for (int a = 0; a < n_gaps; ++a) {
+-                            for (int b = a + 1; b < n_gaps; ++b) {
+-                                if (gap_ns_list[b] < gap_ns_list[a]) {
+-                                    double tmp = gap_ns_list[a]; gap_ns_list[a] = gap_ns_list[b]; gap_ns_list[b] = tmp;
++                        double p50_gap_ns = 0.0;
++                        if (n_gaps > 0) {
++                            for (int a = 0; a < n_gaps; ++a) {
++                                for (int b = a + 1; b < n_gaps; ++b) {
++                                    if (gap_ns_list[b] < gap_ns_list[a]) {
++                                        double tmp = gap_ns_list[a]; gap_ns_list[a] = gap_ns_list[b]; gap_ns_list[b] = tmp;
++                                    }
+                                 }
+                             }
++                            p50_gap_ns = gap_ns_list[n_gaps / 2];
++                        }
++                        const double avg_gap_ns = total_gap_count > 0 ? (total_gap_us * 1000.0) / total_gap_count : 0.0;
++                        const double duty_pct   = total_span_us > 0.0 ? 100.0 * total_gpu_us / total_span_us : 0.0;
++
++                        fprintf(stderr,
++                                "\n=== GGML_METAL_PROFILE=2 (1ns HW CounterSampleBuffer @ %.3f MHz) call=%d nodes=%d encs=%d "
++                                "active=%.2f ms span=%.2f ms (duty=%.1f%%) ovl=%.2f ms gap=%.2f ms (avg=%.0f ns, p50=%.0f ns) ===\n",
++                                ctx->prof2_gpu_hz / 1.0e6, ctx->prof2_call, gf->n_nodes, total_encs,
++                                total_gpu_us / 1000.0, total_span_us / 1000.0, duty_pct,
++                                total_ovl_us / 1000.0, total_gap_us / 1000.0, avg_gap_ns, p50_gap_ns);
++                        const int lim = MIN(n_buckets, 45);
++                        for (int k = 0; k < lim; ++k) {
++                            fprintf(stderr, "  %6.2f ms (%5.1f%%) x%-4d (%7.2f us)  %s\n",
++                                    buckets[k].us / 1000.0, 100.0 * buckets[k].us / (total_gpu_us > 0 ? total_gpu_us : 1.0),
++                                    buckets[k].count, buckets[k].us / buckets[k].count, buckets[k].key);
+                         }
+-                        p50_gap_ns = gap_ns_list[n_gaps / 2];
+-                    }
+-                    const double avg_gap_ns = n_gaps > 0 ? (total_gap_us * 1000.0) / n_gaps : 0.0;
+-                    const double duty_pct   = total_span_us > 0.0 ? 100.0 * total_gpu_us / total_span_us : 0.0;
+-
+-                    fprintf(stderr,
+-                            "\n=== GGML_METAL_PROFILE=2 (1ns HW CounterSampleBuffer @ %.3f MHz) call=%d nodes=%d encs=%d "
+-                            "active=%.2f ms span=%.2f ms (duty=%.1f%%) ovl=%.2f ms gap=%.2f ms (avg=%.0f ns, p50=%.0f ns) ===\n",
+-                            g_prof2_gpu_hz / 1.0e6, prof2_call, gf->n_nodes, total_encs,
+-                            total_gpu_us / 1000.0, total_span_us / 1000.0, duty_pct,
+-                            total_ovl_us / 1000.0, total_gap_us / 1000.0, avg_gap_ns, p50_gap_ns);
+-                    const int lim = MIN(n_buckets, 45);
+-                    for (int k = 0; k < lim; ++k) {
+-                        fprintf(stderr, "  %6.2f ms (%5.1f%%) x%-4d (%7.2f us)  %s\n",
+-                                buckets[k].us / 1000.0, 100.0 * buckets[k].us / (total_gpu_us > 0 ? total_gpu_us : 1.0),
+-                                buckets[k].count, buckets[k].us / buckets[k].count, buckets[k].key);
+                     }
++                    free(buckets);
++                    free(enc_keys);
++                    free(gap_ns_list);
++                    [ctx->buf_refs removeAllObjects];
+                     ctx->cmd_buf_last = nil;
+-                    return GGML_STATUS_SUCCESS;
++                    return cb_failed ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
+                 }
+             }
+         }
+-        if (metal_profile_env > 0 && gf->n_nodes >= metal_profile_min_nodes) {
++        if (metal_profile_env > 0 && !use_capture && ctx->abort_callback == NULL && gf->n_nodes >= metal_profile_min_nodes) {
+             static int prof_call = 0;
+             prof_call++;
+             typedef struct {
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+index 6130dda40..9de4a71cd 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.h
++++ b/ggml/src/ggml-metal/ggml-metal-device.h
+@@ -87,6 +87,7 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
+ void ggml_metal_encoder_set_bytes (ggml_metal_encoder_t encoder, void * data, size_t size, int idx);
+ void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx);
+ void ggml_metal_encoder_set_texture(ggml_metal_encoder_t encoder, void * texture, int idx);
++void ggml_metal_encoder_set_texture_retained(ggml_metal_encoder_t encoder, void * texture, int idx);
+ 
+ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx);
+ 
+@@ -491,7 +492,9 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
+ //
+ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
+ 
+-// Patch 0100: Hardware MTLTextureCompressionTypeLossless (RGBA32Uint) Blit-populated texture cache
++// Patch 0100/0109: Hardware MTLTextureCompressionTypeLossless (RGBA32Uint) Blit-populated texture cache.
++// Returns a +1 retained texture handle; transfer ownership to ggml_metal_encoder_set_texture_retained()
++// or release via ggml_metal_device_lossless_tex_release().
+ void * ggml_metal_device_lossless_tex_acquire(
+         ggml_metal_device_t dev,
+         struct ggml_metal_buffer_id src0,
+@@ -499,6 +502,7 @@ void * ggml_metal_device_lossless_tex_acquire(
+         uint32_t N,
+         enum ggml_type type,
+         uint64_t content_hash);
++void ggml_metal_device_lossless_tex_release(void * texture);
+ 
+ // Patch 0101: Uncached Metal 3 MTLIO cold file read directly into a page-aligned host/shared GPU buffer
+ bool ggml_metal_device_read_file_uncached(
+diff --git a/ggml/src/ggml-metal/ggml-metal-device.m b/ggml/src/ggml-metal/ggml-metal-device.m
+index 055686d97..68098b2ce 100644
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -9,11 +9,13 @@
+ #include <Foundation/Foundation.h>
+ #include <Metal/Metal.h>
+ #include <objc/message.h>
++#include <objc/runtime.h>
+ 
+ #include <stdatomic.h>
+ #include <sys/sysctl.h>
+ #include <time.h>
+ #if TARGET_OS_OSX
++#include <mach/mach.h>
+ #include <mach/mach_vm.h>
+ #endif
+ 
+@@ -1073,8 +1075,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
+ 
+ struct ggml_metal_encoder {
+     id<MTLComputeCommandEncoder> obj;
++    id<MTLCommandBuffer>         cmd_buf; // borrowed for encoder lifetime
+ };
+ 
++static char g_ggml_metal_cb_retained_res_key = 0;
++
+ static _Thread_local void * g_encoder_csb       = NULL;
+ static _Thread_local int    g_encoder_csb_start = 0;
+ static _Thread_local int    g_encoder_csb_end   = 0;
+@@ -1089,6 +1094,7 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
+     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
+ 
+     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
++    res->cmd_buf = cmd_buf;
+ 
+     if (g_encoder_csb != NULL) {
+         void * csb_raw = g_encoder_csb;
+@@ -1150,7 +1156,33 @@ void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_met
+ }
+ 
+ void ggml_metal_encoder_set_texture(ggml_metal_encoder_t encoder, void * texture, int idx) {
+-    [encoder->obj setTexture:(__bridge id<MTLTexture>) texture atIndex:idx];
++    id<MTLTexture> tex = (__bridge id<MTLTexture>) texture;
++    if (tex != nil) {
++        [encoder->obj useResource:tex usage:MTLResourceUsageRead];
++    }
++    [encoder->obj setTexture:tex atIndex:idx];
++}
++
++void ggml_metal_encoder_set_texture_retained(ggml_metal_encoder_t encoder, void * texture, int idx) {
++    id<MTLTexture> tex = (id<MTLTexture>) texture;
++    if (tex != nil) {
++        [encoder->obj useResource:tex usage:MTLResourceUsageRead];
++        [encoder->obj setTexture:tex atIndex:idx];
++        // Keep texture alive for the full lifetime of commandBufferWithUnretainedReferences
++        // even if the device LRU evicts the entry before GPU execution completes.
++        if (encoder->cmd_buf != nil) {
++            NSMutableArray * arr = objc_getAssociatedObject(encoder->cmd_buf, &g_ggml_metal_cb_retained_res_key);
++            if (arr == nil) {
++                arr = [[NSMutableArray alloc] init];
++                objc_setAssociatedObject(encoder->cmd_buf, &g_ggml_metal_cb_retained_res_key, arr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++                [arr release];
++            }
++            [arr addObject:tex];
++        }
++        [tex release];
++    } else {
++        [encoder->obj setTexture:nil atIndex:idx];
++    }
+ }
+ 
+ void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx) {
+@@ -2118,7 +2150,8 @@ void * ggml_metal_device_lossless_tex_acquire(
+             if (e->key_metal == src0.metal && e->key_offs == src0.offs &&
+                 e->K == K && e->N == N && e->type == type && e->hash == content_hash && e->tex != nil) {
+                 e->last_use = ++c->clock;
+-                void * res = (__bridge void *) e->tex;
++                [e->tex retain]; // +1 caller ref so concurrent LRU eviction cannot UAF
++                void * res = (void *) e->tex;
+                 [c->lock unlock];
+                 return res;
+             }
+@@ -2193,15 +2226,22 @@ void * ggml_metal_device_lossless_tex_acquire(
+         slot->hash      = content_hash;
+         slot->last_use  = ++c->clock;
+         slot->bytes     = bytes;
+-        slot->tex       = tex; // retained (+1)
++        slot->tex       = tex; // cache owns +1
+         c->cur_bytes   += bytes;
+ 
+-        void * res = (__bridge void *) tex;
++        [tex retain]; // +1 caller ref
++        void * res = (void *) tex;
+         [c->lock unlock];
+         return res;
+     }
+ }
+ 
++void ggml_metal_device_lossless_tex_release(void * texture) {
++    if (texture != NULL) {
++        [(id<MTLTexture>) texture release];
++    }
++}
++
+ // Patch 0101: Uncached Metal 3 MTLIO cold file read directly into page-aligned shared GPU memory.
+ // Uses MTLIOAccelDevice::newUncachedIOFileHandleWithURL:error: via respondsToSelector: (zero OS page-cache
+ // bloat, zero CPU memcpy), falling back cleanly to standard newIOFileHandleWithURL:error: or false.
+@@ -2618,6 +2658,23 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
+                          ? dev->props.max_working_set_size
+                          : dev->mtl_device.recommendedMaxWorkingSetSize;
+         size_t cur = dev->mtl_device.currentAllocatedSize;
++#if TARGET_OS_OSX
++        // When AppleAVD guard is active, account for system-wide wired pages (XNU/WindowServer/IOSurface)
++        // in addition to Metal's own allocations so total system wired RAM stays below the 50% cliff.
++        if (dev->props.max_working_set_size > 0 &&
++            dev->props.max_working_set_size < dev->mtl_device.recommendedMaxWorkingSetSize) {
++            vm_statistics64_data_t vm = { 0 };
++            mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
++            vm_size_t page_sz = 0;
++            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &cnt) == KERN_SUCCESS &&
++                host_page_size(mach_host_self(), &page_sz) == KERN_SUCCESS) {
++                const size_t sys_wired = (size_t) vm.wire_count * (size_t) page_sz;
++                if (sys_wired > cur) {
++                    cur = sys_wired;
++                }
++            }
++        }
++#endif
+         // it's possible to allocate more than `recommendedMaxWorkingSetSize`
+         *free      = *total > cur ? *total - cur : 0;
+     } else {
+@@ -3529,6 +3586,14 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
+ 
+     if (!ggml_metal_buffer_rset_init(res)) {
+         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
++        for (int i = 0; i < res->n_buffers; ++i) {
++            if (res->buffers[i].metal != nil) {
++                [res->buffers[i].metal release];
++            }
++        }
++        if (res->is_shared && res->owned && res->all_data != NULL) {
++            vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)res->all_data, res->all_size);
++        }
+         free(res);
+         return NULL;
+     }
+@@ -3629,6 +3694,14 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
+ 
+     if (!ggml_metal_buffer_rset_init(res)) {
+         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
++        for (int i = 0; i < res->n_buffers; ++i) {
++            if (res->buffers[i].metal != nil) {
++                [res->buffers[i].metal release];
++            }
++        }
++        if (res->is_shared && res->owned && res->all_data != NULL) {
++            vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)res->all_data, res->all_size);
++        }
+         free(res);
+         return NULL;
+     }
+diff --git a/ggml/src/ggml-metal/ggml-metal-fusion.cpp b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+index e11aa8b0a..39ee04982 100644
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -1646,8 +1646,14 @@ static bool ggml_metal_fusion_check_mul_mat_dualpipe_swiglu(
+     if (x->nb[0] != sizeof(float) || !ggml_is_contiguous(glu)) {
+         return false;
+     }
+-    // Prefill batch (ne11 >= 9) — disjoint from few-row MMA (2 <= ne11 <= 8)
+-    if (x->ne[1] <= 8 || x->ne[2] != 1 || x->ne[3] != 1 || w0->ne[2] != 1 || w0->ne[3] != 1) {
++    // Enforce contiguous inner weight stride & 16-byte float4 / 8-byte half4 alignment required by MSL loads
++    if (w0->nb[0] != ggml_type_size(w0->type) ||
++        (w0->nb[1] & 7) != 0 || ((uintptr_t) w0->data & 7) != 0 || ((uintptr_t) w1->data & 7) != 0 ||
++        (x->nb[1] & 15) != 0 || ((uintptr_t) x->data & 15) != 0) {
++        return false;
++    }
++    // Prefill batch (ne11 > 16) — strictly disjoint from few-row MMA (GGML_METAL_MMA_ROWS_MAX = 16)
++    if (x->ne[1] <= 16 || x->ne[2] != 1 || x->ne[3] != 1 || w0->ne[2] != 1 || w0->ne[3] != 1) {
+         return false;
+     }
+     if (w0->ne[0] < 64 || (w0->ne[0] % 32) != 0) {
+diff --git a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+index c82871892..f602cbece 100644
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -4085,6 +4085,12 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+             (op->src[0]->type == GGML_TYPE_F16 || (op->src[0]->type == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
+             op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+             props_dev->has_simdgroup_mm &&
++            op->src[0]->op == GGML_OP_NONE &&
++            (op->src[0]->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) == 0 &&
++            op->src[0]->view_src == nullptr &&
++            op->src[0]->buffer != nullptr &&
++            ggml_backend_buffer_get_usage(op->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
++            ggml_metal_buffer_is_shared((ggml_metal_buffer_t) op->src[0]->buffer->context) &&
+             !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
+             ggml_is_contiguous(op->src[0]) &&
+             op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+@@ -4093,6 +4099,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+             op->src[0]->ne[0] <= 131072 && op->src[0]->ne[1] <= 16384 &&
+             op->src[1]->ne[1] >= 4 &&
+             op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
++            (op->src[1]->nb[1] & 15) == 0 && ((uintptr_t) op->src[1]->data & 15) == 0 &&
+             ggml_get_src_scale(op, 0) == nullptr) {
+             int n_f_chk = 0;
+             const bool has_fuse = ctx->use_fusion() && (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_f_chk) != nullptr);
+@@ -4130,13 +4137,14 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+                         const uint32_t m_blk = (op->src[0]->type == GGML_TYPE_BF16) ? 8u : 16u;
+                         ggml_metal_encoder_set_pipeline(enc, p_lt);
+                         ggml_metal_encoder_set_bytes   (enc, &kargs, sizeof(kargs), 0);
+-                        ggml_metal_encoder_set_texture (enc, w_tex, 0);
++                        ggml_metal_encoder_set_texture_retained(enc, w_tex, 0);
+                         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+                         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+                         ggml_metal_encoder_dispatch_threadgroups(enc,
+                             (int) (N >> 6), (int) ((M + m_blk - 1u) / m_blk), 1, 128, 1, 1);
+                         return 1;
+                     }
++                    ggml_metal_device_lossless_tex_release(w_tex);
+                 }
+             }
+         }
+@@ -4332,6 +4340,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+                 const ggml_tensor * m_gate = (glu->src[0] == m0) ? m0 : m1;
+                 const ggml_tensor * m_up   = (glu->src[0] == m0) ? m1 : m0;
+ 
++                if (m_gate->src[0]->type != GGML_TYPE_BF16 || props_dev->has_bfloat) {
+                 auto pipeline = ggml_metal_library_get_pipeline_mul_mm_swiglu_dualpipe(lib, m_gate->src[0]->type);
+                 if (pipeline.pipeline) {
+                     ctx->count_fusions(fusion);
+@@ -4366,6 +4375,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
+                     ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + 63) / 64), ((ne01 + 31) / 32), 1, 32, 4, 1);
+                     return 3;
+                 }
++                }
+             }
+         }
+ 
+diff --git a/ggml/src/ggml-metal/kernels/misc.metal b/ggml/src/ggml-metal/kernels/misc.metal
+index 3e0fc544b..e4fc6ce39 100644
+--- a/ggml/src/ggml-metal/kernels/misc.metal
++++ b/ggml/src/ggml-metal/kernels/misc.metal
+@@ -3095,7 +3095,8 @@ kernel void kernel_ane_unpack_f16_T_to_f32(
+     const int32_t t = (int32_t) gid.x;
+     const int32_t c = (int32_t) gid.y;
+     if (t >= args.n_tok || c >= args.K) return;
+-    dst[(int64_t) t * args.K + c] = float(src[(int64_t) c * args.row_stride_h + t]);
++    const float v = float(src[(int64_t) c * args.row_stride_h + t]);
++    dst[(int64_t) t * args.K + c] = isfinite(v) ? v : 0.0f;
+ }
+ 
+ // Patch 0100: Apple9 G15S Hardware MTLTextureCompressionTypeLossless (RGBA32Uint, 8x16b/texel)
+@@ -3321,8 +3322,8 @@ inline void dualpipe_swiglu_store_tile8x8(
+     if (gm < M) {
+         const float2 g2 = float2(sg_g[e0], sg_g[e0 + 1u]);
+         const float2 u2 = float2(sg_u[e0], sg_u[e0 + 1u]);
+-        // FP16 ALU pipe sigmoid (clamped to [-16, 16] so half exp stays finite and monotonic)
+-        const half2  gh = half2(clamp(g2, float2(-16.0f), float2(16.0f)));
++        // FP16 ALU pipe sigmoid (clamped to [-11, 11] since ln(65504) = 11.09 so half exp(-gh) stays strictly finite under -O3)
++        const half2  gh = half2(clamp(g2, float2(-11.0f), float2(11.0f)));
+         const half2  sg = half2(1.0h) / (half2(1.0h) + exp(-gh));
+         const float2 y2 = g2 * float2(sg) * u2;
+         device float * yr = (device float *) dst + (ulong) gm * (ulong) N;
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 976825d52..09fe0cab4 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <cinttypes>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <future>
+ #include <regex>
+@@ -1873,7 +1874,7 @@ bool llama_model_loader::load_all_data(
+     // while keeping lazy tensors (e.g. 11.5 GiB PLE) on demand-paged mmap!
+     std::unordered_set<ggml_tensor *> mtlio_loaded;
+     const char * mtlio_en_env = std::getenv("LLAMA_METAL_MTLIO");
+-    const bool mtlio_allow = !(mtlio_en_env && mtlio_en_env[0] != '\0' && std::atoi(mtlio_en_env) == 0);
++    const bool mtlio_allow = (mtlio_en_env && mtlio_en_env[0] != '\0' && std::atoi(mtlio_en_env) != 0);
+     if (!use_mmap && !check_tensors && mtlio_allow) {
+         using mtlio_load_fn_t = bool (*)(ggml_backend_buffer_t, const char *, struct ggml_tensor * const *, const uint64_t *, size_t);
+         struct mtlio_group {
+diff --git a/src/llama-moe-cache.cpp b/src/llama-moe-cache.cpp
+index fa8ca648e..a52584aff 100644
+--- a/src/llama-moe-cache.cpp
++++ b/src/llama-moe-cache.cpp
+@@ -33,6 +33,7 @@
+ #include <unistd.h>
+ #elif defined(__APPLE__)
+ #include <fcntl.h>
++#include <sys/resource.h>
+ #include <mach/mach.h>
+ #include <pthread.h>
+ #include <pthread/qos.h>
+@@ -664,9 +665,12 @@ struct moe_cache_reader {
+         for (int32_t i = 0; i < n_threads; ++i) {
+             workers.emplace_back([this] {
+ #if defined(__APPLE__)
++                // Synchronous direct-IO expert readers are joined by foreground upload(); default OFF
++                // to avoid XNU IOPOL_THROTTLE / CV priority inversion. Opt-in via LLAMA_APPLE_BG_IO_QOS=1.
+                 const char * qos_env = std::getenv("LLAMA_APPLE_BG_IO_QOS");
+-                if (!qos_env || std::atoi(qos_env) != 0) {
++                if (qos_env && qos_env[0] != '\0' && std::atoi(qos_env) != 0) {
+                     pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
++                    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_PASSIVE);
+                 }
+ #endif
+                 worker();
+diff --git a/src/llama-qsa-cold.cpp b/src/llama-qsa-cold.cpp
+index 0b503d048..928ac2d44 100644
+--- a/src/llama-qsa-cold.cpp
++++ b/src/llama-qsa-cold.cpp
+@@ -22,6 +22,7 @@
+ #include <dlfcn.h>
+ #include <pthread.h>
+ #include <pthread/qos.h>
++#include <sys/resource.h>
+ #endif
+ 
+ namespace {
+@@ -302,11 +303,16 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
+         for (size_t tid = 0; tid < n_io_workers; ++tid) {
+             io_workers.emplace_back([this, tid]() {
+ #if defined(__APPLE__)
+-                // UMA QoS isolation: pin background NVMe cold-KV I/O workers to BACKGROUND QoS so
+-                // foreground P-core decode/AMX retains full UMA DRAM bandwidth (disable via LLAMA_APPLE_BG_IO_QOS=0).
++                // Synchronous cold-KV read workers are joined by the foreground decode thread on misses,
++                // so keep USER_INTERACTIVE by default (QOS_CLASS_BACKGROUND triggers XNU IOPOL_THROTTLE
++                // disk sleeps & un-inheritable CV priority inversion). Opt-in via LLAMA_APPLE_BG_IO_QOS=1
++                // pairs BACKGROUND QoS with IOPOL_PASSIVE to avoid VFS disk throttling.
+                 const char * bg_env = std::getenv("LLAMA_APPLE_BG_IO_QOS");
+-                const bool use_bg_qos = (bg_env == nullptr || bg_env[0] == '\0') ? true : (std::atoi(bg_env) != 0);
++                const bool use_bg_qos = (bg_env != nullptr && bg_env[0] != '\0' && std::atoi(bg_env) != 0);
+                 pthread_set_qos_class_self_np(use_bg_qos ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INTERACTIVE, 0);
++                if (use_bg_qos) {
++                    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_PASSIVE);
++                }
+ #endif
+                 size_t local_epoch = 0;
+                 while (true) {
+diff --git a/tools/mtmd/mtmd-hw-apple.h b/tools/mtmd/mtmd-hw-apple.h
+index 4c2d65da0..d73e4dcf7 100644
+--- a/tools/mtmd/mtmd-hw-apple.h
++++ b/tools/mtmd/mtmd-hw-apple.h
+@@ -36,11 +36,23 @@ bool mtmd_apple_hw_resize_rgb(
+ 
+ // Direct zero-copy IOSurfaceRef (32BGRA or 420v/420f NV12) -> RGB888 hardware resize via MSR16 / MSR_ASE_CORE
+ // with coded-space scaling (DisablePseudoLinearScaling=@YES by default for PyTorch/PIL VLM parity),
+-// optional single-pass IosaColorManager 3x128-bin hardware ROI histogram (out_hist384 != nullptr;
+-// roi_x/y/w/h are in first-pass output coordinates, or 0 for full frame), optional YCbCr-only NV12
++// optional final-pass IosaColorManager 3x128-bin hardware ROI histogram (out_hist384 != nullptr;
++// roi_x/y/w/h are in final dst_w x dst_h output coordinates, or 0 for full frame), optional YCbCr-only NV12
+ // hardware enhancement + denoise (enhance_nv12 == true, ignored safely on BGRA), and optional D4
+-// hardware geometry Transform (0..7: bit0=HFlip, bit1=VFlip, bit2=90degCW transpose).
++// hardware geometry Transform matching AppleM2ScalerCSC kIOSurfaceAcceleratorSymmetricTransformKey:
++//   0 = Identity, 1 (bit0) = VFlip, 2 (bit1) = HFlip, 3 = Rot180,
++//   4 (bit2) = Rot90CW, 5 = AntiTranspose, 6 = Transpose, 7 = Rot270CW.
+ // src_iosurface is an IOSurfaceRef passed as void* to keep C++ headers Objective-C-free.
++enum mtmd_apple_hw_transform {
++    MTMD_APPLE_HW_TRANSFORM_IDENTITY      = 0,
++    MTMD_APPLE_HW_TRANSFORM_VFLIP         = 1,
++    MTMD_APPLE_HW_TRANSFORM_HFLIP         = 2,
++    MTMD_APPLE_HW_TRANSFORM_ROT180        = 3,
++    MTMD_APPLE_HW_TRANSFORM_ROT90_CW      = 4,
++    MTMD_APPLE_HW_TRANSFORM_ANTITRANSPOSE = 5,
++    MTMD_APPLE_HW_TRANSFORM_TRANSPOSE     = 6,
++    MTMD_APPLE_HW_TRANSFORM_ROT270_CW     = 7,
++};
+ bool mtmd_apple_hw_resize_iosurface_to_rgb(
+     void * src_iosurface,
+     int dst_w,
+@@ -60,6 +72,8 @@ bool mtmd_apple_hw_resize_iosurface_to_rgb(
+ // (pass wait_mach_port=0 / signal_mach_port=0 to omit wait or signal; if both equal, uses single
+ // SharedEventSrcRef Wait+Signal). Executes single-pass resize/format-convert/D4-transform with
+ // coded-space DisablePseudoLinearScaling=@YES and upscale-scoped MSR_ASE_CORE.
++// IMPORTANT: SharedEventSrcWait blocks the calling thread synchronously inside the scaler driver until
++// wait_val signals; any Metal command buffer that signals wait_val MUST already be committed before calling!
+ bool mtmd_apple_hw_transfer_iosurface_fence(
+     void * src_iosurface,
+     void * dst_iosurface,
+diff --git a/tools/mtmd/mtmd-hw-apple.mm b/tools/mtmd/mtmd-hw-apple.mm
+index 8c38a0600..72c9425d0 100644
+--- a/tools/mtmd/mtmd-hw-apple.mm
++++ b/tools/mtmd/mtmd-hw-apple.mm
+@@ -238,6 +238,7 @@ struct Msr16Engine {
+     std::mutex                mtx;
+     bool                      probed      = false;
+     bool                      avail       = false;
++    fn_iosa_create_t          create_fn     = nullptr;
+     fn_iosa_transfer_t        transfer_fn   = nullptr;
+     fn_iosa_get_hist_t        get_hist_fn   = nullptr;
+     fn_iose_from_port_t       iose_port_fn  = nullptr;
+@@ -254,7 +255,7 @@ struct Msr16Engine {
+             "/System/Library/PrivateFrameworks/IOSurfaceAccelerator.framework/IOSurfaceAccelerator",
+             RTLD_LAZY);
+         if (!handle) return;
+-        auto create_fn = (fn_iosa_create_t)   dlsym(handle, "IOSurfaceAcceleratorCreate");
++        create_fn      = (fn_iosa_create_t)   dlsym(handle, "IOSurfaceAcceleratorCreate");
+         transfer_fn    = (fn_iosa_transfer_t) dlsym(handle, "IOSurfaceAcceleratorTransferSurface");
+         get_hist_fn    = (fn_iosa_get_hist_t) dlsym(handle, "IOSurfaceAcceleratorGetHistogram");
+         iose_port_fn   = (fn_iose_from_port_t) dlsym(RTLD_DEFAULT, "IOSurfaceSharedEventCreateWithMachPort");
+@@ -338,17 +339,24 @@ static bool run_msr16_cascade_locked(
+     bool any_ase_used = false;
+     bool hist_ok      = false;
+ 
+-    auto transfer_pass = [&](IOSurfaceRef in_s, IOSurfaceRef out_s, int in_w, int in_h, int out_w, int out_h, bool first_pass) -> int32_t {
++    auto transfer_pass = [&](IOSurfaceRef in_s, IOSurfaceRef out_s, int in_w, int in_h, int out_w, int out_h, bool first_pass, bool last_pass) -> int32_t {
+         const bool do_xform = first_pass && (xform_clean != 0);
+         const int  eff_in_w = (do_xform && (xform_clean & 4)) ? in_h : in_w;
+         const int  eff_in_h = (do_xform && (xform_clean & 4)) ? in_w : in_h;
+         const bool pass_up  = (out_w > eff_in_w || out_h > eff_in_h) && eff_in_w >= 32 && eff_in_h >= 32;
+         const bool want_ase = cfg.msr_ase && pass_up;
+-        const bool do_hist  = first_pass && want_hist;
++        // Sample ROI histogram on the FINAL pass (out_w x out_h == dst_w x dst_h) so multi-pass cascades
++        // always evaluate caller ROI coordinates in final output resolution, never intermediate steps!
++        const bool do_hist  = last_pass && want_hist;
+         const bool do_enh   = first_pass && allow_enh;
+ 
+         if (!want_ase && !do_hist && !do_enh && !do_xform) {
+-            return eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts_std, nullptr, nullptr, nullptr);
++            int32_t rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts_std, nullptr, nullptr, nullptr);
++            if (rc != 0 && coded_space) {
++                NSDictionary * plain = @{ @"ForceMaxSpeed" : @YES };
++                rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) plain, nullptr, nullptr, nullptr);
++            }
++            return rc;
+         }
+ 
+         NSMutableDictionary * opts = [NSMutableDictionary dictionaryWithCapacity:12];
+@@ -367,23 +375,22 @@ static bool run_msr16_cascade_locked(
+             opts[@"NoiseEstimationEnable"] = @YES;
+         }
+         if (do_hist) {
+-            // IosaColorManager operates on the post-scaler output surface coordinates (out_w x out_h)!
++            // IosaColorManager operates on the post-scaler final output surface coordinates (out_w x out_h)
+             const int rx = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_x, 0, std::max(0, out_w - 2)) : 0;
+             const int ry = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_y, 0, std::max(0, out_h - 2)) : 0;
+             const int rw = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_w, 2, out_w - rx) : out_w;
+             const int rh = (roi_w > 0 && roi_h > 0) ? std::clamp(roi_h, 2, out_h - ry) : out_h;
+-            opts[@"HistogramBinMode"]   = @1;
+-            opts[@"HistogramOffsetX"]   = @(rx);
+-            opts[@"HistogramOffsetY"]   = @(ry);
+-            opts[@"HistogramWidth"]     = @(rw);
+-            opts[@"HistogramHeight"]    = @(rh);
+-            opts[@"HistogramPixelBins"] = @64;
++            opts[@"HistogramBinMode"] = @1;
++            opts[@"HistogramOffsetX"] = @(rx);
++            opts[@"HistogramOffsetY"] = @(ry);
++            opts[@"HistogramWidth"]   = @(rw);
++            opts[@"HistogramHeight"]  = @(rh);
+         }
+ 
+         int32_t rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+         bool used_ase_here = (rc == 0 && want_ase);
+ 
+-        // Graceful fallback ladder: drop Enhance -> drop ASE -> drop Histogram -> plain opts_std (+Transform if requested)
++        // Graceful fallback ladder: drop Enhance -> drop ASE -> drop Histogram -> drop DisablePseudoLinearScaling
+         if (rc != 0 && do_enh) {
+             [opts removeObjectForKey:@"EnhanceEnable"];
+             [opts removeObjectForKey:@"NoiseEstimationEnable"];
+@@ -396,14 +403,24 @@ static bool run_msr16_cascade_locked(
+             used_ase_here = false;
+         }
+         if (rc != 0 && do_hist) {
+-            NSDictionary * fb_opts = do_xform
+-                ? (coded_space ? @{ @"ForceMaxSpeed" : @YES, @"DisablePseudoLinearScaling" : @YES, @"Transform" : @(xform_clean) }
+-                               : @{ @"ForceMaxSpeed" : @YES, @"Transform" : @(xform_clean) })
+-                : opts_std;
+-            rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) fb_opts, nullptr, nullptr, nullptr);
++            [opts removeObjectForKey:@"HistogramBinMode"];
++            [opts removeObjectForKey:@"HistogramOffsetX"];
++            [opts removeObjectForKey:@"HistogramOffsetY"];
++            [opts removeObjectForKey:@"HistogramWidth"];
++            [opts removeObjectForKey:@"HistogramHeight"];
++            rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
++            if (rc != 0 && coded_space) {
++                [opts removeObjectForKey:@"DisablePseudoLinearScaling"];
++                rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
++            }
+             if (out_hist384) std::memset(out_hist384, 0, 384 * sizeof(uint32_t));
+             return rc;
+         }
++        if (rc != 0 && coded_space) {
++            [opts removeObjectForKey:@"DisablePseudoLinearScaling"];
++            rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
++            used_ase_here = false;
++        }
+         if (used_ase_here) any_ase_used = true;
+         if (rc == 0 && do_hist) {
+             std::memset(eng.hbuf, 0, sizeof(eng.hbuf));
+@@ -421,14 +438,14 @@ static bool run_msr16_cascade_locked(
+     // with per-pass upscale-scoped ASE + fallback guard!
+     if (cfg.msr16_lossless && steps.size() >= 2 && eng.ll_pool[0].ensure(steps[0].first, steps[0].second)) {
+         bool ok_ll = (transfer_pass(src_ref, eng.ll_pool[0].ref, src_w, src_h,
+-                                    steps[0].first, steps[0].second, true) == 0);
++                                    steps[0].first, steps[0].second, true, false) == 0);
+         int cur_ll = 0;
+         for (size_t si = 1; ok_ll && si + 1 < steps.size(); ++si) {
+             const int nxt_ll = cur_ll ^ 1;
+             if (!eng.ll_pool[nxt_ll].ensure(steps[si].first, steps[si].second) ||
+                 transfer_pass(eng.ll_pool[cur_ll].ref, eng.ll_pool[nxt_ll].ref,
+                               eng.ll_pool[cur_ll].w, eng.ll_pool[cur_ll].h,
+-                              steps[si].first, steps[si].second, false) != 0) {
++                              steps[si].first, steps[si].second, false, false) != 0) {
+                 ok_ll = false;
+                 break;
+             }
+@@ -439,13 +456,17 @@ static bool run_msr16_cascade_locked(
+             if (eng.bgra_pool[1].ensure(last_st.first, last_st.second) &&
+                 transfer_pass(eng.ll_pool[cur_ll].ref, eng.bgra_pool[1].ref,
+                               eng.ll_pool[cur_ll].w, eng.ll_pool[cur_ll].h,
+-                              last_st.first, last_st.second, false) == 0) {
++                              last_st.first, last_st.second, false, true) == 0) {
+                 *out_final_bgra = &eng.bgra_pool[1];
+                 if (out_used_ase) *out_used_ase = any_ase_used;
+                 if (out_hist_ok)  *out_hist_ok  = hist_ok;
+                 return true;
+             }
+         }
++        // Clear partial flags before falling back to standard 32BGRA pyramid
++        any_ase_used = false;
++        hist_ok      = false;
++        if (out_hist384) std::memset(out_hist384, 0, 384 * sizeof(uint32_t));
+     }
+ 
+     // Standard cached 32BGRA pyramid (zero per-frame IOSurfaceCreate/CFRelease on repeated dimensions!)
+@@ -457,7 +478,7 @@ static bool run_msr16_cascade_locked(
+         const auto & st = steps[si];
+         ScopedBgraSurface & nxt = eng.bgra_pool[dst_idx];
+         if (!nxt.ensure(st.first, st.second)) return false;
+-        if (transfer_pass(cur_ref, nxt.ref, cur_w, cur_h, st.first, st.second, si == 0) != 0) {
++        if (transfer_pass(cur_ref, nxt.ref, cur_w, cur_h, st.first, st.second, si == 0, si + 1 == steps.size()) != 0) {
+             return false;
+         }
+         cur_ref = nxt.ref;
+@@ -524,9 +545,18 @@ bool mtmd_apple_hw_decode_rgb(
+             return false;
+         }
+ 
++        // Patch 0098/0109: Apple hardware JPEG DCT subsampling fires ONLY on 1/1 and 1/2 (138 FPS @ 2.6 W CPU);
++        // 1/4 and 1/8 silently fall back to CPU software (3.6-4.6x watts).
++        // Compute use_sub2 BEFORE the placeholder check so placeholder=true (/input_tokens) and placeholder=false
++        // return identical dimensions and identical VLM patch/token counts!
++        const bool is_jpeg = (len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF);
++        const bool use_sub2 = is_jpeg && get_cfg().jpeg_subsample2 &&
++                              width >= 2560 && height >= 1440 &&
++                              (int64_t) width * (int64_t) height >= 4000000LL;
++
+         if (placeholder) {
+-            *out_nx = width;
+-            *out_ny = height;
++            *out_nx = use_sub2 ? (width  + 1) / 2 : width;
++            *out_ny = use_sub2 ? (height + 1) / 2 : height;
+             out_rgb.clear();
+             CFRelease(isrc);
+             CFRelease(cf_data);
+@@ -534,14 +564,6 @@ bool mtmd_apple_hw_decode_rgb(
+             get_stats().decode_us.fetch_add(now_us() - t0, std::memory_order_relaxed);
+             return true;
+         }
+-
+-        // Patch 0098: Apple hardware JPEG decoder proof: hardware DCT subsampling fires ONLY on
+-        // 1/1 and 1/2 (138 FPS @ 2.6 W CPU); 1/4 and 1/8 silently fall back to CPU software (3.6-4.6x watts).
+-        // Enable strictly @2 (NEVER >2) on large >=4MP JPEGs (>=2560x1440) where downstream VLM resizes anyway.
+-        const bool is_jpeg = (len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF);
+-        const bool use_sub2 = is_jpeg && get_cfg().jpeg_subsample2 &&
+-                              width >= 2560 && height >= 1440 &&
+-                              (int64_t) width * (int64_t) height >= 4000000LL;
+         NSDictionary * opts = use_sub2
+             ? @{
+                 (id) kCGImageSourceShouldCacheImmediately : @YES,
+@@ -747,6 +769,9 @@ bool mtmd_apple_hw_resize_iosurface_to_rgb(
+     bool * out_hist_ok,
+     int transform
+ ) {
++    if (out_used_ase) *out_used_ase = false;
++    if (out_hist_ok)  *out_hist_ok  = false;
++    if (out_hist384)  std::memset(out_hist384, 0, 384 * sizeof(uint32_t));
+     const auto & cfg = get_cfg();
+     if (!cfg.resize_en || !src_iosurface || !dst_rgb) return false;
+     if (dst_w < 16 || dst_h < 16 || dst_w > 16384 || dst_h > 16384) return false;
+@@ -819,6 +844,7 @@ bool mtmd_apple_hw_transfer_iosurface_fence(
+     bool enhance_nv12,
+     bool * out_used_ase
+ ) {
++    if (out_used_ase) *out_used_ase = false;
+     const auto & cfg = get_cfg();
+     if (!cfg.resize_en || !src_iosurface || !dst_iosurface) return false;
+     if (transform < 0 || transform > 7) return false;
+@@ -829,7 +855,8 @@ bool mtmd_apple_hw_transfer_iosurface_fence(
+     const int src_h = (int) IOSurfaceGetHeight(src_ref);
+     const int dst_w = (int) IOSurfaceGetWidth(dst_ref);
+     const int dst_h = (int) IOSurfaceGetHeight(dst_ref);
+-    if (src_w < 32 || src_h < 32 || dst_w < 16 || dst_h < 16) return false;
++    if (src_w < 32 || src_h < 32 || src_w > 16384 || src_h > 16384 ||
++        dst_w < 16 || dst_h < 16 || dst_w > 16384 || dst_h > 16384) return false;
+     const int eff_w = (transform & 4) ? src_h : src_w;
+     const int eff_h = (transform & 4) ? src_w : src_h;
+     if ((double) eff_w > (double) dst_w * 4.0 || (double) eff_h > (double) dst_h * 4.0) return false;
+@@ -838,30 +865,56 @@ bool mtmd_apple_hw_transfer_iosurface_fence(
+     const uint64_t t0 = now_us();
+ 
+     @autoreleasepool {
+-        auto & eng = get_msr16();
+-        std::lock_guard<std::mutex> lock(eng.mtx);
+-        eng.ensure_init_locked();
+-        if (!eng.avail || !eng.acc || !eng.transfer_fn) {
++        // Resolve immutable dlsym function pointers under eng.mtx, then release eng.mtx BEFORE
++        // executing the potentially blocking SharedEventSrcWait transfer on a thread-local
++        // IOSurfaceAcceleratorRef so concurrent MSR16 resizes in the process are never stalled!
++        fn_iosa_create_t    create_fn    = nullptr;
++        fn_iosa_transfer_t  transfer_fn  = nullptr;
++        fn_iose_from_port_t iose_port_fn = nullptr;
++        {
++            auto & eng = get_msr16();
++            std::lock_guard<std::mutex> lock(eng.mtx);
++            eng.ensure_init_locked();
++            if (eng.avail) {
++                create_fn    = eng.create_fn;
++                transfer_fn  = eng.transfer_fn;
++                iose_port_fn = eng.iose_port_fn;
++            }
++        }
++        if (!create_fn || !transfer_fn) {
+             get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+             return false;
+         }
+-        if ((wait_mach_port != 0 || signal_mach_port != 0) && !eng.iose_port_fn) {
++        if ((wait_mach_port != 0 || signal_mach_port != 0) && !iose_port_fn) {
+             get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+             return false;
+         }
+ 
++        struct TlsFenceAccel {
++            IOSurfaceAcceleratorRef acc = nullptr;
++            ~TlsFenceAccel() { if (acc) CFRelease(acc); }
++        };
++        thread_local TlsFenceAccel tls_acc;
++        if (!tls_acc.acc) {
++            if (create_fn(kCFAllocatorDefault, nullptr, &tls_acc.acc) != 0 || !tls_acc.acc) {
++                tls_acc.acc = nullptr;
++                get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
++                return false;
++            }
++        }
++
+         CFTypeRef se_src = nullptr;
+         CFTypeRef se_dst = nullptr;
+         const bool same_port = (wait_mach_port != 0 && wait_mach_port == signal_mach_port);
+         if (wait_mach_port != 0) {
+-            se_src = eng.iose_port_fn(wait_mach_port);
++            se_src = iose_port_fn(wait_mach_port);
+             if (!se_src) {
+                 get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+                 return false;
+             }
+         }
+         if (signal_mach_port != 0 && !same_port) {
+-            se_dst = eng.iose_port_fn(signal_mach_port);
++            se_dst = iose_port_fn(signal_mach_port);
+             if (!se_dst) {
+                 if (se_src) CFRelease(se_src);
+                 get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+@@ -901,17 +954,22 @@ bool mtmd_apple_hw_transfer_iosurface_fence(
+             opts[@"SharedEventDstSignal"] = @(signal_val);
+         }
+ 
+-        int32_t rc = eng.transfer_fn(eng.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
++        int32_t rc = transfer_fn(tls_acc.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+         bool used_ase = (rc == 0 && want_ase);
+         if (rc != 0 && allow_enh) {
+             [opts removeObjectForKey:@"EnhanceEnable"];
+             [opts removeObjectForKey:@"NoiseEstimationEnable"];
+-            rc = eng.transfer_fn(eng.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
++            rc = transfer_fn(tls_acc.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+             used_ase = (rc == 0 && want_ase);
+         }
+         if (rc != 0 && want_ase) {
+             [opts removeObjectForKey:@"DirectionalScalingEnable"];
+-            rc = eng.transfer_fn(eng.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
++            rc = transfer_fn(tls_acc.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
++            used_ase = false;
++        }
++        if (rc != 0 && coded_space) {
++            [opts removeObjectForKey:@"DisablePseudoLinearScaling"];
++            rc = transfer_fn(tls_acc.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+             used_ase = false;
+         }
+ 
+-- 
+2.45.2
+

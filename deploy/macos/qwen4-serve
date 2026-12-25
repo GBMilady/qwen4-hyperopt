@@ -93,8 +93,11 @@ if [[ "${QWEN4_ALLOW_CONCURRENT_LLAMA:-0}" != "1" && "${LLAMA_ALLOW_CONCURRENT:-
     fi
 fi
 
-# Defense-in-depth: prod engine must NEVER inherit steering mutation env vars
+# Defense-in-depth: prod engine must NEVER inherit steering mutation or diagnostic profiler env vars
 unset LLAMA_STEERING_ENABLE LLAMA_STEERING_TOKEN LLAMA_STEERING_OFFLINE_EVAL LLAMA_STEERING_ALLOW_MULTI_SLOT LLAMA_STEERING_ALLOW_LIVE_GRANT || true
+if [[ -z "${METAL_PROFILE:-}" ]]; then
+    unset GGML_METAL_PROFILE || true
+fi
 
 mkdir -p "$COLD_DIR"
 
