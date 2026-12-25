@@ -1339,3 +1339,30 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - Audited **`151/151`** hot `Qwen4` pipelines in `default.metallib` — **all `151/151` report `maxTotalThreadsPerThreadgroup = 1024`** (zero spilling kernels near Apple9's `112 → 128` register cliff).
      - Honest ABBA Metal microbenchmark (`simd_sum` vs `simd_shuffle_xor`): **32-lane full `simd_sum` (`0.0437–0.0499 ms`) beats 5-stage `simd_shuffle_xor` (`0.0678–0.0803 ms`) by `1.58×`** (`RMSNorm [4096×2048]`: `0.757–0.782` vs `0.767–0.803 ms`), whereas **16-lane sub-SIMD `simd_shuffle_xor` (`0.0579–0.0599 ms`) beats masked `2× simd_sum` (`0.1196–0.1255 ms`) by `2.08×`** — and `mul_mv_q4_K` (`mul_mv.metal:1787-1790`) already uses 4-stage `simd_shuffle_xor`!
   7. **Live Prod `:18440` (`p0106-60b37e3b0`):** Deployed cleanly with all `4` cached `.state` files (`2,970.9 MiB`) preserved; verified cold wake + greedy `DFlash2` decode (`128/128` tok, `71.72%` draft acceptance, `mean len = 5.52`, `35.01 t/s` under heavy concurrent host Chrome+Docker+OBS `8.16 GiB` pre-wired load), then returned cleanly to `COLD/IDLE` (`0 B` RAM/GPU).
+
+---
+
+### E066 — Patch `0107` (`5f0077449`): Single-CB `1.000 ns` Metal `MTLCounterSampleBuffer` Profiler (`GGML_METAL_PROFILE=2`), Opt-In `BNNS_FC_INT8_W8A8` Skinny-Batch AMX (`12.09×` @ `M=1`) & Honest `_ANEClient` Hardware Chaining Entitlement Gate Audit
+- **Date:** 2026-12-25 (`Apple M3 Pro 36 GB`, `llama.cpp` `m3pro-hyperopt @ 5f0077449`, exported as `patches/0113-Patch-0107-Single-CB-1ns-Metal-Counter-Profiler-and-BNNS-INT8-AMX.patch`; verified on quiet die `load 6.6–7.0`, `69–75%` free RAM, `Wired 5.88–6.25 / 18.0 GiB`)
+- **Status:** **KEEP & DEPLOYED (`p0107-5f0077449` live on `:18440`)** — `GGML_METAL_PROFILE=2` and opt-in `GGML_BLAS_BNNS_INT8=1` **RETAINED**; `_ANEClient` hardware chaining (`enqueueSetsWithModel:` / `beginRealTimeTask`) **HONESTLY REJECTED FOR STOCK USERSPACE** (private real-time entitlement gate).
+- **Verified Upgrades (`4` files, `+541/-6` lines):**
+  1. **Single-CB `1.000 ns` Hardware Stage-Boundary Profiler (`GGML_METAL_PROFILE=2`, `ggml-metal-{device.{h,m},context.m}`):**
+     - Calibrated live Apple9 `G15S` hardware counter clock to exact **`1000.000 MHz` (`1.000 ns/tick`)** via `[MTLDevice sampleTimestamps:]`, attaching a single shared `4,096`-sample `MTLCounterSampleBuffer` per unsplit `MTLCommandBuffer` (up to `2,048` compute encoders, `0` overhead when unset).
+     - Real `Qwen4-35B-A3B-Cyber-Q4_K_M` (`pp128` + `tg2`):
+       - Warm `pp128` (`1,819` encoders in **1 CB**): **`active = 398.95 ms`**, **`span = 405.98 ms` (`98.3%` GPU duty)**, **`p50 = 333 ns`** inter-encoder switch — vs legacy `PROFILE=1` (`1,819` split CBs) inflating total GPU to `425.48–435.15 ms` (`+9.4%`) and distorting individual lightweight ops by `1.56×–4.6×` (`FILL`: `6.42` vs `1.39 ms`, `SCALE`: `6.91` vs `3.57 ms`, `DSV4_HC_PRE`: `13.46` vs `8.65 ms`).
+       - `tg1` decode (`1,751` encoders in **1 CB**): `call=3` **`active = 91.07 ms`**, **`ovl = 9.86 ms`** (real hardware encoder overlap), **`gap = 20.85 ms`**, **`span = 102.06 ms`** (**exact `active - ovl + gap == span` to `0.00 ms`!**), **`p50 = 292 ns`**; `call=4` `active = 89.46 ms`, `ovl = 8.26 ms`, `gap = 19.58 ms`, `span = 100.77 ms` (`0.01 ms` rounding).
+     - `test-backend-ops -b MTL0 -o RMS_NORM`: **`121/121` PASS** (both `PROFILE=0` and `PROFILE=2`).
+  2. **Opt-In `Accelerate` `BNNS_FC_INT8_W8A8` Skinny-Batch AMX Accelerator (`GGML_BLAS_BNNS_INT8=1`, `ggml-blas.cpp`):**
+     - Bounded content-hashed LRU `BNNSFilterCreateLayerFullyConnected` cache (`64` items / `512 MiB`) + NEON per-token dynamic `FP32→INT8` activation quantization + strict `rc == 0` guard + NEON per-row/per-token `FP32` dequantize scaling (`cos = 0.999994–0.999998`), scoped by default to `M <= 32` (`GGML_BLAS_BNNS_INT8_MAX_M`) so `M >= 64` flows directly into `Patch 0104` `AMX_MATFP BF16` (`1,511–1,732 GFLOPS`, zero INT8 loss).
+     - **Integrated `libggml-blas.dylib` `BF16 2048×2048` A/B (`0.00 W` GPU):**
+       - `M = 1`: `0.194 ms` (`43.3 GFLOPS`) → **`0.016 ms` (`523.3 GOPS`, `12.09×` faster!!)**
+       - `M = 8`: `0.189 ms` (`355.2 GFLOPS`) → **`0.087 ms` (`768.0 GOPS`, `2.16×` faster)**
+       - `M = 16`: `0.182 ms` (`737.0 GFLOPS`) → **`0.090 ms` (`1,489.3 GOPS`, `2.02×` faster)**
+       - `M = 32`: `0.195 ms` (`1,374.1 GFLOPS`) → **`0.181 ms` (`1,481.0 GOPS`, `1.08×` faster)**
+       - `M = 64 / 128`: `AMX_MATFP BF16` (`1,511.5 / 1,699.3 GFLOPS`) wins cleanly (hence `max_m = 32` default!).
+     - **Head-to-Head Standalone Duel (`2048×2048`, `4096×4096`, `4304×1152` `mmproj` FFN):** `BNNS_I8 (E2E)` reached **`313.5 GOPS` (`0.03 ms`, `8.59×` vs `AMX BF16` / `9.62×` vs `cblas_sgemm`)** at `4304×1152 M=1`, **`1,370.2 GOPS` (`0.12 ms`, `2.53×` vs `AMX BF16`)** at `4304×1152 M=16`, and **`1,074.8 GOPS` (`3.15×` vs `AMX Q8_0`)** at `4096×4096 M=16` (`cos = 0.999995–0.999998`).
+     - `test-backend-ops -b BLAS -o MUL_MAT`: **`37/37` PASS** (`GGML_BLAS_BNNS_INT8=0` default) + **`133/133` PASS** (`GGML_BLAS_BNNS_INT8=1`, unlocking 96 skinny-batch `M < 32` shapes with 100% parity!).
+  3. **Honest Negative Control — `_ANEClient` Hardware Chaining (`_ANEChainingRequest`):**
+     - Verified live on `H15` ANE (`256×1024×1024` FP16 dynamic-weight `MatMul`): cached `evaluateWithQoS:` hit **`p50 = 170.9 µs` (`3.14 TOPS`), `min = 134.4 µs` (`4.00 TOPS`), exact `C = 1.0000`** (`110/110` Ring-0 `ANE_ProgramSendCachedRequest_gated`, `0` errors).
+     - Across 5 chaining variants (`A–E`), `_ANEChainingRequest validate = 1` and `prepareChainingWithModel: ok = 1` succeeded, while `beginRealTimeTask` returned `0` (private real-time ANE entitlement gate) and `enqueueSetsWithModel:` / `buffersReadyWithModel:` returned `0` on non-RT standard loads — confirming `Patch 0096`/`0099` cached `evaluateWithQoS:` + `IOSurfaceSharedEvent` remains the optimal stock-macOS ANE execution path.
+  4. **Live Prod `:18440` (`p0107-5f0077449`):** Deployed cleanly with all `4` cached `.state` files (`2,970.9 MiB`) preserved in cold-armed state (`0 B` RAM/GPU until requested).
