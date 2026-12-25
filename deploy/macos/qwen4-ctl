@@ -235,6 +235,7 @@ cmd_deploy() {
     for b in llama-server llama-cli llama-export-lora llama-quantize; do
         [[ -x "$src_bin/$b" ]] && cp -p "$src_bin/$b" "$rel_dir/bin/"
     done
+    [[ -f "$src_bin/default.metallib" ]] && cp -p "$src_bin/default.metallib" "$rel_dir/bin/"
     cp -a "$src_bin"/lib*.dylib "$rel_dir/lib/"
     for b in "$rel_dir"/bin/*; do
         fix_rpath "$b" "@loader_path/../lib"

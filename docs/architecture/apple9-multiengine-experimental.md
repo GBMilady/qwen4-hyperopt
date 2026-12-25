@@ -92,8 +92,8 @@ Systematic single-die concurrency profiling established **5 winning harmony path
 
 | Patch | Real-GGUF Parity | Real Perf / Hardware Gain | Promotion Verdict |
 |---|---|---|---|
-| **Patch B (`M5` AMX+SMMLA)** | `136/136` CPU + `37/37` BLAS PASS | **`+6.1%–11.9%`** (`1.54 TF` @ `0 W` GPU, `+69.8%` IPC) | **PROMOTE TO `m3pro-hyperopt`** |
-| **Patch C (`M6` AVD Guard)** | Bit-exact (`Wired 4.16 / 18.0 GiB OK`) | Prevents host-wide `AppleAVD` >50% RAM block | **PROMOTE TO `m3pro-hyperopt`** (opt-in flag) |
-| **Patch E (`M7` `'&RhA'` MSR16)** | `62/62` HW passes, 0 fallbacks | **`144.7 FPS` (`6.91 ms`)** @ `0.07 W` GPU | **PROMOTE TO `m3pro-hyperopt`** (opt-in flag) |
-| **Patch D (`M2` DualPipe SwiGLU)** | `cos=1.000000`, bit-exact Qwen4 tokens | **`+18.7–21.8%` on `F16`**; neutral/-12% on `Q8_0`/`BF16` | **PROMOTE (opt-in or `F16`-scoped)** |
-| **Patch A (`M4` `S=4` ANE Ring)** | **`312/312` HW evals**, bit-exact tokens | `421–513 t/s` `pp384/512`; `3.1×` CB kicks hurt `pp256` | **KEEP EXPERIMENTAL / OPT-IN** until CB coalescing |
+| **Patch B (`M5` AMX+SMMLA)** | `136/136` CPU + `37/37` BLAS PASS | **`+6.1%–11.9%`** (`1.54 TF` @ `0 W` GPU, `+69.8%` IPC) | **PROMOTED → `Patch 0103` (`e58253dcc`)** |
+| **Patch C (`M6` AVD Guard)** | Bit-exact (`Wired 4.16 / 18.0 GiB OK`) | Prevents host-wide `AppleAVD` >50% RAM block | **PROMOTED → `Patch 0103` (`e58253dcc`)** (opt-in flag) |
+| **Patch E (`M7` `'&RhA'` MSR16)** | `62/62` HW passes, 0 fallbacks | **`144.7 FPS` (`6.91 ms`)** @ `0.07 W` GPU | **PROMOTED → `Patch 0103` (`e58253dcc`)** (opt-in flag) |
+| **Patch D (`M2` DualPipe SwiGLU)** | `cos=1.000000`, bit-exact Qwen4 tokens | **`+18.7–21.8%` on `F16`**; neutral/-12% on `Q8_0`/`BF16` | **PROMOTED → `Patch 0103` (`e58253dcc`)** (`F16` default, `=2` all) |
+| **Patch A (`M4` `S=4` ANE Ring)** | **`312/312` HW evals**, bit-exact tokens | `421–513 t/s` `pp384/512`; `3.1×` CB kicks hurt `pp256` | **INCUBATING ON `exp/apple9-multiengine`** (CB coalescing next!) |

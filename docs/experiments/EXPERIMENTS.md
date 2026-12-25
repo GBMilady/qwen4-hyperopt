@@ -1238,3 +1238,17 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - `M1` (`G15S` Dual-DM `CL ‖ TA+3D` Tile `0xcf`): `0.98×` throughput at `+1.15 W` (shares the same 18 GPU cores).
      - `M8` (SSD-bound `M6` + `5P` `NEON SMMLA` burn): `+9.69 W` for `0.0%` throughput gain when NVMe-bound.
      - CPU `BFMMLA`: cracks into `8` SIMD uops on Apple Silicon (`~5×` slower than `SMMLA`'s `2` uops) — stick to `SMMLA` (`i8mm`) / `AMX_MAC16`.
+
+---
+
+### E060 — Patch `0103` (`e58253dcc`): Promotion of Verified Apple9 Multi-Engine Winners (`M5` AMX+SMMLA `Q8_0`, `M6` AppleAVD Guard, `M7` `'&RhA'` MSR16, `M2` `F16`-Default Dual-Pipe SwiGLU) & Prod `:18440` Rollout
+- **Date:** 2026-12-24 (`Apple M3 Pro 36 GB`, `llama.cpp` `m3pro-hyperopt @ e58253dcc`, exported as `patches/0109-Patch-0103-*.patch`)
+- **Status:** **KEEP & DEPLOYED (`p0103-e58253dcc` live on `:18440`)**
+- **Promoted Changes (`10` files, `+967/-46` lines):**
+  1. **`M5` (`ggml-amx-genlut.cpp`, default ON when `FEAT_I8MM` present):** Same-core `AMX_MAC16` + `NEON SMMLA` 4:1 shadow co-issue for `Q8_0` (`+6.1%–11.9%`, `1,538.4 GFLOPS` @ `0.00 W` GPU, `+69.8%` IPC).
+  2. **`M6` (`ggml-metal-device.m`, opt-in `GGML_METAL_AVD_GUARD=1` / `GGML_METAL_AVD_WIRED_MAX_MB`):** Caps Metal working set at `hw.memsize / 2` (`18,432 MiB` on 36 GB Macs) to stay below `AppleAVD::isSystemWiredLimitExceeded()`.
+  3. **`M7` (`tools/mtmd/CMakeLists.txt`, `mtmd-hw-apple.mm`, opt-in `MTMD_APPLE_HW_MSR16_LOSSLESS=1`):** Hardware UCCompressed `'&RhA'` (`Lossless_64RGBAHalf`) intermediate pyramid on `MSR16` (`144.7 FPS` @ `0.07 W` GPU).
+  4. **`M2` (`ggml-metal-fusion.{h,cpp}`, `ggml-metal-device.{h,cpp}`, `ggml-metal-ops.cpp`, `misc.metal`):** Dual-Pipe `0xcf` MMA + `FP16` ALU fused prefill SwiGLU — **`GGML_METAL_DUALPIPE_SWIGLU=1` default ON for `F16`** (`+18.7%–21.8%`, `cos = 1.000000`), `=2` opt-in for `Q8_0`/`BF16`, `=0` off.
+- **Verification & Live Prod `:18440` Receipts:**
+  - `test-backend-ops`: **`37/37` BLAS `MUL_MAT` PASS**, **`136/136` CPU `Q8_0` `MUL_MAT` PASS**, **`578/578` `MTL0` `F16` `MUL_MAT` PASS** (with `GGML_METAL_AVD_GUARD=1` confirmed `27648.00 -> 18432.00 MiB`).
+  - Live prod `:18440` (`p0103-e58253dcc`, fixed `deploy/macos/qwen4-ctl` to copy `default.metallib` automatically on `cmd_deploy`): **`2.94 s` cold wake**, **`78.16 t/s`** greedy code decode (`sha=3a67540b8b1acdc5`), `4` cached `.state` files (`2,970.9 MiB`) preserved cleanly.
