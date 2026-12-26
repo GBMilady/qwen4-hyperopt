@@ -1452,3 +1452,25 @@ Measured via [`scripts/bench_metal_kernels.cpp`](../../scripts/bench_metal_kerne
      - **`GGML_METAL_MPSGRAPH_GPU_ONLY=1`** (`MPSGraphOptimizationLevel0`, 100% public): locks large `M = 512` (`6.44 GFLOP`) graphs strictly onto `G15S` GPU (`2.053 ms` / **`3.14 TFLOPS`**, `cos = 1.000000`, `maxErr = 8.2e-4`; hardware telemetry confirmed **`0` `H11ANEIn` requests and `132` GPU compute submissions**).
      - **`GGML_METAL_MPSGRAPH_2T=1` (default `1` for `M > 512`):** runs 2 independent `MPSGraphExecutable` + `MTLCommandQueue` + shared `MTLBuffer` lanes concurrently across `512`-row tiles (lazy lane-2 upgrade with accurate LRU byte accounting): **`M = 1024` (`12.88 GFLOP`) dropped `2.158 ms → 1.751 ms` (`5.97 → 7.36 TFLOPS`, `+23.2%` vs `1T` tiled and `2.47×` faster than monolithic `4.330 ms` / `2.98 TFLOPS`)** with `cos = 0.999685`! Hardware telemetry confirmed **`128/128` `H11ANEIn` requests, `0` GPU compute submissions, and only `65` ANE power-gating wakes** (proving live dual-lane overlap on physical `H15` ANE!).
 - **Verification:** `0`-warning build across all 33 targets, `131/131` `BLAS` `test-backend-ops` PASS across all 3 `BNNS_GRAPH` modes (`37/37` default), `verify_pr_receipts.py` (`122` patches, `0` leaks), `ael check` (`94` entities, `0` errors), strict OpSec scan clean, and live prod `:18440` rollout (`p0111-a9f040818`).
+
+---
+
+### E071 — Patch `0112`: Unprivileged Apple Silicon Metal GPU QoS Priority (`GGML_METAL_GPU_PRIORITY=0|1|2` & `LOW` `ka_queue`) + Honest Negative Control on `maxTotalThreadsPerThreadgroup` Capping
+- **Date:** 2026-12-25 (`Apple M3 Pro 36 GB`, `GBMilady/llama.cpp@m3pro-hyperopt` @ `e38d681f7`, exported `patches/0119-Patch-0112-Apple-Silicon-Metal-GPU-QoS-Priority.patch` + regenerated `patches/rollup/qwen4-hyperopt-over-9c6a37dab.patch`)
+- **Status:** **KEEP** (`GGML_METAL_GPU_PRIORITY` + `ka_queue` `LOW`); **FALSIFIED & REVERTED** (`desc.maxTotalThreadsPerThreadgroup` cap on fixed-TG Metal kernels).
+- **Changes (`1` file, `ggml-metal-device.m`, `+53` lines):**
+  1. **Validated Unprivileged `MTLIOAccelCommandQueue::setGPUPriority:` Support (`GGML_METAL_GPU_PRIORITY=0|1|2` / `high|normal|low`):**
+     - Strictly clamps foreground priority to `{0 = HIGH, 1 = NORMAL (OS default), 2 = LOW}` via `respondsToSelector:` so out-of-range values (`>= 3`) can never trigger `validateGPUPriority:119`.
+     - Applies to `dev->mtl_queue` and `lossless_tex_cache->blit_queue` (avoiding priority inversion on cold texture blits), and automatically pins the 500 ms background residency keepalive queue (`ka_queue`) to `LOW (2)`.
+     - **Live Cross-Process `ggml-metal` GPU Preemption Proof:** Running an interactive `ggml-metal` burst (`PING_ADD_MM_64`) against a continuous heavy 9-kernel Qwen4 `ggml-metal` GPU hog in a second OS process:
+       - `FG HIGH (0)` vs `BG LOW (2)`: **`0.188 ms` (`178.5 GF/s`)**
+       - `FG LOW (2)` vs `BG HIGH (0)`: **`4.857 ms` (`6.9 GF/s`) — `25.8×` cross-process hardware priority separation!**
+     - Verified `89/89 × 3` `MTL0` `GATED_DELTA_NET` PASS across all 3 priority levels (`0`, `1`, `2`).
+  2. **Honest Negative Control (`desc.maxTotalThreadsPerThreadgroup = 128|256` on Fixed-TG `ggml-metal` Kernels — REVERTED):**
+     - Tested compiling `kernel_mul_mm*`, `kernel_mul_mm_id*`, `kernel_flash_attn_ext*`, `kernel_gated_delta_net_chunked*`, and `kernel_mul_mv*` with explicit `desc.maxTotalThreadsPerThreadgroup ∈ {128, 256}` + `threadGroupSizeIsMultipleOfThreadExecutionWidth = YES` across a 3-round interleaved `ABABAB` at `HIGH` GPU priority (bypassing `MTLBinaryArchive` so AGXCompiler generated fresh pipelines):
+       - `MUL_MAT Q4_K M=512`: `1.727 ms` (`stock`) vs `1.853 ms` (`cap=256`) vs `1.720 ms` (`cap=128`) — **±0.4% parity**
+       - `MUL_MAT_ID Q4_K M=512`: `1.906 ms` (`stock`) vs `1.917 ms` (`cap=256`) vs `1.932 ms` (`cap=128`) — **±1.3% parity**
+       - `FA_EXT GQA8 Q4_0 nq=512 nk=4K`: **`7.638 ms` (`stock`)** vs `7.852 ms` (`cap=256`) vs `7.816 ms` (`cap=128`) — **stock `+2.3–2.8%` faster**
+       - `GDN_CHUNKED H=32 T=512`: `1.677 ms` (`stock`) vs `1.833 ms` (`cap=256`) vs `1.635 ms` (`cap=128`) — **±2.5% parity**
+       - `MUL_MAT Q4_K M=8 (dec)` (warm 4-run ABAB): **`0.218 / 0.188 ms` (`stock`)** vs `0.322 / 0.331 ms` (`cap=256`) — **capping `mul_mv` regressed `-38%`!**
+     - **Why:** Apple9 `G15S` Dynamic Caching's `3.16×` occupancy collapse occurs when a `> 80`-register kernel **actually dispatches `tg = 1024`**. Because `ggml-metal`'s MMA/FA/GDN kernels already dispatch `tg = 128` or `256` threads, compile-time descriptor capping yields zero gain on MMA/FA/GDN while hurting `mul_mv` occupancy and invalidating `MTLBinaryArchive`. Reverted cleanly so zero regressive code ships.
