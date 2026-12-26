@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import datetime as dt
 import hashlib
 import json
 import os
@@ -232,6 +233,183 @@ def extract_session_id(body_prefix: bytes) -> str | None:
     return hashlib.sha256(sig_bytes).hexdigest()[:12]
 
 
+CLOCK_SKIP_SYSTEM_PREFIXES = (
+    "You name conversations",
+    "Summarize what was done",
+)
+
+
+def _format_duration(seconds: float) -> str:
+    mins = int(max(0.0, seconds) // 60)
+    if mins < 60:
+        return f"{mins}m"
+    hours, rem = divmod(mins, 60)
+    return f"{hours}h{rem:02d}m"
+
+
+def _content_digest(content: object) -> str:
+    try:
+        raw = json.dumps(content, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    except Exception:
+        raw = repr(content).encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def _is_already_stamped(content: object) -> bool:
+    if isinstance(content, str):
+        return "[clock: " in content[-160:]
+    if isinstance(content, list) and content:
+        last = content[-1]
+        if isinstance(last, dict) and last.get("type") == "text":
+            return "[clock: " in str(last.get("text", ""))[-160:]
+    return False
+
+
+def _attach_stamp(content: object, stamp: str) -> object:
+    if isinstance(content, str):
+        return content + stamp
+    if isinstance(content, list):
+        return list(content) + [{"type": "text", "text": stamp.lstrip("\n")}]
+    return content
+
+
+def _system_text_prefix(messages: list) -> str:
+    if not messages or not isinstance(messages[0], dict):
+        return ""
+    if messages[0].get("role") != "system":
+        return ""
+    c = messages[0].get("content", "")
+    if isinstance(c, str):
+        return c[:120]
+    if isinstance(c, list):
+        parts = [str(p.get("text", "")) for p in c if isinstance(p, dict) and p.get("type") == "text"]
+        return "".join(parts)[:120]
+    return ""
+
+
+class SessionClockStore:
+    """KV-cache-safe deterministic per-turn wall-clock stamper.
+
+    Stores ONLY (sid -> {started_at, last_turn_ts, last_used, stamps: {"idx:sha16": stamp|None}}).
+    Zero message text is ever written to disk. Replays exact historical stamps onto prior user
+    turns so llama-server's KV prefix stays 100% byte-identical across turns and .state restores.
+    """
+
+    def __init__(self, path: Path, max_sessions: int = 64) -> None:
+        self.path = path
+        self.max_sessions = max(8, max_sessions)
+        self._sessions: dict[str, dict] = {}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if not self.path.is_file():
+                return
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+                self._sessions = data["sessions"]
+        except Exception as exc:
+            log(f"WARN: clock store load failed ({exc}); starting fresh")
+            self._sessions = {}
+
+    def _save(self) -> None:
+        try:
+            if len(self._sessions) > self.max_sessions:
+                ordered = sorted(
+                    self._sessions.keys(),
+                    key=lambda k: float(self._sessions[k].get("last_used", 0.0)),
+                )
+                for victim in ordered[: len(self._sessions) - self.max_sessions]:
+                    self._sessions.pop(victim, None)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({"version": 1, "sessions": self._sessions}, indent=2) + "\n", encoding="utf-8")
+            tmp.replace(self.path)
+        except Exception as exc:
+            log(f"WARN: clock store save failed: {exc}")
+
+    def stamp_chat_payload(
+        self, payload: dict, sid: str, now: float | None = None
+    ) -> tuple[dict, bool]:
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not messages:
+            return payload, False
+
+        sys_pref = _system_text_prefix(messages)
+        if any(sys_pref.startswith(p) for p in CLOCK_SKIP_SYSTEM_PREFIXES):
+            return payload, False
+
+        user_indices = [
+            i for i, m in enumerate(messages)
+            if isinstance(m, dict) and m.get("role") == "user"
+        ]
+        if not user_indices:
+            return payload, False
+
+        ts = time.time() if now is None else float(now)
+        last_user_idx = user_indices[-1]
+        dirty = False
+        modified = False
+
+        sess = self._sessions.get(sid)
+        if sess is None:
+            sess = {
+                "started_at": ts,
+                "last_turn_ts": None,
+                "last_used": ts,
+                "stamps": {},
+            }
+            # Zero-cache-bust mid-session adoption: leave all prior turns unstamped so an
+            # already-cached 100K+ token .state prefix stays 100% intact.
+            if len(user_indices) > 1:
+                for prev_i in user_indices[:-1]:
+                    pk = f"{prev_i}:{_content_digest(messages[prev_i].get('content'))}"
+                    sess["stamps"][pk] = None
+            self._sessions[sid] = sess
+            dirty = True
+
+        stamps: dict[str, str | None] = sess.setdefault("stamps", {})
+        sess["last_used"] = ts
+
+        for pos_num, idx in enumerate(user_indices, start=1):
+            content = messages[idx].get("content")
+            key = f"{idx}:{_content_digest(content)}"
+            if key in stamps:
+                saved_stamp = stamps[key]
+                if saved_stamp and not _is_already_stamped(content):
+                    messages[idx]["content"] = _attach_stamp(content, saved_stamp)
+                    modified = True
+            elif idx == last_user_idx:
+                if _is_already_stamped(content):
+                    stamps[key] = None
+                    dirty = True
+                else:
+                    local_dt = dt.datetime.fromtimestamp(ts).astimezone()
+                    clock_str = local_dt.strftime("%Y-%m-%d %H:%M %Z")
+                    if pos_num == 1 and len(stamps) == 0:
+                        stamp = f"\n\n[clock: {clock_str} | session start | turn 1]"
+                    else:
+                        elapsed_s = max(0.0, ts - float(sess.get("started_at", ts)))
+                        parts = [clock_str, f"session T+{_format_duration(elapsed_s)}"]
+                        prev_ts = sess.get("last_turn_ts")
+                        if prev_ts is not None:
+                            parts.append(f"+{_format_duration(max(0.0, ts - float(prev_ts)))} since prev msg")
+                        parts.append(f"turn {pos_num}")
+                        stamp = "\n\n[clock: " + " | ".join(parts) + "]"
+                    stamps[key] = stamp
+                    sess["last_turn_ts"] = ts
+                    messages[idx]["content"] = _attach_stamp(content, stamp)
+                    modified = True
+                    dirty = True
+            else:
+                stamps[key] = None
+                dirty = True
+
+        if dirty:
+            self._save()
+        return payload, modified
+
+
 class Qwen4Activator:
     def __init__(self, cfg: dict[str, str], socket_activated: bool) -> None:
         self.cfg = cfg
@@ -247,32 +425,52 @@ class Qwen4Activator:
         # Prod safety lockoff: block all non-GET/HEAD steering mutations & external-origin CORS on :18440
         self.allow_steering_mutation = cfg.get("ALLOW_STEERING_MUTATION", "0") == "1"
 
+        # KV-cache-safe deterministic per-turn wall-clock stamping on user messages
+        self.clock_inject_enabled = cfg.get("CLOCK_INJECT", "1") == "1"
+        self.clock_inject_max_bytes = max(1, int(cfg.get("CLOCK_INJECT_MAX_MB", "32"))) * (1024 * 1024)
+        self.clock_store = SessionClockStore(RUN_DIR / "session_clocks.json")
+
         # Bounded content-addressed LRU session .state cache
         self.state_cache_enabled = cfg.get("STATE_CACHE_ENABLED", "1") == "1"
         self.state_dir = Path(cfg.get("STATE_DIR", str(ENGINE_HOME / "state")))
         self.state_max_sessions = max(1, int(cfg.get("STATE_MAX_SESSIONS", "4")))
         self.state_max_bytes = max(1, int(cfg.get("STATE_MAX_GB", "8"))) * (1024 ** 3)
         self.state_min_tokens = max(0, int(cfg.get("STATE_MIN_TOKENS", "8192")))
+        # Patch 0114: Periodic idle-gap dirty-slot NVMe checkpointing so crashes/deploys never lose >1-2 turns
+        self.state_checkpoint_tokens = max(0, int(cfg.get("STATE_CHECKPOINT_TOKENS", "16384")))
+        self.state_checkpoint_s = max(0, int(cfg.get("STATE_CHECKPOINT_S", "600")))
+        self.state_checkpoint_idle_s = max(2, int(cfg.get("STATE_CHECKPOINT_IDLE_S", "10")))
+        # Slot-admission queue, big-slot KV protection & long-prefill SSE keepalive (prevents 3-into-2 wipes & 5m timeouts)
+        self.state_slot_wait_s = max(0.0, float(cfg.get("STATE_SLOT_WAIT_S", "600")))
+        self.state_protect_tokens = max(0, int(cfg.get("STATE_PROTECT_TOKENS", "100000")))
+        self.sse_keepalive_s = max(0.0, float(cfg.get("SSE_KEEPALIVE_S", "15")))
         model_sig = _file_sig(cfg.get("MODEL", str(ENGINE_HOME / "models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")))
         draft_sig = _file_sig(cfg.get("DRAFTER", str(ENGINE_HOME / "models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf")))
         mmproj_cfg = cfg.get("MMPROJ", "").strip()
         mmproj_sig = _file_sig(mmproj_cfg) if mmproj_cfg else "none"
         # Explicit KV ABI string (hand-bump STATE_KV_ABI only when llama.cpp .state layout changes!)
-        # Never hash current_release() here — otherwise every binary deploy invalidates all cached .state sessions.
+        # .state files serialize logical cells 0..n_tokens independently of COLD_KV GPU slab size,
+        # so exclude COLD_KV from canonical kv_sig while keeping legacy COLD_KV-hashed sigs compatible.
         kv_abi = cfg.get("STATE_KV_ABI", "v1").strip() or "v1"
-        raw_sig = (
+        base_sig_prefix = (
             f"abi_{kv_abi}|{model_sig}|{draft_sig}|{mmproj_sig}|"
             f"{cfg.get('KV_TYPE_K', 'q4_0')}_{cfg.get('KV_TYPE_V', 'q4_0')}_"
             f"{cfg.get('IDX_TYPE', 'q4_0')}_{cfg.get('CTX', '524288')}_"
-            f"{cfg.get('COLD_KV', '131072')}_{cfg.get('PARALLEL', '2')}"
         )
+        par_val = cfg.get("PARALLEL", "2")
+        raw_sig = f"{base_sig_prefix}{par_val}"
         self.kv_sig = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+        self.compat_kv_sigs = {self.kv_sig}
+        for legacy_cold in ("131072", cfg.get("COLD_KV", "131072")):
+            leg = f"{base_sig_prefix}{legacy_cold}_{par_val}"
+            self.compat_kv_sigs.add(hashlib.sha256(leg.encode("utf-8")).hexdigest()[:24])
 
         self.proc: subprocess.Popen | None = None
         self.server_log_fh = None
         self.wake_lock = asyncio.Lock()
         self.state_lock = asyncio.Lock()
         self.slot_sessions: dict[int, dict] = {}
+        self.slot_reserved_until: dict[int, float] = {}
         self.active_requests = 0
         self.last_activity_ts = time.time()
         self.backend_started_at: float | None = None
@@ -326,7 +524,7 @@ class Qwen4Activator:
                 exists = fpath.is_file()
             except PermissionError:
                 exists = True  # llama-server can still read External NVMe even if launchd python cannot stat
-            if not exists or entry.get("kv_sig") != self.kv_sig:
+            if not exists or entry.get("kv_sig") not in self.compat_kv_sigs:
                 self._unlink_state_file(fpath)
                 sessions.pop(sid, None)
             else:
@@ -441,7 +639,7 @@ class Qwen4Activator:
         fname = f"sess_{sid}.state"
         t0 = time.monotonic()
         code, body = await self._backend_http(
-            "POST", f"/slots/{slot_id}?action=save", {"filename": fname}, timeout=60.0
+            "POST", f"/slots/{slot_id}?action=save", {"filename": fname}, timeout=120.0
         )
         if code != 200:
             log(f"WARN: slot {slot_id} save ({reason}, sid={sid}) failed HTTP {code}: {body[:160]!r}")
@@ -463,6 +661,7 @@ class Qwen4Activator:
                 pass
         tracked["saved_n_tokens"] = n_tok
         tracked["saved_id_task"] = id_task
+        tracked["saved_at_ts"] = time.time()
         tracked["last_used"] = time.time()
 
         manifest = self._load_manifest()
@@ -480,84 +679,155 @@ class Qwen4Activator:
         log(f"Saved slot {slot_id} ({reason}) sid={sid} n_tok={n_tok} -> {fname} ({size_bytes/(1024*1024):.1f} MiB in {dt:.2f}s)")
         return True
 
-    async def _prepare_slot_for_session(self, sid: str) -> int | None:
+    async def _prepare_slot_for_session(self, sid: str, is_cancelled=None) -> int | None:
         if not self.state_cache_enabled or not sid:
             return None
-        async with self.state_lock:
-            now = time.time()
-            # Already resident in a slot? Touch LRU and pin request to that exact slot.
-            for slot_id, info in self.slot_sessions.items():
-                if info.get("sid") == sid:
-                    info["last_used"] = now
-                    return slot_id
 
-            slots = await self._get_slots()
-            idle_slots = [s for s in slots if not s.get("is_processing")]
-            if not idle_slots:
-                log(f"State prepare skipped (sid={sid}): all slots busy")
+        deadline = time.monotonic() + self.state_slot_wait_s
+        waited_logged = False
+
+        while True:
+            if self.shutting_down or (is_cancelled is not None and is_cancelled()):
                 return None
 
-            # Prefer an empty/unassigned idle slot; otherwise pick the LRU idle slot
-            victim_info = None
-            for s in idle_slots:
-                sid_id = int(s["id"])
-                if sid_id not in self.slot_sessions and int(s.get("n_prompt_tokens", 0) or 0) == 0:
-                    victim_info = s
-                    break
-            if victim_info is None:
-                victim_info = min(
-                    idle_slots,
-                    key=lambda s: float(self.slot_sessions.get(int(s["id"]), {}).get("last_used", 0.0)),
-                )
-            victim_id = int(victim_info["id"])
+            async with self.state_lock:
+                now = time.time()
+                mono_now = time.monotonic()
 
-            # Save-on-evict if victim holds a different tracked long session
-            old_tracked = self.slot_sessions.get(victim_id)
-            if old_tracked and old_tracked.get("sid") != sid:
-                await self._save_slot_state(victim_id, victim_info, reason="evict")
+                # Already resident in a slot? Touch LRU and pin request to that exact slot.
+                for slot_id, info in self.slot_sessions.items():
+                    if info.get("sid") == sid:
+                        info["last_used"] = now
+                        return slot_id
 
-            # Restore-on-return if we have a compatible .state file for `sid`
-            manifest = self._load_manifest()
-            entry = manifest.get("sessions", {}).get(sid)
-            restored_tok = 0
-            if entry and entry.get("kv_sig") == self.kv_sig:
-                fname = entry.get("filename", "")
-                fpath = self.state_dir / fname
-                try:
-                    can_try = fpath.is_file()
-                except PermissionError:
-                    can_try = True
-                if can_try:
-                    t0 = time.monotonic()
-                    code, body = await self._backend_http(
-                        "POST", f"/slots/{victim_id}?action=restore", {"filename": fname}, timeout=60.0
-                    )
-                    if code == 200:
-                        dt = time.monotonic() - t0
+                slots = await self._get_slots()
+                if not slots:
+                    return None
+
+                idle_slots = [
+                    s for s in slots
+                    if not s.get("is_processing")
+                    and self.slot_reserved_until.get(int(s["id"]), 0.0) <= mono_now
+                ]
+
+                if idle_slots:
+                    # Victim selection: empty slots first, then < STATE_PROTECT_TOKENS (smallest first),
+                    # protecting flagship >= 100K slots unless every idle slot is >= 100K (and even then,
+                    # saving the evicted slot to External NVMe .state first so zero KV is ever lost!).
+                    def _victim_rank(s: dict) -> tuple[int, int, float]:
+                        slot_id = int(s["id"])
+                        tracked = self.slot_sessions.get(slot_id)
+                        n_tok = int(s.get("n_prompt_tokens", 0) or 0)
+                        if tracked is None and n_tok == 0:
+                            tier = 0
+                        elif self.state_protect_tokens > 0 and n_tok >= self.state_protect_tokens:
+                            tier = 2
+                        else:
+                            tier = 1
+                        last_used = float(tracked.get("last_used", 0.0)) if tracked else 0.0
+                        return (tier, n_tok // 16384, last_used)
+
+                    victim_info = min(idle_slots, key=_victim_rank)
+                    victim_id = int(victim_info["id"])
+
+                    # Save-on-evict if victim holds a different tracked long session
+                    old_tracked = self.slot_sessions.get(victim_id)
+                    if old_tracked and old_tracked.get("sid") != sid:
+                        await self._save_slot_state(victim_id, victim_info, reason="evict")
+
+                    # Restore-on-return if we have a compatible .state file for `sid`
+                    manifest = self._load_manifest()
+                    entry = manifest.get("sessions", {}).get(sid)
+                    restored_tok = 0
+                    if entry and entry.get("kv_sig") in self.compat_kv_sigs:
+                        fname = entry.get("filename", "")
+                        fpath = self.state_dir / fname
                         try:
-                            resp = json.loads(body.decode("utf-8", errors="replace"))
-                            restored_tok = int(resp.get("n_restored", entry.get("n_tokens", 0)) or 0)
-                        except Exception:
-                            restored_tok = int(entry.get("n_tokens", 0) or 0)
-                        entry["last_used"] = now
-                        self._save_manifest(manifest)
-                        log(f"Restored slot {victim_id} sid={sid} from {fname} ({restored_tok} tok in {dt:.2f}s)")
-                    else:
-                        log(f"WARN: restore {fname} failed HTTP {code}; pruning stale state")
-                        try:
-                            fpath.unlink(missing_ok=True)
-                        except Exception:
-                            pass
-                        manifest.get("sessions", {}).pop(sid, None)
-                        self._save_manifest(manifest)
+                            can_try = fpath.is_file()
+                        except PermissionError:
+                            can_try = True
+                        if can_try:
+                            t0 = time.monotonic()
+                            code, body = await self._backend_http(
+                                "POST", f"/slots/{victim_id}?action=restore", {"filename": fname}, timeout=180.0
+                            )
+                            if code == 200:
+                                dt = time.monotonic() - t0
+                                try:
+                                    resp = json.loads(body.decode("utf-8", errors="replace"))
+                                    restored_tok = int(resp.get("n_restored", entry.get("n_tokens", 0)) or 0)
+                                except Exception:
+                                    restored_tok = int(entry.get("n_tokens", 0) or 0)
+                                entry["last_used"] = now
+                                self._save_manifest(manifest)
+                                log(f"Restored slot {victim_id} sid={sid} from {fname} ({restored_tok} tok in {dt:.2f}s)")
+                            elif code in (400, 404, 422, 500):
+                                log(f"WARN: restore {fname} failed HTTP {code}; pruning stale state")
+                                try:
+                                    fpath.unlink(missing_ok=True)
+                                except Exception:
+                                    pass
+                                manifest.get("sessions", {}).pop(sid, None)
+                                self._save_manifest(manifest)
+                            else:
+                                log(f"WARN: restore {fname} transient failure HTTP {code}; preserving state file for next retry")
 
-            self.slot_sessions[victim_id] = {
-                "sid": sid,
-                "last_used": now,
-                "saved_n_tokens": restored_tok,
-                "saved_id_task": None,
-            }
-            return victim_id
+                    self.slot_sessions[victim_id] = {
+                        "sid": sid,
+                        "last_used": now,
+                        "saved_n_tokens": restored_tok,
+                        "saved_id_task": None,
+                        "saved_at_ts": now if restored_tok > 0 else 0.0,
+                    }
+                    # Hold brief reservation until llama-server flips is_processing=True
+                    self.slot_reserved_until[victim_id] = time.monotonic() + 8.0
+                    if waited_logged:
+                        log(f"Slot admission granted (sid={sid} -> slot {victim_id}) after queue wait")
+                    return victim_id
+
+                # All slots busy: wait cleanly outside state_lock instead of blindly wiping a hot KV slot!
+                if time.monotonic() >= deadline:
+                    log(f"State prepare timed out (sid={sid}) after {self.state_slot_wait_s:.0f}s: all slots busy")
+                    return None
+                if not waited_logged:
+                    waited_logged = True
+                    log(f"Slot admission queued (sid={sid}): all slots busy, waiting up to {self.state_slot_wait_s:.0f}s for safe save-on-evict")
+
+            await asyncio.sleep(0.5)
+
+    async def _checkpoint_dirty_idle_slots(self) -> None:
+        """Patch 0114: Periodically checkpoint dirty idle slots to External NVMe (~2s)
+        so crashes, upgrades, or restarts never lose hours of accumulated KV state."""
+        if not self.state_cache_enabled or not self._backend_alive():
+            return
+        if self.state_checkpoint_tokens <= 0 and self.state_checkpoint_s <= 0:
+            return
+        if self.state_lock.locked():
+            return
+        async with self.state_lock:
+            if self.active_requests > 0 or not self._backend_alive() or self.state != "warm":
+                return
+            slots = await self._get_slots()
+            now = time.time()
+            for s in slots:
+                if s.get("is_processing") or self.active_requests > 0:
+                    continue
+                slot_id = int(s["id"])
+                tracked = self.slot_sessions.get(slot_id)
+                if not tracked:
+                    continue
+                n_tok = int(s.get("n_prompt_tokens", 0) or 0)
+                if n_tok < self.state_min_tokens:
+                    continue
+                saved_tok = int(tracked.get("saved_n_tokens") or 0)
+                delta_tok = n_tok - saved_tok
+                if delta_tok <= 0:
+                    continue
+                age_s = now - float(tracked.get("saved_at_ts") or 0.0)
+                due_tok = self.state_checkpoint_tokens > 0 and delta_tok >= self.state_checkpoint_tokens
+                due_age = self.state_checkpoint_s > 0 and age_s >= self.state_checkpoint_s
+                if due_tok or due_age:
+                    await self._save_slot_state(slot_id, s, reason="periodic")
 
     async def _save_all_idle_slots_before_sleep(self) -> None:
         if not self.state_cache_enabled or not self._backend_alive():
@@ -854,7 +1124,6 @@ class Qwen4Activator:
 
             # Parse incoming Origin header for strict local-only CORS enforcement
             req_origin = ""
-            req_origin = ""
             req_host = ""
             for h in head_lines[1:]:
                 low_h = h.lower()
@@ -926,6 +1195,7 @@ class Qwen4Activator:
                         "idle_seconds": round(idle_for, 1),
                         "idle_shutdown_s": self.idle_shutdown_s,
                         "socket_activated": self.socket_activated,
+                        "clock_inject_enabled": self.clock_inject_enabled,
                         "saved_sessions": len(sess_map),
                         "saved_bytes": sum(int(v.get("size_bytes", 0)) for v in sess_map.values()),
                     },
@@ -1016,18 +1286,29 @@ class Qwen4Activator:
                     is_chunked = True
 
             sid: str | None = None
-            if self.state_cache_enabled and method == "POST" and path == "/v1/chat/completions":
+            full_body_buffered = False
+            if method == "POST" and norm_path in ("/v1/chat/completions", "/v1/completions", "/v1/responses"):
                 if content_length > 0 and not is_chunked:
-                    want = min(65536, content_length)
+                    if (self.clock_inject_enabled or self.sse_keepalive_s > 0.0) and content_length <= self.clock_inject_max_bytes:
+                        want = content_length
+                        read_timeout = 30.0
+                    elif self.state_cache_enabled:
+                        want = min(65536, content_length)
+                        read_timeout = 2.0
+                    else:
+                        want = 0
+                        read_timeout = 2.0
                     while len(rest) < want:
                         try:
-                            more = await asyncio.wait_for(reader.read(want - len(rest)), timeout=2.0)
+                            more = await asyncio.wait_for(reader.read(min(65536, want - len(rest))), timeout=read_timeout)
                         except asyncio.TimeoutError:
                             break
                         if not more:
                             break
                         rest += more
-                sid = extract_session_id(rest)
+                    full_body_buffered = (len(rest) == content_length)
+                if self.state_cache_enabled or self.clock_inject_enabled:
+                    sid = extract_session_id(rest)
 
             # Long-lived read-only telemetry observers shouldn't block idle sleep
             is_telemetry_observer = method == "GET" and norm_path in ("/telemetry", "/telemetry/stream", "/steering-vector")
@@ -1045,124 +1326,285 @@ class Qwen4Activator:
                     )
                     return
 
-                pinned_slot: int | None = None
-                if sid:
+                # Detect streaming inference requests so we can emit RFC-compliant SSE keepalive
+                # comments (": keep-alive\n\n") during long prefills or slot-queue waits (>SSE_KEEPALIVE_S),
+                # preventing client 300s headersTimeout drops & retry storms!
+                # Check both head and tail of `rest` because OpenAI/opencode SDKs often serialize
+                # `"stream":true` AFTER a large `"messages":[...]` array.
+                stream_probe = rest if len(rest) <= 65536 else (rest[:32768] + b"\n" + rest[-8192:])
+                wants_stream = (
+                    self.sse_keepalive_s > 0.0
+                    and method == "POST"
+                    and norm_path in ("/v1/chat/completions", "/v1/completions", "/v1/responses")
+                    and bool(re.search(rb'"stream"\s*:\s*true\b', stream_probe))
+                )
+                sse_write_lock = asyncio.Lock()
+                sse_early_headers_sent = False
+                sse_keepalive_stopped = False
+                sse_keepalive_task: asyncio.Task | None = None
+
+                async def _send_sse_chunk(payload_bytes: bytes) -> None:
+                    if not payload_bytes:
+                        return
+                    hdr = f"{len(payload_bytes):x}\r\n".encode("ascii")
+                    writer.write(hdr + payload_bytes + b"\r\n")
+                    await writer.drain()
+
+                async def _send_sse_error_and_close(msg: str) -> None:
+                    err_line = (
+                        "data: "
+                        + json.dumps({"error": {"message": msg, "type": "server_error"}})
+                        + "\n\ndata: [DONE]\n\n"
+                    ).encode("utf-8")
+                    await _send_sse_chunk(err_line)
+                    writer.write(b"0\r\n\r\n")
+                    await writer.drain()
+
+                async def _sse_keepalive_loop() -> None:
+                    nonlocal sse_early_headers_sent
                     try:
-                        pinned_slot = await self._prepare_slot_for_session(sid)
-                    except Exception as exc:
-                        log(f"WARN: session state prepare failed ({exc}); continuing normally")
-
-                # Opus Perf #1 fix: pin llama-server to the exact slot we restored/assigned
-                # so proxy slot tracking and llama-server's prefix scheduler never disagree.
-                cl_delta = 0
-                if pinned_slot is not None and not is_chunked and content_length > 0 and rest:
-                    rest, cl_delta = inject_id_slot_into_json_prefix(rest, pinned_slot)
-
-                out_headers = [head_lines[0]]
-                for h in head_lines[1:]:
-                    low = h.lower()
-                    if low.startswith(b"connection:") or low.startswith(b"keep-alive:") or low.startswith(b"proxy-connection:"):
-                        continue
-                    if cl_delta and low.startswith(b"content-length:"):
-                        out_headers.append(f"Content-Length: {content_length + cl_delta}".encode("ascii"))
-                        continue
-                    out_headers.append(h)
-                out_headers.append(b"Connection: close")
-                fwd_head = b"\r\n".join(out_headers) + b"\r\n\r\n"
-
-                try:
-                    b_reader, b_writer = await asyncio.wait_for(
-                        asyncio.open_connection("127.0.0.1", self.backend_port), timeout=10.0
-                    )
-                except Exception as exc:
-                    await self.send_json(
-                        writer,
-                        502,
-                        "Bad Gateway",
-                        {"error": {"message": f"backend connect failed: {exc}", "type": "server_error"}},
-                    )
-                    return
-
-                try:
-                    b_writer.write(fwd_head)
-                    if rest:
-                        b_writer.write(rest)
-                    await b_writer.drain()
-
-                    async def c2b() -> None:
-                        try:
-                            while True:
-                                data = await reader.read(65536)
-                                if not data:
-                                    if b_writer.can_write_eof():
-                                        b_writer.write_eof()
+                        while not sse_keepalive_stopped and not writer.is_closing():
+                            await asyncio.sleep(self.sse_keepalive_s)
+                            async with sse_write_lock:
+                                if sse_keepalive_stopped or writer.is_closing():
                                     return
-                                b_writer.write(data)
-                                await b_writer.drain()
+                                if not sse_early_headers_sent:
+                                    hdr_lines = [
+                                        b"HTTP/1.1 200 OK",
+                                        b"Content-Type: text/event-stream; charset=utf-8",
+                                        b"Cache-Control: no-cache",
+                                        b"Connection: close",
+                                        b"Transfer-Encoding: chunked",
+                                    ]
+                                    if allowed_cors:
+                                        hdr_lines.append(f"Access-Control-Allow-Origin: {allowed_cors}".encode("ascii"))
+                                        hdr_lines.append(b"Vary: Origin")
+                                    writer.write(b"\r\n".join(hdr_lines) + b"\r\n\r\n")
+                                    sse_early_headers_sent = True
+                                await _send_sse_chunk(b": keep-alive\n\n")
                                 self.last_activity_ts = time.time()
-                        except (asyncio.CancelledError, ConnectionError, OSError):
-                            return
+                    except (asyncio.CancelledError, ConnectionError, OSError):
+                        return
 
-                    async def b2c() -> None:
+                async def _stop_sse_keepalive() -> None:
+                    nonlocal sse_keepalive_stopped
+                    async with sse_write_lock:
+                        sse_keepalive_stopped = True
+                    if sse_keepalive_task is not None and not sse_keepalive_task.done():
+                        sse_keepalive_task.cancel()
                         try:
-                            # Buffer only response headers to strip wildcard Access-Control-Allow-Origin: *
-                            rbuf = b""
-                            while b"\r\n\r\n" not in rbuf:
-                                data = await b_reader.read(8192)
-                                if not data:
-                                    if rbuf:
-                                        writer.write(rbuf)
-                                        await writer.drain()
-                                    return
-                                rbuf += data
-                                if len(rbuf) > 131072:
-                                    writer.write(rbuf)
-                                    await writer.drain()
-                                    rbuf = b""
-                                    break
-                            if b"\r\n\r\n" in rbuf:
-                                rhead, rrest = rbuf.split(b"\r\n\r\n", 1)
-                                rlines = rhead.split(b"\r\n")
-                                clean_lines = [rlines[0]]
-                                for rl in rlines[1:]:
-                                    rlow = rl.lower()
-                                    if rlow.startswith(b"access-control-allow-origin:") or rlow.startswith(b"access-control-allow-credentials:"):
-                                        continue
-                                    clean_lines.append(rl)
-                                if allowed_cors:
-                                    clean_lines.append(f"Access-Control-Allow-Origin: {allowed_cors}".encode("ascii"))
-                                    clean_lines.append(b"Vary: Origin")
-                                writer.write(b"\r\n".join(clean_lines) + b"\r\n\r\n")
-                                if rrest:
-                                    writer.write(rrest)
-                                await writer.drain()
-                                self.last_activity_ts = time.time()
-
-                            while True:
-                                data = await b_reader.read(65536)
-                                if not data:
-                                    return
-                                writer.write(data)
-                                await writer.drain()
-                                self.last_activity_ts = time.time()
-                        except (asyncio.CancelledError, ConnectionError, OSError):
-                            return
-
-                    t_c2b = asyncio.create_task(c2b())
-                    t_b2c = asyncio.create_task(b2c())
-                    await t_b2c
-                    if not t_c2b.done():
-                        t_c2b.cancel()
-                        try:
-                            await t_c2b
+                            await sse_keepalive_task
                         except asyncio.CancelledError:
                             pass
-                finally:
-                    b_writer.close()
+
+                if wants_stream:
+                    sse_keepalive_task = asyncio.create_task(_sse_keepalive_loop())
+
+                pinned_slot: int | None = None
+                try:
+                    if sid:
+                        try:
+                            pinned_slot = await self._prepare_slot_for_session(
+                                sid, is_cancelled=lambda: writer.is_closing()
+                            )
+                        except Exception as exc:
+                            log(f"WARN: session state prepare failed ({exc}); continuing normally")
+
+                    if writer.is_closing():
+                        await _stop_sse_keepalive()
+                        return
+
+                    # Opus Perf #1 fix: pin llama-server to the exact slot we restored/assigned
+                    # so proxy slot tracking and llama-server's prefix scheduler never disagree.
+                    # Also apply KV-cache-safe deterministic per-turn wall-clock stamping when enabled.
+                    cl_delta = 0
+                    json_rewritten = False
+                    if (
+                        self.clock_inject_enabled
+                        and sid
+                        and full_body_buffered
+                        and method == "POST"
+                        and path == "/v1/chat/completions"
+                    ):
+                        try:
+                            payload = json.loads(rest.decode("utf-8"))
+                            if isinstance(payload, dict):
+                                payload, clock_mod = self.clock_store.stamp_chat_payload(payload, sid)
+                                slot_mod = False
+                                if pinned_slot is not None and "id_slot" not in payload:
+                                    payload["id_slot"] = pinned_slot
+                                    slot_mod = True
+                                if clock_mod or slot_mod:
+                                    new_rest = json.dumps(
+                                        payload, ensure_ascii=False, separators=(",", ":")
+                                    ).encode("utf-8")
+                                    cl_delta = len(new_rest) - content_length
+                                    rest = new_rest
+                                    json_rewritten = True
+                        except Exception as exc:
+                            log(f"WARN: clock_inject skipped on parse error ({exc}); forwarding raw body")
+
+                    if not json_rewritten and pinned_slot is not None and not is_chunked and content_length > 0 and rest:
+                        rest, cl_delta = inject_id_slot_into_json_prefix(rest, pinned_slot)
+
+                    out_headers = [head_lines[0]]
+                    for h in head_lines[1:]:
+                        low = h.lower()
+                        if low.startswith(b"connection:") or low.startswith(b"keep-alive:") or low.startswith(b"proxy-connection:"):
+                            continue
+                        if cl_delta and low.startswith(b"content-length:"):
+                            out_headers.append(f"Content-Length: {content_length + cl_delta}".encode("ascii"))
+                            continue
+                        out_headers.append(h)
+                    out_headers.append(b"Connection: close")
+                    fwd_head = b"\r\n".join(out_headers) + b"\r\n\r\n"
+
                     try:
-                        await b_writer.wait_closed()
-                    except Exception:
-                        pass
+                        b_reader, b_writer = await asyncio.wait_for(
+                            asyncio.open_connection("127.0.0.1", self.backend_port), timeout=10.0
+                        )
+                    except Exception as exc:
+                        await _stop_sse_keepalive()
+                        if sse_early_headers_sent:
+                            await _send_sse_error_and_close(f"backend connect failed: {exc}")
+                        else:
+                            await self.send_json(
+                                writer,
+                                502,
+                                "Bad Gateway",
+                                {"error": {"message": f"backend connect failed: {exc}", "type": "server_error"}},
+                            )
+                        return
+
+                    try:
+                        b_writer.write(fwd_head)
+                        if rest:
+                            b_writer.write(rest)
+                        await b_writer.drain()
+
+                        async def c2b() -> None:
+                            try:
+                                while True:
+                                    data = await reader.read(65536)
+                                    if not data:
+                                        if b_writer.can_write_eof():
+                                            b_writer.write_eof()
+                                        return
+                                    b_writer.write(data)
+                                    await b_writer.drain()
+                                    self.last_activity_ts = time.time()
+                            except (asyncio.CancelledError, ConnectionError, OSError):
+                                return
+
+                        async def b2c() -> None:
+                            try:
+                                # Buffer only response headers to strip wildcard Access-Control-Allow-Origin: *
+                                # and seamlessly hand off if early SSE keepalive headers were already emitted.
+                                rbuf = b""
+                                while b"\r\n\r\n" not in rbuf:
+                                    data = await b_reader.read(8192)
+                                    if not data:
+                                        await _stop_sse_keepalive()
+                                        if sse_early_headers_sent:
+                                            await _send_sse_error_and_close("backend closed before sending headers")
+                                        elif rbuf:
+                                            writer.write(rbuf)
+                                            await writer.drain()
+                                        return
+                                    rbuf += data
+                                    if len(rbuf) > 131072:
+                                        await _stop_sse_keepalive()
+                                        if not sse_early_headers_sent:
+                                            writer.write(rbuf)
+                                            await writer.drain()
+                                        rbuf = b""
+                                        break
+
+                                await _stop_sse_keepalive()
+
+                                wrap_raw_as_chunks = False
+                                if b"\r\n\r\n" in rbuf:
+                                    rhead, rrest = rbuf.split(b"\r\n\r\n", 1)
+                                    rlines = rhead.split(b"\r\n")
+                                    status_parts = rlines[0].split(b" ", 2)
+                                    backend_status = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 200
+                                    backend_chunked = any(
+                                        rl.lower().startswith(b"transfer-encoding:") and b"chunked" in rl.lower()
+                                        for rl in rlines[1:]
+                                    )
+
+                                    if sse_early_headers_sent:
+                                        if backend_status != 200:
+                                            err_body = rrest
+                                            while len(err_body) < 65536:
+                                                more = await b_reader.read(8192)
+                                                if not more:
+                                                    break
+                                                err_body += more
+                                            msg = err_body.decode("utf-8", errors="replace").strip()[:1000]
+                                            await _send_sse_error_and_close(f"backend HTTP {backend_status}: {msg}")
+                                            return
+                                        if backend_chunked:
+                                            # Both early header and backend use Transfer-Encoding: chunked -> splice raw chunks!
+                                            if rrest:
+                                                writer.write(rrest)
+                                                await writer.drain()
+                                        else:
+                                            wrap_raw_as_chunks = True
+                                            if rrest:
+                                                await _send_sse_chunk(rrest)
+                                    else:
+                                        clean_lines = [rlines[0]]
+                                        for rl in rlines[1:]:
+                                            rlow = rl.lower()
+                                            if rlow.startswith(b"access-control-allow-origin:") or rlow.startswith(b"access-control-allow-credentials:"):
+                                                continue
+                                            clean_lines.append(rl)
+                                        if allowed_cors:
+                                            clean_lines.append(f"Access-Control-Allow-Origin: {allowed_cors}".encode("ascii"))
+                                            clean_lines.append(b"Vary: Origin")
+                                        writer.write(b"\r\n".join(clean_lines) + b"\r\n\r\n")
+                                        if rrest:
+                                            writer.write(rrest)
+                                        await writer.drain()
+                                    self.last_activity_ts = time.time()
+
+                                while True:
+                                    data = await b_reader.read(65536)
+                                    if not data:
+                                        if wrap_raw_as_chunks:
+                                            writer.write(b"0\r\n\r\n")
+                                            await writer.drain()
+                                        return
+                                    if wrap_raw_as_chunks:
+                                        await _send_sse_chunk(data)
+                                    else:
+                                        writer.write(data)
+                                        await writer.drain()
+                                    self.last_activity_ts = time.time()
+                            except (asyncio.CancelledError, ConnectionError, OSError):
+                                await _stop_sse_keepalive()
+                                return
+
+                        t_c2b = asyncio.create_task(c2b())
+                        t_b2c = asyncio.create_task(b2c())
+                        await t_b2c
+                        if not t_c2b.done():
+                            t_c2b.cancel()
+                            try:
+                                await t_c2b
+                            except asyncio.CancelledError:
+                                pass
+                    finally:
+                        b_writer.close()
+                        try:
+                            await b_writer.wait_closed()
+                        except Exception:
+                            pass
+                finally:
+                    await _stop_sse_keepalive()
+                    if pinned_slot is not None:
+                        self.slot_reserved_until.pop(pinned_slot, None)
             finally:
                 if not is_telemetry_observer:
                     self.active_requests = max(0, self.active_requests - 1)
@@ -1194,6 +1636,14 @@ class Qwen4Activator:
                     self.slot_sessions.clear()
                     SERVER_PID_FILE.unlink(missing_ok=True)
                     self.write_state()
+
+            if (
+                self._backend_alive()
+                and self.state == "warm"
+                and self.active_requests == 0
+                and (now - self.last_activity_ts) >= self.state_checkpoint_idle_s
+            ):
+                await self._checkpoint_dirty_idle_slots()
 
             if (
                 self._backend_alive()

@@ -138,9 +138,13 @@ if [[ "$MODELS_DEST" != "$ENGINE_HOME/models" ]]; then
 fi
 
 # 1b. Preserve existing state/cold symlinks (e.g., External NVMe while models live on internal SSD),
-# otherwise create sibling state & cold-KV dirs next to models.
+# otherwise prefer sibling ../qwen4-prod/{state,cold} on an external volume when available
+# so write-heavy KV checkpoints never burn internal SSD TBW.
+EXT_PROD_DIR="$(cd "$MODELS_SRC/.." && pwd)/qwen4-prod"
 if [[ -L "$ENGINE_HOME/state" ]]; then
     STATE_DEST="$(readlink "$ENGINE_HOME/state")"
+elif [[ -d "$EXT_PROD_DIR/state" && ! -d "$ENGINE_HOME/state" ]]; then
+    STATE_DEST="$EXT_PROD_DIR/state"
 else
     STATE_DEST="$(cd "$MODELS_DEST/.." && pwd)/state"
 fi
@@ -150,6 +154,8 @@ if [[ "$STATE_DEST" != "$ENGINE_HOME/state" ]]; then
 fi
 if [[ -L "$ENGINE_HOME/cold" ]]; then
     COLD_DEST="$(readlink "$ENGINE_HOME/cold")"
+elif [[ -d "$EXT_PROD_DIR/cold" && ! -d "$ENGINE_HOME/cold" ]]; then
+    COLD_DEST="$EXT_PROD_DIR/cold"
 else
     COLD_DEST="$(cd "$MODELS_DEST/.." && pwd)/cold"
 fi

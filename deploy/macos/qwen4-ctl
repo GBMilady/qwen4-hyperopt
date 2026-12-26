@@ -149,6 +149,19 @@ cmd_disable() {
 }
 
 cmd_restart() {
+    local force=0 wake=0
+    for arg in "$@"; do
+        case "$arg" in
+            --force|-f) force=1 ;;
+            --wake|-w)  wake=1 ;;
+        esac
+    done
+
+    if [[ "$force" != "1" ]] && curl -sf --max-time 2 "http://127.0.0.1:$BACKEND_PORT/slots" 2>/dev/null | python3 -c 'import sys,json; sys.exit(0 if any(s.get("is_processing") for s in json.load(sys.stdin)) else 1)' 2>/dev/null; then
+        echo "ERROR: A llama-server slot is currently processing! Wait until idle or pass --force (restarting mid-turn discards unsaved KV state)." >&2
+        exit 2
+    fi
+
     local manifest_file=""
     if [[ -f "$RUN_DIR/manifest.json" ]]; then
         manifest_file="$RUN_DIR/manifest.json"
@@ -190,11 +203,45 @@ except Exception:
         fi
     fi
     cmd_enable
-    if [[ "${1:-}" == "--wake" ]]; then
+    if [[ "$wake" == "1" ]]; then
         cmd_wake
     else
         echo "Reset to cold armed state (will auto-wake on next inference request; pass --wake to pre-warm)."
     fi
+}
+
+cmd_gc() {
+    local keep=5 dry_run=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --keep)    keep="$2"; shift 2 ;;
+            --dry-run) dry_run=1; shift ;;
+            *)         echo "Unknown gc option: $1" >&2; exit 1 ;;
+        esac
+    done
+    local cur_name prev_name
+    cur_name="$(basename "$(readlink "$ENGINE_HOME/current" 2>/dev/null || echo "")")"
+    prev_name="$(basename "$(readlink "$ENGINE_HOME/previous" 2>/dev/null || echo "")")"
+    local kept=0 removed=0
+    while IFS= read -r rel; do
+        [[ -n "$rel" ]] || continue
+        if [[ "$rel" == "$cur_name" || "$rel" == "$prev_name" ]]; then
+            kept=$((kept + 1))
+            continue
+        fi
+        if [[ "$kept" -lt "$keep" ]]; then
+            kept=$((kept + 1))
+            continue
+        fi
+        if [[ "$dry_run" == "1" ]]; then
+            echo "  [dry-run] would remove releases/$rel"
+        else
+            rm -rf "$ENGINE_HOME/releases/$rel"
+            echo "  [pruned]  releases/$rel"
+        fi
+        removed=$((removed + 1))
+    done < <(ls -1t "$ENGINE_HOME/releases" 2>/dev/null || true)
+    echo "Release GC complete: kept=$kept, pruned=$removed (protected: current=$cur_name, previous=$prev_name)."
 }
 
 cmd_logs() {
@@ -317,6 +364,7 @@ case "${1:-status}" in
     deploy)   shift; cmd_deploy "$@" ;;
     upgrade)  shift; cmd_upgrade "$@" ;;
     rollback) cmd_rollback ;;
+    gc)       shift; cmd_gc "$@" ;;
     -h|--help|help)
         cat <<EOF
 Usage: qwen4-ctl <command>
@@ -326,11 +374,12 @@ Commands:
   wake                   Pre-warm llama-server immediately and wait until ready
   sleep [--force] [--discard]  Stop llama-server (0 B RAM/GPU), keep :$PORT auto-wake armed
   enable | disable       Load or unload the macOS launchd socket-activated agent
-  restart [--wake]       Reset proxy/engine (stays cold unless --wake is passed)
+  restart [--wake] [--force]   Reset proxy/engine (guards active slots unless --force)
   logs [--proxy] [-f]    Show or tail server.log (or proxy.log)
   deploy [rd_dir] [tag]  Snapshot a fresh llama.cpp build into an isolated release + rewrite RPATHs
   upgrade [flags...]     Re-run deploy/macos/install.sh from SOURCE_REPO (updates scripts + binaries, preserves config.env)
   rollback               Revert current symlink to previous release and restart
+  gc [--keep N] [--dry-run]    Prune old releases beyond N most recent (default 5; protects current/previous)
 EOF
         ;;
     *)
