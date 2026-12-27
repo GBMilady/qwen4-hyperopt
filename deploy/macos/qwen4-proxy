@@ -444,6 +444,16 @@ class Qwen4Activator:
         self.state_slot_wait_s = max(0.0, float(cfg.get("STATE_SLOT_WAIT_S", "600")))
         self.state_protect_tokens = max(0, int(cfg.get("STATE_PROTECT_TOKENS", "100000")))
         self.sse_keepalive_s = max(0.0, float(cfg.get("SSE_KEEPALIVE_S", "15")))
+        # Slab-budget thrash guard & cold-prefill starvation guard:
+        #   - If resident+incoming tokens exceed COLD_KV * ratio, save+erase idle sibling slot(s)
+        #     so active flagship sessions stay 100% inside the hot GPU slab (0 cold-KV disk thrash).
+        #   - If a massive cold prompt (>= COLD_PREFILL_MIN_BYTES, no slot/state hit) arrives while
+        #     another slot is actively decoding, wait briefly (with SSE keepalive) so interactive
+        #     decode finishes at full speed instead of collapsing under concurrent prefill chunks.
+        self.cold_kv_tokens = max(0, int(cfg.get("COLD_KV", "262144")))
+        self.state_slab_evict_ratio = max(0.0, float(cfg.get("STATE_SLAB_EVICT_RATIO", "0.95")))
+        self.cold_prefill_wait_s = max(0.0, float(cfg.get("COLD_PREFILL_WAIT_S", "45")))
+        self.cold_prefill_min_bytes = max(0, int(cfg.get("COLD_PREFILL_MIN_BYTES", "131072")))
         model_sig = _file_sig(cfg.get("MODEL", str(ENGINE_HOME / "models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")))
         draft_sig = _file_sig(cfg.get("DRAFTER", str(ENGINE_HOME / "models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf")))
         mmproj_cfg = cfg.get("MMPROJ", "").strip()
@@ -477,6 +487,8 @@ class Qwen4Activator:
         self.state = "cold"  # cold | starting | warm | draining | wedged
         self.shutting_down = False
         self.shutdown_event = asyncio.Event()
+        if self.state_cache_enabled:
+            self._reconcile_manifest_with_disk(save=True)
 
     def _manifest_path(self) -> Path:
         # Store manifest on internal APFS RUN_DIR so launchd Python never hits macOS TCC EPERM
@@ -504,6 +516,49 @@ class Qwen4Activator:
         except Exception as exc:
             log(f"WARN: manifest write failed: {exc}")
 
+    def _reconcile_manifest_with_disk(self, manifest: dict | None = None, save: bool = False) -> dict:
+        """Adopt any sess_<sid>.state files present on disk that are missing from manifest.json
+        so a manifest reset/race can never blind restore and trigger an 8-minute cold prefill."""
+        if manifest is None:
+            manifest = self._load_manifest()
+        sessions = manifest.setdefault("sessions", {})
+        adopted = 0
+        try:
+            if self.state_dir.is_dir():
+                for fpath in sorted(self.state_dir.glob("sess_*.state")):
+                    name = fpath.name
+                    if not (name.startswith("sess_") and name.endswith(".state")):
+                        continue
+                    sid = name[5:-6]
+                    if not sid or sid in sessions:
+                        continue
+                    try:
+                        st = fpath.stat()
+                    except Exception:
+                        continue
+                    if st.st_size <= 0:
+                        continue
+                    sessions[sid] = {
+                        "filename": name,
+                        "n_tokens": int(st.st_size // 10000),
+                        "size_bytes": int(st.st_size),
+                        "kv_sig": self.kv_sig,
+                        "last_used": float(st.st_mtime),
+                        "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime)),
+                        "adopted_from_disk": True,
+                    }
+                    adopted += 1
+        except PermissionError:
+            pass
+        except Exception as exc:
+            log(f"WARN: disk state reconcile failed: {exc}")
+        if adopted > 0:
+            log(f"Reconciled {adopted} on-disk .state file(s) into manifest.json")
+            if save:
+                manifest["kv_sig"] = self.kv_sig
+                self._save_manifest(manifest)
+        return manifest
+
     def _unlink_state_file(self, fpath: Path) -> bool:
         try:
             fpath.unlink(missing_ok=True)
@@ -515,16 +570,22 @@ class Qwen4Activator:
             return False
 
     def _enforce_state_budget(self, manifest: dict, protect_sid: str | None = None) -> None:
+        self._reconcile_manifest_with_disk(manifest, save=False)
         sessions = manifest.get("sessions", {})
-        # Prune missing files or mismatched kv_sig entries first
+        # Prune missing files or mismatched kv_sig entries first (always log reason!)
         for sid in list(sessions.keys()):
             entry = sessions[sid]
-            fpath = self.state_dir / entry.get("filename", "")
+            fname = entry.get("filename", "")
+            fpath = self.state_dir / fname
             try:
                 exists = fpath.is_file()
             except PermissionError:
                 exists = True  # llama-server can still read External NVMe even if launchd python cannot stat
-            if not exists or entry.get("kv_sig") not in self.compat_kv_sigs:
+            if not exists:
+                log(f"State manifest pruned missing file {fname} (sid={sid})")
+                sessions.pop(sid, None)
+            elif entry.get("kv_sig") not in self.compat_kv_sigs:
+                log(f"State manifest pruned incompatible kv_sig {fname} (sid={sid}, sig={entry.get('kv_sig')})")
                 self._unlink_state_file(fpath)
                 sessions.pop(sid, None)
             else:
@@ -679,12 +740,97 @@ class Qwen4Activator:
         log(f"Saved slot {slot_id} ({reason}) sid={sid} n_tok={n_tok} -> {fname} ({size_bytes/(1024*1024):.1f} MiB in {dt:.2f}s)")
         return True
 
-    async def _prepare_slot_for_session(self, sid: str, is_cancelled=None) -> int | None:
+    async def _reclaim_idle_slots_for_slab(
+        self, keep_slot_id: int, target_est_tokens: int, slots: list[dict]
+    ) -> None:
+        """Prevent two huge sessions from simultaneously exceeding the hot GPU QSA slab (COLD_KV)
+        and thrashing cold-KV disk IOPS: if keep_slot + idle sibling(s) exceed the slab threshold,
+        cleanly save each idle sibling to .state and erase its KV cells."""
+        if self.cold_kv_tokens <= 0 or self.state_slab_evict_ratio <= 0.0:
+            return
+        limit = int(self.cold_kv_tokens * self.state_slab_evict_ratio)
+        if limit <= 0:
+            return
+
+        mono_now = time.monotonic()
+        total_tok = max(0, int(target_est_tokens))
+        idle_others: list[tuple[int, int, dict]] = []
+        for s in slots:
+            sid_slot = int(s["id"])
+            if sid_slot == keep_slot_id:
+                continue
+            n_tok = int(s.get("n_prompt_tokens", 0) or 0)
+            total_tok += n_tok
+            if (
+                n_tok > 0
+                and not s.get("is_processing")
+                and self.slot_reserved_until.get(sid_slot, 0.0) <= mono_now
+            ):
+                idle_others.append((n_tok, sid_slot, s))
+
+        if total_tok <= limit or not idle_others:
+            return
+
+        # Reclaim largest idle sibling(s) first until combined KV fits cleanly inside the hot GPU slab
+        idle_others.sort(key=lambda item: item[0], reverse=True)
+        for n_tok, other_id, other_info in idle_others:
+            if total_tok <= limit:
+                break
+            if other_id in self.slot_sessions:
+                await self._save_slot_state(other_id, other_info, reason="slab_reclaim")
+            code, body = await self._backend_http("POST", f"/slots/{other_id}?action=erase", {}, timeout=15.0)
+            if code == 200:
+                self.slot_sessions.pop(other_id, None)
+                total_tok -= n_tok
+                log(
+                    f"Slab guard: saved & erased idle slot {other_id} ({n_tok} tok) so slot {keep_slot_id} "
+                    f"stays inside hot GPU slab ({limit} tok limit)"
+                )
+            else:
+                log(f"WARN: slab guard erase slot {other_id} failed HTTP {code}: {body[:120]!r}")
+
+    def _find_restore_candidate(self, sid: str, manifest: dict) -> tuple[dict | None, Path | None, bool]:
+        """Look up sid in manifest first; if absent, fall back directly to STATE_DIR/sess_<sid>.state
+        so a manifest drift/reset can never skip a valid on-disk session state."""
+        entry = manifest.get("sessions", {}).get(sid)
+        if entry and entry.get("kv_sig") in self.compat_kv_sigs:
+            fname = entry.get("filename", "")
+            if fname:
+                fpath = self.state_dir / fname
+                try:
+                    if fpath.is_file():
+                        return entry, fpath, False
+                except PermissionError:
+                    return entry, fpath, False
+        # Disk-authoritative fallback
+        disk_name = f"sess_{sid}.state"
+        disk_path = self.state_dir / disk_name
+        try:
+            if disk_path.is_file() and disk_path.stat().st_size > 0:
+                st = disk_path.stat()
+                synth = {
+                    "filename": disk_name,
+                    "n_tokens": int(st.st_size // 10000),
+                    "size_bytes": int(st.st_size),
+                    "kv_sig": self.kv_sig,
+                    "last_used": float(st.st_mtime),
+                    "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(st.st_mtime)),
+                }
+                return synth, disk_path, True
+        except Exception:
+            pass
+        return None, None, False
+
+    async def _prepare_slot_for_session(
+        self, sid: str, est_body_bytes: int = 0, is_cancelled=None
+    ) -> int | None:
         if not self.state_cache_enabled or not sid:
             return None
 
         deadline = time.monotonic() + self.state_slot_wait_s
+        cold_prefill_deadline = time.monotonic() + self.cold_prefill_wait_s
         waited_logged = False
+        cold_wait_logged = False
 
         while True:
             if self.shutting_down or (is_cancelled is not None and is_cancelled()):
@@ -693,60 +839,88 @@ class Qwen4Activator:
             async with self.state_lock:
                 now = time.time()
                 mono_now = time.monotonic()
-
-                # Already resident in a slot? Touch LRU and pin request to that exact slot.
-                for slot_id, info in self.slot_sessions.items():
-                    if info.get("sid") == sid:
-                        info["last_used"] = now
-                        return slot_id
-
                 slots = await self._get_slots()
                 if not slots:
                     return None
+                slots_by_id = {int(s["id"]): s for s in slots}
+
+                # Already resident in a slot? Reclaim idle sibling if combined KV exceeds hot GPU slab, then pin!
+                for slot_id, info in list(self.slot_sessions.items()):
+                    if info.get("sid") == sid:
+                        info["last_used"] = now
+                        s_info = slots_by_id.get(slot_id, {})
+                        cur_tok = max(
+                            int(s_info.get("n_prompt_tokens", 0) or 0),
+                            int(est_body_bytes // 4),
+                        )
+                        await self._reclaim_idle_slots_for_slab(slot_id, cur_tok, slots)
+                        return slot_id
 
                 idle_slots = [
                     s for s in slots
                     if not s.get("is_processing")
                     and self.slot_reserved_until.get(int(s["id"]), 0.0) <= mono_now
                 ]
+                busy_slots = [s for s in slots if s.get("is_processing")]
 
                 if idle_slots:
-                    # Victim selection: empty slots first, then < STATE_PROTECT_TOKENS (smallest first),
-                    # protecting flagship >= 100K slots unless every idle slot is >= 100K (and even then,
-                    # saving the evicted slot to External NVMe .state first so zero KV is ever lost!).
-                    def _victim_rank(s: dict) -> tuple[int, int, float]:
-                        slot_id = int(s["id"])
-                        tracked = self.slot_sessions.get(slot_id)
-                        n_tok = int(s.get("n_prompt_tokens", 0) or 0)
-                        if tracked is None and n_tok == 0:
-                            tier = 0
-                        elif self.state_protect_tokens > 0 and n_tok >= self.state_protect_tokens:
-                            tier = 2
-                        else:
-                            tier = 1
-                        last_used = float(tracked.get("last_used", 0.0)) if tracked else 0.0
-                        return (tier, n_tok // 16384, last_used)
-
-                    victim_info = min(idle_slots, key=_victim_rank)
-                    victim_id = int(victim_info["id"])
-
-                    # Save-on-evict if victim holds a different tracked long session
-                    old_tracked = self.slot_sessions.get(victim_id)
-                    if old_tracked and old_tracked.get("sid") != sid:
-                        await self._save_slot_state(victim_id, victim_info, reason="evict")
-
-                    # Restore-on-return if we have a compatible .state file for `sid`
                     manifest = self._load_manifest()
-                    entry = manifest.get("sessions", {}).get(sid)
-                    restored_tok = 0
-                    if entry and entry.get("kv_sig") in self.compat_kv_sigs:
-                        fname = entry.get("filename", "")
-                        fpath = self.state_dir / fname
-                        try:
-                            can_try = fpath.is_file()
-                        except PermissionError:
-                            can_try = True
-                        if can_try:
+                    cand_entry, cand_path, recovered_from_disk = self._find_restore_candidate(sid, manifest)
+
+                    # Cold-prefill starvation guard: if this is a large cold prompt (no slot hit & no .state
+                    # on disk) while another slot is actively generating, wait briefly (SSE keepalive stays live!)
+                    # so interactive decode finishes at 40 t/s instead of collapsing to 0.2 t/s.
+                    is_large_cold = (
+                        cand_entry is None
+                        and self.cold_prefill_wait_s > 0.0
+                        and self.cold_prefill_min_bytes > 0
+                        and est_body_bytes >= self.cold_prefill_min_bytes
+                    )
+                    if is_large_cold and busy_slots and mono_now < cold_prefill_deadline:
+                        if not cold_wait_logged:
+                            cold_wait_logged = True
+                            log(
+                                f"Cold-prefill guard: deferring large cold request (sid={sid}, "
+                                f"{est_body_bytes // 1024} KiB) up to {self.cold_prefill_wait_s:.0f}s "
+                                f"while active decode finishes"
+                            )
+                        # Release state_lock and sleep briefly before re-checking
+                    else:
+                        # Victim selection: empty slots first, then < STATE_PROTECT_TOKENS (smallest first),
+                        # protecting flagship >= 100K slots unless every idle slot is >= 100K (and even then,
+                        # saving the evicted slot to .state first so zero KV is ever lost!).
+                        def _victim_rank(s: dict) -> tuple[int, int, float]:
+                            slot_id = int(s["id"])
+                            tracked = self.slot_sessions.get(slot_id)
+                            n_tok = int(s.get("n_prompt_tokens", 0) or 0)
+                            if tracked is None and n_tok == 0:
+                                tier = 0
+                            elif self.state_protect_tokens > 0 and n_tok >= self.state_protect_tokens:
+                                tier = 2
+                            else:
+                                tier = 1
+                            last_used = float(tracked.get("last_used", 0.0)) if tracked else 0.0
+                            return (tier, n_tok // 16384, last_used)
+
+                        victim_info = min(idle_slots, key=_victim_rank)
+                        victim_id = int(victim_info["id"])
+
+                        # Save-on-evict if victim holds a different tracked long session
+                        old_tracked = self.slot_sessions.get(victim_id)
+                        if old_tracked and old_tracked.get("sid") != sid:
+                            await self._save_slot_state(victim_id, victim_info, reason="evict")
+
+                        # Reclaim any OTHER idle sibling BEFORE restoring/prefilling if combined KV > COLD_KV slab!
+                        est_incoming_tok = max(
+                            int(cand_entry.get("n_tokens", 0) or 0) if cand_entry else 0,
+                            int(est_body_bytes // 4),
+                        )
+                        await self._reclaim_idle_slots_for_slab(victim_id, est_incoming_tok, slots)
+
+                        # Restore-on-return (manifest hit OR disk-authoritative fallback)
+                        restored_tok = 0
+                        if cand_entry is not None and cand_path is not None:
+                            fname = cand_entry.get("filename", "")
                             t0 = time.monotonic()
                             code, body = await self._backend_http(
                                 "POST", f"/slots/{victim_id}?action=restore", {"filename": fname}, timeout=180.0
@@ -755,43 +929,48 @@ class Qwen4Activator:
                                 dt = time.monotonic() - t0
                                 try:
                                     resp = json.loads(body.decode("utf-8", errors="replace"))
-                                    restored_tok = int(resp.get("n_restored", entry.get("n_tokens", 0)) or 0)
+                                    restored_tok = int(resp.get("n_restored", cand_entry.get("n_tokens", 0)) or 0)
                                 except Exception:
-                                    restored_tok = int(entry.get("n_tokens", 0) or 0)
-                                entry["last_used"] = now
+                                    restored_tok = int(cand_entry.get("n_tokens", 0) or 0)
+                                cand_entry["n_tokens"] = restored_tok or cand_entry.get("n_tokens", 0)
+                                cand_entry["last_used"] = now
+                                cand_entry["kv_sig"] = self.kv_sig
+                                cand_entry.pop("adopted_from_disk", None)
+                                manifest["kv_sig"] = self.kv_sig
+                                manifest.setdefault("sessions", {})[sid] = cand_entry
                                 self._save_manifest(manifest)
-                                log(f"Restored slot {victim_id} sid={sid} from {fname} ({restored_tok} tok in {dt:.2f}s)")
+                                extra = " [recovered from disk]" if recovered_from_disk else ""
+                                log(f"Restored slot {victim_id} sid={sid} from {fname} ({restored_tok} tok in {dt:.2f}s){extra}")
                             elif code in (400, 404, 422, 500):
-                                log(f"WARN: restore {fname} failed HTTP {code}; pruning stale state")
-                                try:
-                                    fpath.unlink(missing_ok=True)
-                                except Exception:
-                                    pass
+                                log(f"WARN: restore {fname} failed HTTP {code}; pruning incompatible state")
+                                self._unlink_state_file(cand_path)
                                 manifest.get("sessions", {}).pop(sid, None)
                                 self._save_manifest(manifest)
                             else:
                                 log(f"WARN: restore {fname} transient failure HTTP {code}; preserving state file for next retry")
 
-                    self.slot_sessions[victim_id] = {
-                        "sid": sid,
-                        "last_used": now,
-                        "saved_n_tokens": restored_tok,
-                        "saved_id_task": None,
-                        "saved_at_ts": now if restored_tok > 0 else 0.0,
-                    }
-                    # Hold brief reservation until llama-server flips is_processing=True
-                    self.slot_reserved_until[victim_id] = time.monotonic() + 8.0
-                    if waited_logged:
-                        log(f"Slot admission granted (sid={sid} -> slot {victim_id}) after queue wait")
-                    return victim_id
-
-                # All slots busy: wait cleanly outside state_lock instead of blindly wiping a hot KV slot!
-                if time.monotonic() >= deadline:
-                    log(f"State prepare timed out (sid={sid}) after {self.state_slot_wait_s:.0f}s: all slots busy")
-                    return None
-                if not waited_logged:
-                    waited_logged = True
-                    log(f"Slot admission queued (sid={sid}): all slots busy, waiting up to {self.state_slot_wait_s:.0f}s for safe save-on-evict")
+                        self.slot_sessions[victim_id] = {
+                            "sid": sid,
+                            "last_used": now,
+                            "saved_n_tokens": restored_tok,
+                            "saved_id_task": None,
+                            "saved_at_ts": now if restored_tok > 0 else 0.0,
+                        }
+                        # Hold brief reservation until llama-server flips is_processing=True
+                        self.slot_reserved_until[victim_id] = time.monotonic() + 8.0
+                        if waited_logged:
+                            log(f"Slot admission granted (sid={sid} -> slot {victim_id}) after queue wait")
+                        elif cold_wait_logged:
+                            log(f"Cold-prefill guard released (sid={sid} -> slot {victim_id})")
+                        return victim_id
+                else:
+                    # All slots busy: wait cleanly outside state_lock instead of blindly wiping a hot KV slot!
+                    if mono_now >= deadline:
+                        log(f"State prepare timed out (sid={sid}) after {self.state_slot_wait_s:.0f}s: all slots busy")
+                        return None
+                    if not waited_logged:
+                        waited_logged = True
+                        log(f"Slot admission queued (sid={sid}): all slots busy, waiting up to {self.state_slot_wait_s:.0f}s for safe save-on-evict")
 
             await asyncio.sleep(0.5)
 
@@ -1287,14 +1466,77 @@ class Qwen4Activator:
 
             sid: str | None = None
             full_body_buffered = False
+            decoded_from_chunked = False
             if method == "POST" and norm_path in ("/v1/chat/completions", "/v1/completions", "/v1/responses"):
-                if content_length > 0 and not is_chunked:
+                if is_chunked and (self.state_cache_enabled or self.clock_inject_enabled or self.sse_keepalive_s > 0.0):
+                    # Decode Transfer-Encoding: chunked up to clock_inject_max_bytes so chunked clients
+                    # also get 100% session ID detection, .state restore, slot pinning & SSE keepalive.
+                    raw_buf = bytearray(rest)
+                    out_buf = bytearray()
+                    pos = 0
+                    chunked_ok = False
+                    chunked_too_big = False
+                    deadline_c = time.monotonic() + 30.0
+                    while True:
+                        while True:
+                            crlf = raw_buf.find(b"\r\n", pos)
+                            if crlf >= 0:
+                                break
+                            if time.monotonic() >= deadline_c:
+                                break
+                            more = await asyncio.wait_for(reader.read(65536), timeout=max(0.5, deadline_c - time.monotonic()))
+                            if not more:
+                                break
+                            raw_buf.extend(more)
+                        crlf = raw_buf.find(b"\r\n", pos)
+                        if crlf < 0:
+                            break
+                        size_line = bytes(raw_buf[pos:crlf]).split(b";", 1)[0].strip()
+                        try:
+                            csize = int(size_line, 16)
+                        except ValueError:
+                            break
+                        pos = crlf + 2
+                        if csize == 0:
+                            # Consume optional trailers + final CRLF
+                            while raw_buf.find(b"\r\n", pos) < 0 and time.monotonic() < deadline_c:
+                                more = await asyncio.wait_for(reader.read(4096), timeout=2.0)
+                                if not more:
+                                    break
+                                raw_buf.extend(more)
+                            chunked_ok = True
+                            break
+                        if len(out_buf) + csize > self.clock_inject_max_bytes:
+                            chunked_too_big = True
+                            break
+                        need = pos + csize + 2
+                        while len(raw_buf) < need and time.monotonic() < deadline_c:
+                            more = await asyncio.wait_for(reader.read(min(65536, need - len(raw_buf))), timeout=max(0.5, deadline_c - time.monotonic()))
+                            if not more:
+                                break
+                            raw_buf.extend(more)
+                        if len(raw_buf) < need:
+                            break
+                        out_buf.extend(raw_buf[pos : pos + csize])
+                        pos += csize + 2
+                    if chunked_ok:
+                        rest = bytes(out_buf)
+                        content_length = len(rest)
+                        is_chunked = False
+                        full_body_buffered = True
+                        decoded_from_chunked = True
+                    elif chunked_too_big:
+                        rest = bytes(raw_buf)
+                    else:
+                        rest = bytes(raw_buf)
+                elif content_length > 0 and not is_chunked:
                     if (self.clock_inject_enabled or self.sse_keepalive_s > 0.0) and content_length <= self.clock_inject_max_bytes:
                         want = content_length
                         read_timeout = 30.0
                     elif self.state_cache_enabled:
-                        want = min(65536, content_length)
-                        read_timeout = 2.0
+                        # Peek up to 512 KiB so large OpenAI "tools":[...] arrays before "messages" never hide sid
+                        want = min(524288, content_length)
+                        read_timeout = 5.0
                     else:
                         want = 0
                         read_timeout = 2.0
@@ -1404,8 +1646,9 @@ class Qwen4Activator:
                 try:
                     if sid:
                         try:
+                            est_bytes = content_length if content_length > 0 else len(rest)
                             pinned_slot = await self._prepare_slot_for_session(
-                                sid, is_cancelled=lambda: writer.is_closing()
+                                sid, est_body_bytes=est_bytes, is_cancelled=lambda: writer.is_closing()
                             )
                         except Exception as exc:
                             log(f"WARN: session state prepare failed ({exc}); continuing normally")
@@ -1448,14 +1691,21 @@ class Qwen4Activator:
                         rest, cl_delta = inject_id_slot_into_json_prefix(rest, pinned_slot)
 
                     out_headers = [head_lines[0]]
+                    has_cl_hdr = False
                     for h in head_lines[1:]:
                         low = h.lower()
                         if low.startswith(b"connection:") or low.startswith(b"keep-alive:") or low.startswith(b"proxy-connection:"):
                             continue
-                        if cl_delta and low.startswith(b"content-length:"):
-                            out_headers.append(f"Content-Length: {content_length + cl_delta}".encode("ascii"))
+                        if decoded_from_chunked and low.startswith(b"transfer-encoding:"):
                             continue
+                        if low.startswith(b"content-length:"):
+                            has_cl_hdr = True
+                            if cl_delta or decoded_from_chunked:
+                                out_headers.append(f"Content-Length: {content_length + cl_delta}".encode("ascii"))
+                                continue
                         out_headers.append(h)
+                    if decoded_from_chunked and not has_cl_hdr:
+                        out_headers.append(f"Content-Length: {content_length + cl_delta}".encode("ascii"))
                     out_headers.append(b"Connection: close")
                     fwd_head = b"\r\n".join(out_headers) + b"\r\n\r\n"
 
