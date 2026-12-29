@@ -22,6 +22,7 @@ Lifecycle:
 from __future__ import annotations
 
 import asyncio
+import collections
 import ctypes
 import datetime as dt
 import hashlib
@@ -454,6 +455,11 @@ class Qwen4Activator:
         self.state_slab_evict_ratio = max(0.0, float(cfg.get("STATE_SLAB_EVICT_RATIO", "0.95")))
         self.cold_prefill_wait_s = max(0.0, float(cfg.get("COLD_PREFILL_WAIT_S", "45")))
         self.cold_prefill_min_bytes = max(0, int(cfg.get("COLD_PREFILL_MIN_BYTES", "131072")))
+        # GPU turn serializer: keep all PARALLEL slots hot in KV cache for instant switching,
+        # while serializing active inference turns (default 1; 0 = legacy parallel) so dual
+        # concurrent prefills/decodes never split memory bandwidth or cross the 27 GiB swap cliff.
+        self.max_concurrent_turns = max(0, int(cfg.get("MAX_CONCURRENT_TURNS", "1")))
+        self.turn_queue_wait_s = max(0.0, float(cfg.get("TURN_QUEUE_WAIT_S", "600")))
         model_sig = _file_sig(cfg.get("MODEL", str(ENGINE_HOME / "models/Qwen4-35B-A3B-Cyber-Q4_K_M.gguf")))
         draft_sig = _file_sig(cfg.get("DRAFTER", str(ENGINE_HOME / "models/Qwen4-35B-A3B-DFlash2-RetunedB12-Q4_K_M.gguf")))
         mmproj_cfg = cfg.get("MMPROJ", "").strip()
@@ -479,6 +485,9 @@ class Qwen4Activator:
         self.server_log_fh = None
         self.wake_lock = asyncio.Lock()
         self.state_lock = asyncio.Lock()
+        self.turn_cond = asyncio.Condition()
+        self.turn_waiters: collections.deque = collections.deque()
+        self.in_flight_turns = 0
         self.slot_sessions: dict[int, dict] = {}
         self.slot_reserved_until: dict[int, float] = {}
         self.active_requests = 0
@@ -619,6 +628,9 @@ class Qwen4Activator:
             "model_alias": self.model_alias,
             "release": current_release(),
             "active_requests": self.active_requests,
+            "max_concurrent_turns": self.max_concurrent_turns,
+            "in_flight_turns": self.in_flight_turns,
+            "queued_turns": len(self.turn_waiters),
             "last_activity_ts": self.last_activity_ts,
             "backend_started_at": self.backend_started_at,
             "idle_shutdown_s": self.idle_shutdown_s,
@@ -820,6 +832,61 @@ class Qwen4Activator:
         except Exception:
             pass
         return None, None, False
+
+    async def _acquire_turn_slot(self, sid: str, is_cancelled=None) -> tuple[bool, bool]:
+        """Serialize GPU inference turns when max_concurrent_turns > 0 while keeping all
+        PARALLEL slots warm in KV cache. Strict FIFO; returns (proceed, acquired_slot)."""
+        if self.max_concurrent_turns <= 0:
+            return True, False
+
+        token = object()
+        deadline = (time.monotonic() + self.turn_queue_wait_s) if self.turn_queue_wait_s > 0.0 else None
+        waited_logged = False
+        wait_started = 0.0
+        async with self.turn_cond:
+            self.turn_waiters.append(token)
+            try:
+                while True:
+                    if self.shutting_down or (is_cancelled is not None and is_cancelled()):
+                        return False, False
+                    if self.in_flight_turns < self.max_concurrent_turns and self.turn_waiters[0] is token:
+                        self.in_flight_turns += 1
+                        if waited_logged:
+                            log(
+                                f"Turn serializer granted (sid={sid or 'anon'}, "
+                                f"waited={time.monotonic() - wait_started:.1f}s, "
+                                f"in_flight={self.in_flight_turns}/{self.max_concurrent_turns})"
+                            )
+                        return True, True
+                    if deadline is not None and time.monotonic() >= deadline:
+                        log(
+                            f"WARN: turn serializer wait cap ({self.turn_queue_wait_s:.0f}s) reached "
+                            f"for sid={sid or 'anon'}; proceeding concurrently"
+                        )
+                        return True, False
+                    if not waited_logged:
+                        waited_logged = True
+                        wait_started = time.monotonic()
+                        log(
+                            f"Turn serializer queued (sid={sid or 'anon'}, "
+                            f"in_flight={self.in_flight_turns}/{self.max_concurrent_turns}, "
+                            f"queued={len(self.turn_waiters)})"
+                        )
+                    try:
+                        await asyncio.wait_for(self.turn_cond.wait(), timeout=0.25)
+                    except asyncio.TimeoutError:
+                        pass
+            finally:
+                try:
+                    self.turn_waiters.remove(token)
+                except ValueError:
+                    pass
+                self.turn_cond.notify_all()
+
+    async def _release_turn_slot(self) -> None:
+        async with self.turn_cond:
+            self.in_flight_turns = max(0, self.in_flight_turns - 1)
+            self.turn_cond.notify_all()
 
     async def _prepare_slot_for_session(
         self, sid: str, est_body_bytes: int = 0, is_cancelled=None
@@ -1371,6 +1438,9 @@ class Qwen4Activator:
                         "release": current_release(),
                         "model_alias": self.model_alias,
                         "active_requests": self.active_requests,
+                        "max_concurrent_turns": self.max_concurrent_turns,
+                        "in_flight_turns": self.in_flight_turns,
+                        "queued_turns": len(self.turn_waiters),
                         "idle_seconds": round(idle_for, 1),
                         "idle_shutdown_s": self.idle_shutdown_s,
                         "socket_activated": self.socket_activated,
@@ -1642,8 +1712,20 @@ class Qwen4Activator:
                 if wants_stream:
                     sse_keepalive_task = asyncio.create_task(_sse_keepalive_loop())
 
+                is_inference_turn = (
+                    method == "POST"
+                    and norm_path in ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/completion")
+                )
+                turn_acquired = False
                 pinned_slot: int | None = None
                 try:
+                    if is_inference_turn:
+                        proceed, turn_acquired = await self._acquire_turn_slot(
+                            sid, is_cancelled=lambda: writer.is_closing()
+                        )
+                        if not proceed:
+                            await _stop_sse_keepalive()
+                            return
                     if sid:
                         try:
                             est_bytes = content_length if content_length > 0 else len(rest)
@@ -1855,6 +1937,8 @@ class Qwen4Activator:
                     await _stop_sse_keepalive()
                     if pinned_slot is not None:
                         self.slot_reserved_until.pop(pinned_slot, None)
+                    if turn_acquired:
+                        await self._release_turn_slot()
             finally:
                 if not is_telemetry_observer:
                     self.active_requests = max(0, self.active_requests - 1)
