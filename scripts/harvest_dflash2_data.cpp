@@ -4,6 +4,7 @@
 // for fast DFlash2 LoRA retuning (selector_hidden + gamma=0.85 + top-K KL).
 
 #include "llama.h"
+#include "llama-ext.h"
 #include "ggml.h"
 
 #include <algorithm>
@@ -131,8 +132,11 @@ int main(int argc, char ** argv) {
         std::fprintf(stderr, "Loaded target LoRA '%s' (scale=%.3f)\n", lora_path.c_str(), lora_scale);
     }
 
-    // Enable exact DFlash2 target feature extraction (hc_mixed at target_layers)
-    llama_set_embeddings_layer_inp_feature(ctx, LLAMA_LAYER_INP_FEATURE_HC_MIXED);
+    // Enable exact DFlash2 target feature extraction (hc_mixed / attn_input at target_layers)
+    if (!llama_set_embeddings_layer_inp_attn(ctx, true)) {
+        std::fprintf(stderr, "Failed to enable attn_input layer_inp feature extraction\n");
+        return 1;
+    }
     for (int32_t lid : target_layers) {
         llama_set_embeddings_layer_inp(ctx, (uint32_t) lid, true);
     }
